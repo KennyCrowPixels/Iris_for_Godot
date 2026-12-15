@@ -66,13 +66,22 @@ impl ModelBudget {
         }
     }
 
+    /// Context ceiling by RAM tier. High-memory Apple Silicon machines (64 GB unified) can run
+    /// 64K-128K contexts; 24-47 GiB machines scale to 32K; smaller machines keep the
+    /// conservative 4096/8192/16384 limits.
+    fn context_ceiling(memory_gib: u64) -> usize {
+        if memory_gib >= 48 { 131072 } else if memory_gib >= 24 { 32768 } else { 16384 }
+    }
+
     pub fn for_capacity(memory_gib: u64, model_billions: f64, model_context: usize) -> Self {
         let constrained = memory_gib < 12 || (memory_gib <= 16 && model_billions >= 12.0);
-        let context_tokens = if constrained { 4096 } else if memory_gib <= 16 { 8192 } else { 16384 }
+        let context_tokens = if constrained { 4096 } else if memory_gib <= 16 { 8192 } else { Self::context_ceiling(memory_gib) }
             .min(model_context.max(2048));
+        let output_tokens = if context_tokens <= 2048 { 512 } else if constrained { 1024 }
+            else if memory_gib >= 48 { 4096 } else if memory_gib >= 24 { 2048 } else { 2048 };
         Self {
             context_tokens,
-            output_tokens: if context_tokens <= 2048 { 512 } else if constrained { 1024 } else { 2048 },
+            output_tokens,
             max_actions: if constrained || model_billions < 10.0 { 64 } else { 48 },
             review_interval: if constrained || model_billions < 10.0 { 3 } else { 5 },
             observation_chars: if constrained { 2400 } else { 5000 },
@@ -514,6 +523,33 @@ mod tests {
     fn budgets_respect_model_context() {
         assert_eq!(ModelBudget::for_capacity(64, 32.0, 4096).context_tokens, 4096);
         assert!(ModelBudget::for_capacity(8, 3.0, 2048).input_char_budget() > 0);
+    }
+
+    #[test]
+    fn context_ceiling_scales_with_ram_tiers() {
+        // 64 GiB Apple Silicon: up to 128K context with a 4096-token output budget.
+        let ultra = ModelBudget::for_capacity(64, 35.0, 262144);
+        assert_eq!(ultra.context_tokens, 131072);
+        assert_eq!(ultra.output_tokens, 4096);
+        // 32 GiB: up to 32K context with a 2048-token output budget.
+        let pro = ModelBudget::for_capacity(32, 14.0, 131072);
+        assert_eq!(pro.context_tokens, 32768);
+        assert_eq!(pro.output_tokens, 2048);
+        // 16 GiB keeps the conservative 8192 ceiling.
+        let balanced = ModelBudget::for_capacity(16, 7.0, 131072);
+        assert_eq!(balanced.context_tokens, 8192);
+        // 8 GiB stays constrained at 4096.
+        let low = ModelBudget::for_capacity(8, 3.0, 131072);
+        assert_eq!(low.context_tokens, 4096);
+        assert!(low.output_tokens <= 1024);
+    }
+
+    #[test]
+    fn high_ram_budgets_still_respect_smaller_model_context() {
+        // A model with a 16K window on a 64 GiB machine must not be pushed past its window.
+        let capped = ModelBudget::for_capacity(64, 7.0, 16384);
+        assert_eq!(capped.context_tokens, 16384);
+        assert!(capped.input_char_budget() > 0);
     }
 
     #[test]

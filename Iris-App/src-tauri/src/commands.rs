@@ -385,6 +385,41 @@ static INTEGRITY_BRIDGE_APPLIED: AtomicU64 = AtomicU64::new(0);
 const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
 // <-- your custom tag created via `ollama create iris-organizer -f ...`
 const MODEL_TAG: &str = "iris-organizer:latest";
+
+/// Resolve the Ollama base URL for this install: the per-model-config override when set,
+/// otherwise the local default. Used by every chat/model call so a remote or custom
+/// Ollama host can be configured without recompiling.
+pub(super) fn ollama_base_url(app: &tauri::AppHandle) -> String {
+  let config = read_model_config(app);
+  config.ollama_base_url.as_deref()
+    .map(str::trim).filter(|url| !url.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| OLLAMA_BASE.to_string())
+}
+
+/// How many model slots Ollama should keep resident, by total RAM. Forcing a single slot on a
+/// 64 GB Apple Silicon machine evicts the organizer/coder/summarizer after every call and makes
+/// every turn pay a multi-second cold load.
+pub(super) fn ollama_max_loaded_models() -> &'static str {
+  let mut system = System::new();
+  system.refresh_memory();
+  let gib = system.total_memory() / (1024 * 1024 * 1024);
+  if gib >= 32 { "3" } else if gib >= 16 { "2" } else { "1" }
+}
+
+/// Extra Ollama server environment for high-RAM machines: keep models warm for 30 minutes and
+/// keep the KV cache warm so repeated turns hit a hot context.
+pub(super) fn ollama_server_env(command: &mut std::process::Command) -> &mut std::process::Command {
+  let mut system = System::new();
+  system.refresh_memory();
+  let gib = system.total_memory() / (1024 * 1024 * 1024);
+  command.env("OLLAMA_MAX_LOADED_MODELS", ollama_max_loaded_models());
+  if gib >= 32 {
+    command.env("OLLAMA_KEEP_ALIVE", "30m");
+    command.env("OLLAMA_KV_CACHE_POLICY", "warm");
+  }
+  command
+}
 const INTEGRITY_NORMAL_BAND: f32 = 0.80;
 const INTEGRITY_CAUTION_BAND: f32 = 0.60;
 const COGNITIVE_MAX_ACTIVE_SECS: i64 = 900;
@@ -2213,9 +2248,18 @@ fn build_schema_aware_arg_candidates(
   candidates
 }
 
+/// Pick the model for a user turn: an explicitly bound direct Ollama tag (hot-applied from the
+/// model config, no restart needed) wins over the iris-organizer wrapper.
+pub(super) fn resolve_organizer_model(config: &ModelConfig) -> String {
+  config.organizer_model.as_deref()
+    .map(str::trim).filter(|model| !model.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| "iris-organizer:latest".to_string())
+}
+
 fn resolve_submit_model(app: &tauri::AppHandle, payload: &UserTurnPayload) -> String {
-  let _ = (app, payload);
-  "iris-organizer:latest".to_string()
+  let _ = payload;
+  resolve_organizer_model(&read_model_config(app))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7695,8 +7739,10 @@ pub async fn get_server_status() -> Result<Value, String> {
 pub async fn start_local_ollama() -> Result<Value, String> {
   let status = get_server_status().await?;
   if status["online"] == true { return Ok(status); }
-  background_command(resolve_ollama_executable()).arg("serve")
-    .env("OLLAMA_HOST", "127.0.0.1:11434").env("OLLAMA_NUM_PARALLEL", "1").env("OLLAMA_MAX_LOADED_MODELS", "1")
+  let mut serve = background_command(resolve_ollama_executable());
+  serve.arg("serve")
+    .env("OLLAMA_HOST", "127.0.0.1:11434").env("OLLAMA_NUM_PARALLEL", "1");
+  ollama_server_env(&mut serve)
     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
     .map_err(|error| format!("Could not start Ollama: {error}. Check that Ollama is installed."))?;
   for _ in 0..15 {
@@ -7721,11 +7767,11 @@ pub fn ensure_ollama_running_once() {
           let already = client.get(format!("{OLLAMA_BASE}/api/version")).send().is_ok_and(|response|response.status().is_success());
             if !already {
               let ollama_bin = resolve_ollama_executable();
-              let _ = background_command(ollama_bin)
-                    .arg("serve")
+              let mut serve = background_command(ollama_bin);
+              serve.arg("serve")
                   .env("OLLAMA_HOST", "127.0.0.1:11434")
-                  .env("OLLAMA_NUM_PARALLEL", "1")
-                  .env("OLLAMA_MAX_LOADED_MODELS", "1")
+                  .env("OLLAMA_NUM_PARALLEL", "1");
+              let _ = ollama_server_env(&mut serve)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -8995,6 +9041,29 @@ pub struct ModelConfig {
   pub model_notes: std::collections::HashMap<String, String>,
   #[serde(default)]
   pub status_verbs: std::collections::HashMap<String, String>,
+  /// Direct Ollama tag bound to the organizer/reasoning role (e.g. "qwen4-planner-256k:latest").
+  /// When set and non-empty it is used directly instead of the iris-organizer:latest wrapper.
+  #[serde(default)]
+  pub organizer_model: Option<String>,
+  /// Direct Ollama tag bound to the coder role; falls back to iris-coder:latest.
+  #[serde(default)]
+  pub coder_model: Option<String>,
+  /// Direct Ollama tag bound to the summarizer role; falls back to iris-summarizer:latest.
+  #[serde(default)]
+  pub summarizer_model: Option<String>,
+  /// Direct Ollama tag bound to the vision role; falls back to iris-vision:latest.
+  #[serde(default)]
+  pub vision_model: Option<String>,
+  /// When true, the organizer's model also handles coding and native vision in one warm slot
+  /// instead of swapping models per role.
+  #[serde(default)]
+  pub unified_single_model: bool,
+  /// How long Ollama keeps models resident after a call (default "30m").
+  #[serde(default)]
+  pub keep_alive: Option<String>,
+  /// Ollama base URL override (default "http://127.0.0.1:11434").
+  #[serde(default)]
+  pub ollama_base_url: Option<String>,
 }
 
 fn default_true() -> bool { true }
@@ -9008,7 +9077,131 @@ impl Default for ModelConfig {
       custom_models: Vec::new(),
       model_notes: std::collections::HashMap::new(),
       status_verbs: std::collections::HashMap::new(),
+      organizer_model: None,
+      coder_model: None,
+      summarizer_model: None,
+      vision_model: None,
+      unified_single_model: false,
+      keep_alive: None,
+      ollama_base_url: None,
     }
+  }
+}
+
+/// Resolve the effective model for a role, honoring direct bindings first.
+/// `role` is one of "organizer" | "coder" | "summarizer" | "vision".
+pub(super) fn resolve_role_model(config: &ModelConfig, role: &str) -> String {
+  let direct = |field: &Option<String>| field.as_deref()
+    .map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
+  // A unified single model handles reasoning, coding and vision in one warm slot unless a
+  // separate summarizer is explicitly bound.
+  if config.unified_single_model && role != "summarizer" {
+    if let Some(model) = direct(&config.organizer_model) { return model; }
+  }
+  let bound = match role {
+    "coder" => direct(&config.coder_model),
+    "summarizer" => direct(&config.summarizer_model),
+    "vision" => direct(&config.vision_model),
+    _ => direct(&config.organizer_model),
+  };
+  bound.unwrap_or_else(|| match role {
+    "coder" => "iris-coder:latest".to_string(),
+    "summarizer" => "iris-summarizer:latest".to_string(),
+    "vision" => "iris-vision:latest".to_string(),
+    _ => "iris-organizer:latest".to_string(),
+  })
+}
+
+/// Effective keep-alive duration for warm model slots (default "30m").
+pub(super) fn resolve_keep_alive(config: &ModelConfig) -> String {
+  config.keep_alive.as_deref()
+    .map(str::trim).filter(|value| !value.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| "30m".to_string())
+}
+
+#[cfg(test)]
+mod model_config_tests {
+  use super::*;
+
+  #[test]
+  fn legacy_model_config_json_without_new_fields_still_deserializes() {
+    let legacy = r#"{
+      "coderEnabled": true,
+      "visionEnabled": false,
+      "summarizerEnabled": true,
+      "customModels": [],
+      "modelNotes": {},
+      "statusVerbs": {}
+    }"#;
+    let config: ModelConfig = serde_json::from_str(legacy).unwrap();
+    assert!(config.coder_enabled);
+    assert!(!config.vision_enabled);
+    assert!(config.organizer_model.is_none());
+    assert!(config.coder_model.is_none());
+    assert!(config.summarizer_model.is_none());
+    assert!(config.vision_model.is_none());
+    assert!(!config.unified_single_model);
+    assert!(config.keep_alive.is_none());
+    assert!(config.ollama_base_url.is_none());
+    // Resolved values fall back to the documented defaults.
+    assert_eq!(resolve_keep_alive(&config), "30m");
+    assert_eq!(resolve_role_model(&config, "organizer"), "iris-organizer:latest");
+    assert_eq!(resolve_role_model(&config, "coder"), "iris-coder:latest");
+    assert_eq!(resolve_role_model(&config, "summarizer"), "iris-summarizer:latest");
+    assert_eq!(resolve_role_model(&config, "vision"), "iris-vision:latest");
+  }
+
+  #[test]
+  fn direct_model_bindings_take_precedence_over_iris_wrappers() {
+    let config = ModelConfig {
+      organizer_model: Some("qwen4-planner-256k:latest".into()),
+      coder_model: Some("qwen2.5-coder:14b-instruct".into()),
+      summarizer_model: Some("qwen3.5:4b".into()),
+      vision_model: Some("qwen2.5-vl:7b".into()),
+      ..Default::default()
+    };
+    assert_eq!(resolve_role_model(&config, "organizer"), "qwen4-planner-256k:latest");
+    assert_eq!(resolve_role_model(&config, "coder"), "qwen2.5-coder:14b-instruct");
+    assert_eq!(resolve_role_model(&config, "summarizer"), "qwen3.5:4b");
+    assert_eq!(resolve_role_model(&config, "vision"), "qwen2.5-vl:7b");
+    // Blank bindings are ignored and fall back to the wrapper tags.
+    let blank = ModelConfig { organizer_model: Some("  ".into()), ..Default::default() };
+    assert_eq!(resolve_role_model(&blank, "organizer"), "iris-organizer:latest");
+  }
+
+  #[test]
+  fn unified_single_model_routes_coder_and_vision_to_the_organizer() {
+    let config = ModelConfig {
+      organizer_model: Some("qwen4:35b-a3b".into()),
+      coder_model: Some("qwen2.5-coder:14b-instruct".into()),
+      vision_model: Some("qwen2.5-vl:7b".into()),
+      unified_single_model: true,
+      ..Default::default()
+    };
+    assert_eq!(resolve_role_model(&config, "organizer"), "qwen4:35b-a3b");
+    assert_eq!(resolve_role_model(&config, "coder"), "qwen4:35b-a3b");
+    assert_eq!(resolve_role_model(&config, "vision"), "qwen4:35b-a3b");
+    // A separately bound summarizer is still honored.
+    let with_summarizer = ModelConfig { summarizer_model: Some("qwen3.5:4b".into()), ..config.clone() };
+    assert_eq!(resolve_role_model(&with_summarizer, "summarizer"), "qwen3.5:4b");
+  }
+
+  #[test]
+  fn model_config_roundtrips_with_new_fields() {
+    let config = ModelConfig {
+      organizer_model: Some("qwen4-planner-256k:latest".into()),
+      keep_alive: Some("1h".into()),
+      ollama_base_url: Some("http://192.168.1.10:11434".into()),
+      unified_single_model: true,
+      ..Default::default()
+    };
+    let json = serde_json::to_string(&config).unwrap();
+    let restored: ModelConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.organizer_model.as_deref(), Some("qwen4-planner-256k:latest"));
+    assert_eq!(restored.keep_alive.as_deref(), Some("1h"));
+    assert_eq!(restored.ollama_base_url.as_deref(), Some("http://192.168.1.10:11434"));
+    assert!(restored.unified_single_model);
   }
 }
 
