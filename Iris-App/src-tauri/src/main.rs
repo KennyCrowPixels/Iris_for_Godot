@@ -6,6 +6,8 @@ mod agent_runtime;
 mod dataweb;
 mod platform_macos;
 mod commands;
+mod ollama_discovery;
+mod sidecars;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -139,6 +141,11 @@ fn main() {
                     commands::controller_server::controller_frontend_ready,
                     commands::controller_server::rotate_controller_token,
                     commands::controller_server::rotate_controller_pin,
+                    ollama_discovery::list_ollama_models,
+                    sidecars::get_sidecar_config,
+                    sidecars::save_sidecar_config,
+                    sidecars::get_zoo_sidecar_preset,
+                    sidecars::probe_sidecar_health,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
