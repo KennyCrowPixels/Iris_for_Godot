@@ -37,6 +37,8 @@ import useOllamaStream from "./hooks/useOllamaStream";
 import OllamaSetupModal from "./components/OllamaSetupModal";
 import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
+import { DirectModelPanel } from "./components/DirectModelPanel";
+import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import { summarizeExchange } from "./lib/summarize";
 
 declare global {
@@ -2373,7 +2375,7 @@ type MemoryLanes = {
 };
 
 type ResolverKind = "none" | "math" | "recall";
-type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacLarge13B" | "MacQuality14B";
+type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacPro32" | "MacUltra64" | "MacLarge13B" | "MacQuality14B";
 type ThemePreset = "Black" | "Blue" | "Pink" | "Purple" | "Silver" | "Grey" | "Custom";
 
 type HardwareProfile = {
@@ -2438,8 +2440,12 @@ type ProfileContextPlan = {
 
 function profileContextPlan(profile: LlmProfile): ProfileContextPlan {
   switch (profile) {
+    case "MacUltra64":
+      return { organizer: 65536, coder: 32768, summarizer: 8192, vision: 16384, plannerBase: 8400, plannerCap: 12800 };
+    case "MacPro32":
+      return { organizer: 32768, coder: 16384, summarizer: 4096, vision: 8192, plannerBase: 4800, plannerCap: 6400 };
     case "MacBalanced":
-      return { organizer: 8192, coder: 8192, summarizer: 2048, vision: 4096, plannerBase: 2200, plannerCap: 3200 };
+      return { organizer: 16384, coder: 8192, summarizer: 2048, vision: 4096, plannerBase: 2200, plannerCap: 3200 };
     case "MacLarge13B":
     case "MacQuality14B":
       return { organizer: 4096, coder: 4096, summarizer: 2048, vision: 4096, plannerBase: 1200, plannerCap: 1800 };
@@ -3225,6 +3231,8 @@ function App() {
   const [networkEnabled, setNetworkEnabled] = useState(false);
   const [universalDatawebEnabled, setUniversalDatawebEnabled] = useState(true);
   const [networkDraftEnabled, setNetworkDraftEnabled] = useState(false);
+  const [pendingNetworkConfirm, setPendingNetworkConfirm] = useState(false);
+  const [networkSaveStatus, setNetworkSaveStatus] = useState<string | null>(null);
   const [manualDownloadUrl, setManualDownloadUrl] = useState("");
   const [releaseNotesUrl, setReleaseNotesUrl] = useState("");
   const [updateFeedUrl, setUpdateFeedUrl] = useState("");
@@ -4752,7 +4760,7 @@ function App() {
           }
           if (typeof flags?.modelProfile === "string") {
             const raw = String(flags.modelProfile);
-            if (["Ultra", "High", "MediumHigh", "Medium", "Low", "Minimal", "MacBalanced", "MacLarge13B", "MacQuality14B"].includes(raw)) {
+            if (["Ultra", "High", "MediumHigh", "Medium", "Low", "Minimal", "MacBalanced", "MacPro32", "MacUltra64", "MacLarge13B", "MacQuality14B"].includes(raw)) {
               setLlmProfile(raw as LlmProfile);
             }
           }
@@ -10033,21 +10041,19 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     return triggers.some((k) => t.includes(k));
   }
 
-  async function saveNetworkSettings() {
-    if (!networkDraftEnabled && networkEnabled) {
-      // disabling does not need a warning confirmation
+  async function saveNetworkSettings(force = false) {
+    if (networkDraftEnabled && !networkEnabled && !force) {
+      setPendingNetworkConfirm(true);
+      return;
     }
-    if (networkDraftEnabled && !networkEnabled) {
-      const proceed = window.confirm(
-        "Enabling Network features will allow Iris to contact internet services. This may improve freshness and breadth of answers, but introduces normal network risks such as data exposure to third-party services, metadata leakage, and attack surface from connected services. Continue?"
-      );
-      if (!proceed) return;
-    }
-    setNetworkEnabled(networkDraftEnabled);
     try {
       await invoke("set_setup_flags", { args: { networkEnabled: networkDraftEnabled } });
+      setNetworkEnabled(networkDraftEnabled);
+      setPendingNetworkConfirm(false);
+      setNetworkSaveStatus("Saved");
+      setTimeout(() => setNetworkSaveStatus(null), 3000);
     } catch (e: any) {
-      alert("Failed to save network setting: " + (e?.message || e));
+      setNetworkSaveStatus("Failed to save: " + (e?.message || e));
     }
   }
 
@@ -13679,12 +13685,28 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               <div className="llm-settings-actions">
                 <button
                   className={`setup-btn${networkDraftEnabled !== networkEnabled ? " primary" : ""}`}
-                  onClick={saveNetworkSettings}
+                  onClick={() => saveNetworkSettings(false)}
                   disabled={networkDraftEnabled === networkEnabled}
                 >
                   {networkDraftEnabled !== networkEnabled ? "Save Network Setting" : "Saved"}
                 </button>
               </div>
+              {pendingNetworkConfirm && (
+                <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 7, background: isLightMode ? "rgba(255, 193, 7, 0.12)" : "#2d2416", border: `1px solid ${isLightMode ? "rgba(255, 193, 7, 0.34)" : "#5a4a1f"}`, color: isLightMode ? "#7a531b" : "#ffd9a3", fontSize: 12, lineHeight: 1.45 }}>
+                  <div style={{ marginBottom: 8 }}>
+                    Enabling Network features will allow Iris to contact internet services. This may improve freshness and breadth of answers, but introduces normal network risks such as data exposure to third-party services, metadata leakage, and attack surface from connected services.
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="setup-btn primary" onClick={() => saveNetworkSettings(true)}>Confirm & Enable Network</button>
+                    <button className="setup-btn" onClick={() => { setPendingNetworkConfirm(false); setNetworkDraftEnabled(networkEnabled); }}>Cancel</button>
+                  </div>
+                </div>
+              )}
+              {networkSaveStatus && (
+                <div style={{ marginTop: 8, fontSize: 12, color: networkSaveStatus.startsWith("Failed") ? "#ff9999" : "#7dd87d" }}>
+                  {networkSaveStatus}
+                </div>
+              )}
               <div style={{ marginTop: 10, fontSize: 12, color: isLightMode ? "#4c6074" : "#b1b1b1", lineHeight: 1.45 }}>
                 Behavior: Iris checks local project context first. For time-sensitive or internet-only topics, Iris may run a lightweight network lookup and
                 blend those hints into its response.
@@ -13839,15 +13861,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   }}
                   style={{ minWidth: 240, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
                 >
-                  <option value="MacBalanced">Apple Silicon - 7B Q4 / 16 GB</option>
-                  <option value="MacLarge13B">Apple Silicon - 13B Q4 / 4K context</option>
-                  <option value="MacQuality14B">Apple Silicon - Qwen 14B Q4 / 4K context</option>
+                  <option value="MacUltra64">Apple Silicon — 48–64+ GB Unified (64K–128K ctx / MoE 35B+)</option>
+                  <option value="MacPro32">Apple Silicon — 24–32 GB Unified (32K ctx / 14B–32B)</option>
+                  <option value="MacBalanced">Apple Silicon — 16 GB Unified (16K ctx / 7B–14B)</option>
                   <option value="Ultra">Ultra — VRAM ≥ 16 GB</option>
                   <option value="High">High — VRAM ≥ 12 GB</option>
                   <option value="MediumHigh">Medium-High — 8 GB VRAM + 32 GB RAM (Developer Baseline)</option>
                   <option value="Medium">Medium — 6–8 GB VRAM + 16 GB RAM</option>
                   <option value="Low">Low — VRAM ≤ 4 GB or RAM &lt; 16 GB</option>
                   <option value="Minimal">Minimal — CPU only</option>
+                  <option value="MacLarge13B" style={{ display: "none" }}>Legacy: 13B Q4 / 4K context</option>
+                  <option value="MacQuality14B" style={{ display: "none" }}>Legacy: Qwen 14B Q4 / 4K context</option>
                 </select>
                 <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e", lineHeight: 1.4 }}>
                   Profile presets update base models and inference parameters across organizer, coder, summarizer, and vision modelfiles
@@ -13855,6 +13879,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   You can always override the Auto-Detect recommendation by changing this manually.
                 </div>
               </div>
+
+              <DirectModelPanel />
 
               {/* ── Modelfile editor ── */}
               <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
@@ -14215,6 +14241,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 )}
               </div>
 
+              <SidecarSettingsPanel />
+
               {/* ── Performance Guide ── */}
               <div style={{ marginBottom: 18 }}>
                 <div style={{ marginBottom: 8, fontSize: 12, color: "#a8d7ff" }}>
@@ -14265,6 +14293,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   <div className="perf-guide-header">Recommended Specs</div>
                   <div className="perf-guide-header">Performance Expectation</div>
                   <div className="perf-guide-header">Enabled Capabilities</div>
+
+                  <div className="perf-guide-cell perf-guide-profile ultra">MacUltra64</div>
+                  <div className="perf-guide-cell">Apple Silicon — 48–64+ GB Unified</div>
+                  <div className="perf-guide-cell">64K–128K context, MoE 35B+ models (e.g., qwen4-planner-256k)</div>
+                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Deep reasoning loops</div>
+
+                  <div className="perf-guide-cell perf-guide-profile ultra">MacPro32</div>
+                  <div className="perf-guide-cell">Apple Silicon — 24–32 GB Unified</div>
+                  <div className="perf-guide-cell">32K context, 14B–32B models</div>
+                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Extended loops</div>
+
+                  <div className="perf-guide-cell perf-guide-profile mediumhigh">MacBalanced</div>
+                  <div className="perf-guide-cell">Apple Silicon — 16 GB Unified</div>
+                  <div className="perf-guide-cell">16K context, 7B–14B models</div>
+                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Standard loops</div>
 
                   <div className="perf-guide-cell perf-guide-profile ultra">Ultra</div>
                   <div className="perf-guide-cell">VRAM ≥ 16 GB (e.g., RTX 3090 / 4090)</div>
