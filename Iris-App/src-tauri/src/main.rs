@@ -108,6 +108,7 @@ fn main() {
                     commands::save_model_config,
                     commands::create_custom_modelfile,
                     commands::delete_custom_modelfile,
+                    commands::get_modelfiles_dir_path,
                     commands::list_windows,
                     commands::launch_desktop_item,
                     commands::focus_window_by_title,

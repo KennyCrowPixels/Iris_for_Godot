@@ -8328,9 +8328,14 @@ const MODEL_FILES: &[(&str, &str)] = &[
 
 #[derive(Clone, Copy)]
 enum ModelProfile {
-  MacBalanced,
+  // --- Apple Silicon unified-memory tiers (modern, RAM-driven) ---
+  MacUltra64,   // ram_gb >= 48.0 — 64GB-class Macs (M2/M3/M4 Max/Ultra)
+  MacPro32,     // ram_gb >= 24.0 — 32GB-class Macs (M2/M3/M4 Pro)
+  MacBalanced,  // ram_gb >= 15.0 — 16GB-class Macs (base M-series)
+  // --- Legacy Mac string aliases (kept so saved user configs never fail to deserialize) ---
   MacLarge13B,
   MacQuality14B,
+  // --- Discrete GPU tiers (unchanged) ---
   Ultra,
   High,
   MediumHigh,
@@ -8342,6 +8347,8 @@ enum ModelProfile {
 impl ModelProfile {
   fn as_str(&self) -> &'static str {
     match self {
+      Self::MacUltra64 => "MacUltra64",
+      Self::MacPro32 => "MacPro32",
       Self::MacBalanced => "MacBalanced",
       Self::MacLarge13B => "MacLarge13B",
       Self::MacQuality14B => "MacQuality14B",
@@ -8356,7 +8363,10 @@ impl ModelProfile {
 
   fn parse(s: &str) -> Self {
     match s.trim().to_ascii_lowercase().as_str() {
+      "macultra64" | "mac-ultra-64" | "mac-ultra64" => Self::MacUltra64,
+      "macpro32" | "mac-pro-32" | "mac-pro32" => Self::MacPro32,
       "macbalanced" | "mac-7b" => Self::MacBalanced,
+      // Legacy aliases preserved so old saved configs keep working:
       "maclarge13b" | "mac-13b" => Self::MacLarge13B,
       "macquality14b" | "mac-14b" => Self::MacQuality14B,
       "ultra" => Self::Ultra,
@@ -8371,14 +8381,31 @@ impl ModelProfile {
 
 fn default_base_model_for(custom_name: &str, profile: ModelProfile) -> &'static str {
   match (custom_name, profile) {
+    // --- Apple Silicon unified-memory tiers ---
+    ("iris-organizer:latest", ModelProfile::MacUltra64) => "qwen4-planner-256k:latest",
+    ("iris-coder:latest", ModelProfile::MacUltra64) => "qwen4-planner-256k:latest",
+    ("iris-summarizer:latest", ModelProfile::MacUltra64) => "qwen3.5:4b",
+    ("iris-vision:latest", ModelProfile::MacUltra64) => "qwen4-planner-256k:latest",
+
+    ("iris-organizer:latest", ModelProfile::MacPro32) => "qwen2.5:14b-instruct-q4_K_M",
+    ("iris-coder:latest", ModelProfile::MacPro32) => "qwen2.5-coder:14b-instruct-q4_K_M",
+    ("iris-summarizer:latest", ModelProfile::MacPro32) => "gemma3:4b",
+    ("iris-vision:latest", ModelProfile::MacPro32) => "qwen2-vl:7b-instruct",
+
     ("iris-organizer:latest", ModelProfile::MacBalanced) => "qwen2.5:7b-instruct-q4_K_M",
     ("iris-coder:latest", ModelProfile::MacBalanced) => "qwen2.5-coder:7b-instruct-q4_K_M",
-    ("iris-organizer:latest", ModelProfile::MacLarge13B) => "llama2:13b-chat-q4_K_M",
-    ("iris-coder:latest", ModelProfile::MacLarge13B) => "codellama:13b-instruct-q4_K_M",
+    ("iris-summarizer:latest", ModelProfile::MacBalanced) => "qwen2.5:1.5b-instruct-q4_K_M",
+    ("iris-vision:latest", ModelProfile::MacBalanced) => "qwen2-vl:2b-instruct",
+
+    // --- Legacy Mac aliases (kept for backwards compatibility) ---
+    ("iris-organizer:latest", ModelProfile::MacLarge13B) => "qwen2.5:14b-instruct-q4_K_M",
+    ("iris-coder:latest", ModelProfile::MacLarge13B) => "qwen2.5-coder:14b-instruct-q4_K_M",
     ("iris-organizer:latest", ModelProfile::MacQuality14B) => "qwen2.5:14b-instruct-q4_K_M",
     ("iris-coder:latest", ModelProfile::MacQuality14B) => "qwen2.5-coder:14b-instruct-q4_K_M",
-    ("iris-summarizer:latest", ModelProfile::MacBalanced | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B) => "qwen2.5:1.5b-instruct-q4_K_M",
-    ("iris-vision:latest", ModelProfile::MacBalanced | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B) => "llava:7b",
+    ("iris-summarizer:latest", ModelProfile::MacLarge13B | ModelProfile::MacQuality14B) => "gemma3:4b",
+    ("iris-vision:latest", ModelProfile::MacLarge13B | ModelProfile::MacQuality14B) => "qwen2-vl:7b-instruct",
+
+    // --- Discrete GPU tiers ---
     ("iris-organizer:latest", ModelProfile::Ultra) => "qwen2.5:14b-instruct",
     ("iris-organizer:latest", ModelProfile::High) => "qwen2.5:7b-instruct",
     ("iris-organizer:latest", ModelProfile::MediumHigh) => "qwen2.5:7b-instruct",
@@ -8558,6 +8585,16 @@ fn modelfile_path(app: Option<&tauri::AppHandle>, filename: &str) -> Result<Path
   }
 }
 
+/// Returns the exact canonical writable modelfiles directory as a string.
+/// When a Tauri app handle is available this is always `<app_data>/model_files`,
+/// guaranteeing that open/list/read/save/create/delete and `ollama create`
+/// all operate on the same folder.
+#[tauri::command]
+pub fn get_modelfiles_dir_path(app: tauri::AppHandle) -> Result<String, String> {
+  let dir = locate_modelfiles_dir(Some(&app))?;
+  Ok(dir.to_string_lossy().to_string())
+}
+
 fn make_temp_modelfile_with_from(src: &std::path::Path, from_model: &str) -> Result<PathBuf, String> {
   let raw = fs::read_to_string(src).map_err(|e| format!("Failed to read {}: {}", src.display(), e))?;
   let mut replaced = false;
@@ -8681,10 +8718,28 @@ pub struct ApplyModelProfileResult {
 
 fn profile_params(profile: ModelProfile, role: &str) -> (usize, usize, usize, f32, f32, usize, f32, usize) {
   match (profile, role) {
-    (ModelProfile::MacBalanced, "organizer" | "coder") => (8192, 32, 2048, 0.18, 0.9, 40, 1.05, 128),
+    // --- Apple Silicon unified-memory tiers ---
+    // MacUltra64: 64GB-class — huge context windows (65536, capped 131072)
+    (ModelProfile::MacUltra64, "organizer" | "coder") => (65536, 64, 4096, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacUltra64, "summarizer") => (8192, 32, 512, 0.10, 0.60, 24, 1.10, 128),
+    (ModelProfile::MacUltra64, "vision") => (16384, 64, 2048, 0.20, 0.90, 40, 1.07, 192),
+
+    // MacPro32: 32GB-class — 32768 organizer/coder ctx
+    (ModelProfile::MacPro32, "organizer" | "coder") => (32768, 48, 3072, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacPro32, "summarizer") => (4096, 24, 384, 0.10, 0.60, 24, 1.10, 128),
+    (ModelProfile::MacPro32, "vision") => (8192, 48, 1024, 0.18, 0.90, 40, 1.07, 192),
+
+    // MacBalanced: 16GB-class — 16384 organizer/coder ctx
+    (ModelProfile::MacBalanced, "organizer" | "coder") => (16384, 32, 2048, 0.18, 0.9, 40, 1.05, 128),
+    (ModelProfile::MacBalanced, "summarizer") => (2048, 16, 384, 0.1, 0.9, 40, 1.05, 128),
+    (ModelProfile::MacBalanced, "vision") => (4096, 32, 768, 0.15, 0.9, 40, 1.05, 128),
+
+    // --- Legacy Mac aliases (kept for backwards compatibility) ---
     (ModelProfile::MacLarge13B | ModelProfile::MacQuality14B, "organizer" | "coder") => (4096, 32, 1024, 0.15, 0.9, 40, 1.05, 128),
-    (ModelProfile::MacBalanced | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B, "summarizer") => (2048, 16, 384, 0.1, 0.9, 40, 1.05, 128),
-    (ModelProfile::MacBalanced | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B, "vision") => (4096, 32, 768, 0.15, 0.9, 40, 1.05, 128),
+    (ModelProfile::MacLarge13B | ModelProfile::MacQuality14B, "summarizer") => (2048, 16, 384, 0.1, 0.9, 40, 1.05, 128),
+    (ModelProfile::MacLarge13B | ModelProfile::MacQuality14B, "vision") => (4096, 32, 768, 0.15, 0.9, 40, 1.05, 128),
+
+    // --- Discrete GPU tiers ---
     (ModelProfile::Ultra, "organizer") => (16384, 64, 1536, 0.22, 0.92, 48, 1.06, 192),
     (ModelProfile::Ultra, "coder") => (12288, 64, 1200, 0.18, 0.90, 48, 1.06, 192),
     (ModelProfile::Ultra, "summarizer") => (4096, 32, 240, 0.08, 0.60, 24, 1.10, 128),
@@ -8841,6 +8896,24 @@ fn probe_vram() -> (f64, String, String) {
   (0.0, "None detected".to_string(), "probe-failed".to_string())
 }
 
+/// Pure helper: map Apple Silicon unified-memory size (GB) to a model-profile name.
+/// Kept free of Tauri/sysinfo dependencies so it is trivially unit-testable.
+///   >= 48 GB -> "MacUltra64"   (64GB-class M2/M3/M4 Max/Ultra)
+///   >= 24 GB -> "MacPro32"     (32GB-class M2/M3/M4 Pro)
+///   >= 15 GB -> "MacBalanced"  (16GB-class base M-series)
+///   <  15 GB -> "Low"
+pub(crate) fn detect_apple_silicon_profile(ram_gb: f64) -> &'static str {
+  if ram_gb >= 48.0 {
+    "MacUltra64"
+  } else if ram_gb >= 24.0 {
+    "MacPro32"
+  } else if ram_gb >= 15.0 {
+    "MacBalanced"
+  } else {
+    "Low"
+  }
+}
+
 #[tauri::command]
 pub fn detect_hardware_profile() -> Result<HardwareProfile, String> {
   let mut sys = System::new_all();
@@ -8851,10 +8924,17 @@ pub fn detect_hardware_profile() -> Result<HardwareProfile, String> {
   let cpu_cores = sys.cpus().len();
 
   if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    let profile = detect_apple_silicon_profile(ram_gb);
+    let note = match profile {
+      "MacUltra64" => format!("{ram_gb:.1} GB unified memory. 64GB-class: huge contexts (65K, cap 131K) with the 256K planner are comfortable."),
+      "MacPro32" => format!("{ram_gb:.1} GB unified memory. 32GB-class: 14B Q4 with a 32K context fits with room for other apps."),
+      "MacBalanced" => format!("{ram_gb:.1} GB unified memory. 16GB-class: 7B Q4 with a 16K context; keep one resident model."),
+      _ => format!("{ram_gb:.1} GB unified memory. Low tier: small Q4 models with a compact context."),
+    };
     return Ok(HardwareProfile {
       vram_gb: 0.0, ram_gb, cpu_cores, gpu_name: "Apple Silicon (Metal, unified memory)".into(),
-      detected_profile: if ram_gb>=15.0 {"MacBalanced"}else{"Low"}.into(),
-      detection_note: format!("{ram_gb:.1} GB unified memory shared with macOS. Use 7B Q4 by default; 13B/14B Q4 needs a 4K context, one resident model and room for other apps."),
+      detected_profile: profile.into(),
+      detection_note: note,
     });
   }
 
@@ -9202,6 +9282,105 @@ mod model_config_tests {
     assert_eq!(restored.keep_alive.as_deref(), Some("1h"));
     assert_eq!(restored.ollama_base_url.as_deref(), Some("http://192.168.1.10:11434"));
     assert!(restored.unified_single_model);
+  }
+}
+
+#[cfg(test)]
+mod apple_silicon_profile_tests {
+  use super::*;
+
+  #[test]
+  fn detect_apple_silicon_profile_maps_ram_tiers() {
+    assert_eq!(detect_apple_silicon_profile(64.0), "MacUltra64");
+    assert_eq!(detect_apple_silicon_profile(48.0), "MacUltra64");
+    assert_eq!(detect_apple_silicon_profile(32.0), "MacPro32");
+    assert_eq!(detect_apple_silicon_profile(24.0), "MacPro32");
+    assert_eq!(detect_apple_silicon_profile(16.0), "MacBalanced");
+    assert_eq!(detect_apple_silicon_profile(15.0), "MacBalanced");
+    assert_eq!(detect_apple_silicon_profile(8.0), "Low");
+  }
+
+  #[test]
+  fn model_profile_parses_new_apple_silicon_variants() {
+    assert!(matches!(ModelProfile::parse("MacUltra64"), ModelProfile::MacUltra64));
+    assert!(matches!(ModelProfile::parse("MacPro32"), ModelProfile::MacPro32));
+    assert!(matches!(ModelProfile::parse("MacBalanced"), ModelProfile::MacBalanced));
+  }
+
+  #[test]
+  fn model_profile_parses_legacy_mac_aliases() {
+    // Legacy saved configs must keep deserializing cleanly.
+    assert!(matches!(ModelProfile::parse("MacQuality14B"), ModelProfile::MacQuality14B));
+    assert!(matches!(ModelProfile::parse("MacLarge13B"), ModelProfile::MacLarge13B));
+    assert!(matches!(ModelProfile::parse("mac-14b"), ModelProfile::MacQuality14B));
+    assert!(matches!(ModelProfile::parse("mac-13b"), ModelProfile::MacLarge13B));
+  }
+
+  #[test]
+  fn model_profile_roundtrips_as_str() {
+    assert_eq!(ModelProfile::MacUltra64.as_str(), "MacUltra64");
+    assert_eq!(ModelProfile::MacPro32.as_str(), "MacPro32");
+    assert_eq!(ModelProfile::MacBalanced.as_str(), "MacBalanced");
+    assert_eq!(ModelProfile::MacQuality14B.as_str(), "MacQuality14B");
+    assert_eq!(ModelProfile::MacLarge13B.as_str(), "MacLarge13B");
+  }
+
+  #[test]
+  fn profile_params_mac_ultra64_has_large_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacUltra64, "organizer");
+    assert!(num_ctx >= 65536, "MacUltra64 organizer num_ctx should be >= 65536, got {}", num_ctx);
+    let (num_ctx_coder, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacUltra64, "coder");
+    assert!(num_ctx_coder >= 65536, "MacUltra64 coder num_ctx should be >= 65536, got {}", num_ctx_coder);
+  }
+
+  #[test]
+  fn profile_params_mac_pro32_has_32k_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacPro32, "organizer");
+    assert_eq!(num_ctx, 32768);
+  }
+
+  #[test]
+  fn profile_params_mac_balanced_has_16k_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacBalanced, "organizer");
+    assert_eq!(num_ctx, 16384);
+  }
+
+  #[test]
+  fn default_base_models_use_modern_qwen_gemma() {
+    // Organizer/coder on MacPro32 use modern Qwen2.5 14B Q4.
+    assert_eq!(
+      default_base_model_for("iris-organizer:latest", ModelProfile::MacPro32),
+      "qwen2.5:14b-instruct-q4_K_M"
+    );
+    assert_eq!(
+      default_base_model_for("iris-coder:latest", ModelProfile::MacPro32),
+      "qwen2.5-coder:14b-instruct-q4_K_M"
+    );
+    // Summarizer/vision on MacPro32.
+    assert_eq!(default_base_model_for("iris-summarizer:latest", ModelProfile::MacPro32), "gemma3:4b");
+    assert_eq!(default_base_model_for("iris-vision:latest", ModelProfile::MacPro32), "qwen2-vl:7b-instruct");
+    // MacUltra64 unified-friendly planner.
+    assert_eq!(
+      default_base_model_for("iris-organizer:latest", ModelProfile::MacUltra64),
+      "qwen4-planner-256k:latest"
+    );
+    // No stale llama2/codellama/llava defaults remain for any Mac tier.
+    for profile in [
+      ModelProfile::MacUltra64,
+      ModelProfile::MacPro32,
+      ModelProfile::MacBalanced,
+      ModelProfile::MacLarge13B,
+      ModelProfile::MacQuality14B,
+    ] {
+      for name in ["iris-organizer:latest", "iris-coder:latest", "iris-summarizer:latest", "iris-vision:latest"] {
+        let base = default_base_model_for(name, profile);
+        assert!(
+          !base.starts_with("llama2:") && !base.starts_with("codellama:") && !base.starts_with("llava:"),
+          "Stale default {} found for {} on {}",
+          base, name, profile.as_str()
+        );
+      }
+    }
   }
 }
 
