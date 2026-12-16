@@ -29,7 +29,7 @@ type AutocompleteFimSidecarConfig = {
   model: string;
 };
 
-type SidecarConfig = {
+export type SidecarConfig = {
   embedder: EmbedderSidecarConfig;
   qdrant: QdrantSidecarConfig;
   fastHelper: FastHelperSidecarConfig;
@@ -50,7 +50,7 @@ type SidecarHealthReport = {
   autocompleteFim: SidecarProbeItem;
 };
 
-export function SidecarSettingsPanel() {
+export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (config: SidecarConfig) => void }) {
   const [config, setConfig] = useState<SidecarConfig | null>(null);
   const [healthReport, setHealthReport] = useState<SidecarHealthReport | null>(null);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
@@ -89,6 +89,7 @@ export function SidecarSettingsPanel() {
       const saved = await invoke<SidecarConfig>("save_sidecar_config", { config });
       setConfig(saved);
       setSaveStatus("Saved");
+      onSidecarChange?.(saved);
       setTimeout(() => setSaveStatus(null), 3000);
     } catch (e: any) {
       setSaveStatus("Failed to save: " + (e?.message || e));
@@ -199,6 +200,49 @@ export function SidecarSettingsPanel() {
             onChange={(e) => updateField("embedder", "enabled", e.target.checked)}
           />
           <span style={{ fontSize: 12, color: "var(--app-text)", fontWeight: 700 }}>Embedder</span>
+          <span
+            className="sidecar-tooltip"
+            tabIndex={0}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 16,
+              height: 16,
+              borderRadius: "50%",
+              background: "rgba(122,148,187,0.25)",
+              color: "#9bb1d3",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "help",
+              position: "relative",
+            }}
+          >
+            ?
+            <span
+              style={{
+                display: "none",
+                position: "absolute",
+                bottom: "100%",
+                left: "50%",
+                transform: "translateX(-50%)",
+                marginBottom: 6,
+                padding: "8px 10px",
+                background: "#1a2332",
+                color: "#dbe9ff",
+                border: "1px solid rgba(122,148,187,0.4)",
+                borderRadius: 6,
+                fontSize: 11,
+                lineHeight: 1.4,
+                width: 280,
+                zIndex: 1000,
+                boxShadow: "0 4px 12px rgba(0,0,0,0.3)",
+              }}
+              className="sidecar-tooltip-text"
+            >
+              Converts code and notes into vectors for semantic search (bge-m3:latest, ~0.7–1.2 GB RAM).
+            </span>
+          </span>
           {healthReport && renderProbeBadge(healthReport.embedder)}
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -241,6 +285,49 @@ export function SidecarSettingsPanel() {
             onChange={(e) => updateField("qdrant", "enabled", e.target.checked)}
           />
           <span style={{ fontSize: 12, color: "var(--app-text)", fontWeight: 700 }}>Qdrant Vector Store</span>
+          <span
+            className="sidecar-tooltip"
+            tabIndex={0}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 16,
+              height: 16,
+              borderRadius: "50%",
+              background: "rgba(122,148,187,0.25)",
+              color: "#9bb1d3",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "help",
+              position: "relative",
+            }}
+          >
+            ?
+            <span
+              style={{
+                display: "none",
+                position: "absolute",
+                bottom: "100%",
+                left: "50%",
+                transform: "translateX(-50%)",
+                marginBottom: 6,
+                padding: "8px 10px",
+                background: "#1a2332",
+                color: "#dbe9ff",
+                border: "1px solid rgba(122,148,187,0.4)",
+                borderRadius: 6,
+                fontSize: 11,
+                lineHeight: 1.4,
+                width: 280,
+                zIndex: 1000,
+                boxShadow: "0 4px 12px rgba(0,0,0,0.3)",
+              }}
+              className="sidecar-tooltip-text"
+            >
+              Local vector database that stores and queries indexed project embeddings (localhost:6333).
+            </span>
+          </span>
           {healthReport && renderProbeBadge(healthReport.qdrant)}
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -283,6 +370,49 @@ export function SidecarSettingsPanel() {
             onChange={(e) => updateField("fastHelper", "enabled", e.target.checked)}
           />
           <span style={{ fontSize: 12, color: "var(--app-text)", fontWeight: 700 }}>Fast Helper</span>
+          <span
+            className="sidecar-tooltip"
+            tabIndex={0}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 16,
+              height: 16,
+              borderRadius: "50%",
+              background: "rgba(122,148,187,0.25)",
+              color: "#9bb1d3",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "help",
+              position: "relative",
+            }}
+          >
+            ?
+            <span
+              style={{
+                display: "none",
+                position: "absolute",
+                bottom: "100%",
+                left: "50%",
+                transform: "translateX(-50%)",
+                marginBottom: 6,
+                padding: "8px 10px",
+                background: "#1a2332",
+                color: "#dbe9ff",
+                border: "1px solid rgba(122,148,187,0.4)",
+                borderRadius: 6,
+                fontSize: 11,
+                lineHeight: 1.4,
+                width: 300,
+                zIndex: 1000,
+                boxShadow: "0 4px 12px rgba(0,0,0,0.3)",
+              }}
+              className="sidecar-tooltip-text"
+            >
+              Lightweight non-thinking model (~2 GB RAM, e.g. qwen2.5:3b) that offloads internal summaries and triage so your primary model stays focused on reasoning.
+            </span>
+          </span>
           {healthReport && renderProbeBadge(healthReport.fastHelper)}
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -325,6 +455,49 @@ export function SidecarSettingsPanel() {
             onChange={(e) => updateField("autocompleteFim", "enabled", e.target.checked)}
           />
           <span style={{ fontSize: 12, color: "var(--app-text)", fontWeight: 700 }}>Autocomplete FIM</span>
+          <span
+            className="sidecar-tooltip"
+            tabIndex={0}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 16,
+              height: 16,
+              borderRadius: "50%",
+              background: "rgba(122,148,187,0.25)",
+              color: "#9bb1d3",
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: "help",
+              position: "relative",
+            }}
+          >
+            ?
+            <span
+              style={{
+                display: "none",
+                position: "absolute",
+                bottom: "100%",
+                left: "50%",
+                transform: "translateX(-50%)",
+                marginBottom: 6,
+                padding: "8px 10px",
+                background: "#1a2332",
+                color: "#dbe9ff",
+                border: "1px solid rgba(122,148,187,0.4)",
+                borderRadius: 6,
+                fontSize: 11,
+                lineHeight: 1.4,
+                width: 300,
+                zIndex: 1000,
+                boxShadow: "0 4px 12px rgba(0,0,0,0.3)",
+              }}
+              className="sidecar-tooltip-text"
+            >
+              Fill-in-the-middle base model (~4.7 GB RAM) for offline inline code completion; leave off on 64 GB Macs if running heavy IDEs alongside a 35B model.
+            </span>
+          </span>
           {healthReport && renderProbeBadge(healthReport.autocompleteFim)}
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>

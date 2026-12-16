@@ -1,12 +1,31 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
+export interface DirectModelBindings {
+  organizerModel: string;
+  coderModel: string;
+  visionModel: string;
+  summarizerModel: string;
+  unifiedSingleModel: boolean;
+}
+
 type OllamaInstalledModel = {
   name: string;
   sizeBytes: number;
   parameterSize?: string;
   quantization?: string;
   modifiedAt?: string;
+};
+
+type ModelRuntimeParams = {
+  numCtx?: number;
+  numKeep?: number;
+  numPredict?: number;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  repeatPenalty?: number;
+  repeatLastN?: number;
 };
 
 type ModelConfig = {
@@ -23,9 +42,26 @@ type ModelConfig = {
   unifiedSingleModel: boolean;
   keepAlive?: string;
   ollamaBaseUrl?: string;
+  modelParams?: Record<string, ModelRuntimeParams>;
 };
 
-export function DirectModelPanel() {
+type ProfileBlueprint = {
+  profile: string;
+  scaleLabel: string;
+  organizerCtx: number;
+  numPredict: number;
+  plannerBudget: number;
+  reposEnabled: boolean;
+  mcpMode: string;
+  recommendedModel: string;
+  recommendedEmbedder: string;
+  bestInstalledModel?: string | null;
+  recommendedInstalled: boolean;
+};
+
+const isLegacyWrapperTag = (name: string) => String(name || "").toLowerCase().startsWith("iris-");
+
+export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bindings: DirectModelBindings) => void }) {
   const [installedModels, setInstalledModels] = useState<OllamaInstalledModel[]>([]);
   const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
   const [modelfilesDir, setModelfilesDir] = useState("");
@@ -61,6 +97,35 @@ export function DirectModelPanel() {
       setCoderModel(config.coderModel || "");
       setVisionModel(config.visionModel || "");
       setSummarizerModel(config.summarizerModel || "");
+
+      // Retire the legacy iris-* wrapper fallback: when the organizer binding is
+      // empty or still an iris-* tag and real chat models are installed, auto-bind
+      // the best installed model from the profile blueprint and persist it.
+      const organizer = (config.organizerModel || "").trim();
+      const needsRebind = !organizer || isLegacyWrapperTag(organizer);
+      if (needsRebind) {
+        try {
+          const flags = await invoke<{ modelProfile?: string }>("get_setup_flags");
+          const blueprint = await invoke<ProfileBlueprint>("get_profile_blueprint", {
+            profile: (flags?.modelProfile || "Medium").trim() || "Medium",
+            baseUrl: config.ollamaBaseUrl || ollamaBaseUrl,
+          });
+          const best = (blueprint.bestInstalledModel || "").trim();
+          if (best && models.some((m) => m.name === best)) {
+            setOrganizerModel(best);
+            const updated: ModelConfig = {
+              ...config,
+              organizerModel: best,
+            };
+            await invoke("save_model_config", { config: updated });
+            setModelConfig(updated);
+            setSaveStatus(`Auto-bound organizer to ${best} (legacy iris-* wrapper retired).`);
+            setTimeout(() => setSaveStatus(null), 5000);
+          }
+        } catch {
+          // Blueprint unavailable (e.g. Ollama offline) — keep current binding.
+        }
+      }
     } catch (e: any) {
       setSaveStatus("Failed to load: " + (e?.message || e));
     } finally {
@@ -83,6 +148,14 @@ export function DirectModelPanel() {
       };
       await invoke("save_model_config", { config: updated });
       setSaveStatus("Saved — changes hot-applied, no restart needed.");
+      // Notify parent of binding changes so Modelfile Customizer can update
+      onBindingsChange?.({
+        organizerModel,
+        coderModel,
+        visionModel,
+        summarizerModel,
+        unifiedSingleModel,
+      });
       setTimeout(() => setSaveStatus(null), 4000);
     } catch (e: any) {
       setSaveStatus("Failed to save: " + (e?.message || e));
@@ -103,6 +176,11 @@ export function DirectModelPanel() {
     onChange: (v: string) => void,
     hint?: string
   ) {
+    // Legacy iris-* wrapper tags are hidden from the primary dropdown unless
+    // they are currently bound (so an existing binding never silently changes).
+    const visibleModels = installedModels.filter(
+      (m) => !isLegacyWrapperTag(m.name) || m.name === value
+    );
     const customValue = value && !installedModels.some((m) => m.name === value);
     return (
       <div style={{ marginBottom: 12 }}>
@@ -127,8 +205,8 @@ export function DirectModelPanel() {
             fontSize: 12,
           }}
         >
-          <option value="">Auto (iris-* wrapper)</option>
-          {installedModels.map((m) => (
+          <option value="">Not bound (uses profile defaults)</option>
+          {visibleModels.map((m) => (
             <option key={m.name} value={m.name}>
               {m.name} {m.parameterSize ? `(${m.parameterSize})` : ""} {m.quantization ? m.quantization : ""}
             </option>

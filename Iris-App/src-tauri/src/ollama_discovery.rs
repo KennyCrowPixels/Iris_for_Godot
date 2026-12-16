@@ -2,6 +2,7 @@
 //! Ollama instance. Kept deliberately small and side-effect free except for
 //! the single `list_ollama_models` command.
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 /// A single model as reported by `GET /api/tags`.
@@ -94,6 +95,128 @@ pub async fn list_ollama_models(
         .await
         .map_err(|e| format!("Invalid JSON from {base}/api/tags: {e}"))?;
     Ok(parse_tags_response(&body))
+}
+
+/// One-click model pull: streams `POST {base}/api/pull` progress frames and
+/// emits Tauri event "ollama-pull-progress" with
+/// `{ model, status, completed, total, percent, done, error }`.
+/// Returns Ok("pulled") on completion or a clear Err(...) on failure.
+#[tauri::command]
+pub async fn pull_ollama_model(
+    app: tauri::AppHandle,
+    base_url: Option<String>,
+    model: String,
+) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let model = model.trim().to_string();
+    if model.is_empty() {
+        return Err("Model name is empty".to_string());
+    }
+    let base = resolve_base_url(&app, base_url);
+    // Large pulls can run for a long time; keep the connection alive but fail fast on connect.
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let resp = client
+        .post(format!("{base}/api/pull"))
+        .json(&serde_json::json!({ "name": model, "stream": true }))
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Ollama at {base}: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_else(|_| "<no body>".to_string());
+        let _ = app.emit(
+            "ollama-pull-progress",
+            serde_json::json!({
+                "model": model,
+                "status": "error",
+                "completed": 0u64,
+                "total": 0u64,
+                "percent": 0f64,
+                "done": false,
+                "error": format!("Ollama returned HTTP {status}: {text}"),
+            }),
+        );
+        return Err(format!("Ollama returned HTTP {status} for {base}/api/pull: {text}"));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut last_error: Option<String> = None;
+    let mut saw_success = false;
+
+    loop {
+        let chunk = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(7200)) => None,
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| format!("Pull stream error: {e}"))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        // Process newline-delimited JSON progress frames.
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let status = frame
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let completed = frame.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total = frame.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let percent = if total > 0 {
+                ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let done = frame
+                .get("done")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let frame_error = frame
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if frame_error.is_some() {
+                last_error = frame_error.clone();
+            }
+            if status.eq_ignore_ascii_case("success") {
+                saw_success = true;
+            }
+            let _ = app.emit(
+                "ollama-pull-progress",
+                serde_json::json!({
+                    "model": model,
+                    "status": status,
+                    "completed": completed,
+                    "total": total,
+                    "percent": percent,
+                    "done": done,
+                    "error": frame_error,
+                }),
+            );
+        }
+    }
+
+    if let Some(err) = last_error {
+        return Err(format!("Pull of {model} failed: {err}"));
+    }
+    if !saw_success {
+        return Err(format!("Pull of {model} ended without a success frame"));
+    }
+    Ok("pulled".to_string())
 }
 
 #[cfg(test)]

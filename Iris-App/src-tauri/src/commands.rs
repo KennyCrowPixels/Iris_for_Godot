@@ -8327,8 +8327,11 @@ const MODEL_FILES: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone, Copy)]
-enum ModelProfile {
+pub(crate) enum ModelProfile {
   // --- Apple Silicon unified-memory tiers (modern, RAM-driven) ---
+  MacStudio512, // ram_gb >= 384.0 — 512GB-class Macs (M3/M5 Ultra Studio)
+  MacStudio256, // ram_gb >= 192.0 — 256GB-class Macs (M-Ultra)
+  MacStudio128, // ram_gb >= 96.0 — 128GB-class Macs (M-Max / Ultra)
   MacUltra64,   // ram_gb >= 48.0 — 64GB-class Macs (M2/M3/M4 Max/Ultra)
   MacPro32,     // ram_gb >= 24.0 — 32GB-class Macs (M2/M3/M4 Pro)
   MacBalanced,  // ram_gb >= 15.0 — 16GB-class Macs (base M-series)
@@ -8347,6 +8350,9 @@ enum ModelProfile {
 impl ModelProfile {
   fn as_str(&self) -> &'static str {
     match self {
+      Self::MacStudio512 => "MacStudio512",
+      Self::MacStudio256 => "MacStudio256",
+      Self::MacStudio128 => "MacStudio128",
       Self::MacUltra64 => "MacUltra64",
       Self::MacPro32 => "MacPro32",
       Self::MacBalanced => "MacBalanced",
@@ -8363,6 +8369,9 @@ impl ModelProfile {
 
   fn parse(s: &str) -> Self {
     match s.trim().to_ascii_lowercase().as_str() {
+      "macstudio512" | "mac-studio-512" | "mac-studio512" => Self::MacStudio512,
+      "macstudio256" | "mac-studio-256" | "mac-studio256" => Self::MacStudio256,
+      "macstudio128" | "mac-studio-128" | "mac-studio128" => Self::MacStudio128,
       "macultra64" | "mac-ultra-64" | "mac-ultra64" => Self::MacUltra64,
       "macpro32" | "mac-pro-32" | "mac-pro32" => Self::MacPro32,
       "macbalanced" | "mac-7b" => Self::MacBalanced,
@@ -8382,6 +8391,21 @@ impl ModelProfile {
 fn default_base_model_for(custom_name: &str, profile: ModelProfile) -> &'static str {
   match (custom_name, profile) {
     // --- Apple Silicon unified-memory tiers ---
+    ("iris-organizer:latest", ModelProfile::MacStudio512) => "qwen4-planner-256k:latest",
+    ("iris-coder:latest", ModelProfile::MacStudio512) => "qwen4-planner-256k:latest",
+    ("iris-summarizer:latest", ModelProfile::MacStudio512) => "qwen3.5:4b",
+    ("iris-vision:latest", ModelProfile::MacStudio512) => "qwen4-planner-256k:latest",
+
+    ("iris-organizer:latest", ModelProfile::MacStudio256) => "qwen4-planner-256k:latest",
+    ("iris-coder:latest", ModelProfile::MacStudio256) => "qwen4-planner-256k:latest",
+    ("iris-summarizer:latest", ModelProfile::MacStudio256) => "qwen3.5:4b",
+    ("iris-vision:latest", ModelProfile::MacStudio256) => "qwen4-planner-256k:latest",
+
+    ("iris-organizer:latest", ModelProfile::MacStudio128) => "qwen4-planner-256k:latest",
+    ("iris-coder:latest", ModelProfile::MacStudio128) => "qwen4-planner-256k:latest",
+    ("iris-summarizer:latest", ModelProfile::MacStudio128) => "qwen3.5:4b",
+    ("iris-vision:latest", ModelProfile::MacStudio128) => "qwen4-planner-256k:latest",
+
     ("iris-organizer:latest", ModelProfile::MacUltra64) => "qwen4-planner-256k:latest",
     ("iris-coder:latest", ModelProfile::MacUltra64) => "qwen4-planner-256k:latest",
     ("iris-summarizer:latest", ModelProfile::MacUltra64) => "qwen3.5:4b",
@@ -8719,6 +8743,18 @@ pub struct ApplyModelProfileResult {
 fn profile_params(profile: ModelProfile, role: &str) -> (usize, usize, usize, f32, f32, usize, f32, usize) {
   match (profile, role) {
     // --- Apple Silicon unified-memory tiers ---
+    // MacStudio512 / MacStudio256: 192-512GB-class — 256K organizer, 128K coder contexts
+    (ModelProfile::MacStudio512 | ModelProfile::MacStudio256, "organizer") => (262144, 96, 8192, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacStudio512 | ModelProfile::MacStudio256, "coder") => (131072, 64, 6144, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacStudio512 | ModelProfile::MacStudio256, "summarizer") => (8192, 32, 512, 0.10, 0.60, 24, 1.10, 128),
+    (ModelProfile::MacStudio512 | ModelProfile::MacStudio256, "vision") => (16384, 64, 2048, 0.20, 0.90, 40, 1.07, 192),
+
+    // MacStudio128: 96-128GB-class — 128K organizer, 64K coder contexts
+    (ModelProfile::MacStudio128, "organizer") => (131072, 64, 6144, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacStudio128, "coder") => (65536, 64, 4096, 0.18, 0.92, 48, 1.06, 192),
+    (ModelProfile::MacStudio128, "summarizer") => (8192, 32, 512, 0.10, 0.60, 24, 1.10, 128),
+    (ModelProfile::MacStudio128, "vision") => (16384, 64, 2048, 0.20, 0.90, 40, 1.07, 192),
+
     // MacUltra64: 64GB-class — huge context windows (65536, capped 131072)
     (ModelProfile::MacUltra64, "organizer" | "coder") => (65536, 64, 4096, 0.18, 0.92, 48, 1.06, 192),
     (ModelProfile::MacUltra64, "summarizer") => (8192, 32, 512, 0.10, 0.60, 24, 1.10, 128),
@@ -8903,7 +8939,13 @@ fn probe_vram() -> (f64, String, String) {
 ///   >= 15 GB -> "MacBalanced"  (16GB-class base M-series)
 ///   <  15 GB -> "Low"
 pub(crate) fn detect_apple_silicon_profile(ram_gb: f64) -> &'static str {
-  if ram_gb >= 48.0 {
+  if ram_gb >= 384.0 {
+    "MacStudio512"
+  } else if ram_gb >= 192.0 {
+    "MacStudio256"
+  } else if ram_gb >= 96.0 {
+    "MacStudio128"
+  } else if ram_gb >= 48.0 {
     "MacUltra64"
   } else if ram_gb >= 24.0 {
     "MacPro32"
@@ -8926,6 +8968,9 @@ pub fn detect_hardware_profile() -> Result<HardwareProfile, String> {
   if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     let profile = detect_apple_silicon_profile(ram_gb);
     let note = match profile {
+      "MacStudio512" => format!("{ram_gb:.1} GB unified memory. 512GB-class: 120B-400B+ MoE with 256K organizer contexts."),
+      "MacStudio256" => format!("{ram_gb:.1} GB unified memory. 256GB-class: 70B-120B+ models with 256K organizer contexts."),
+      "MacStudio128" => format!("{ram_gb:.1} GB unified memory. 128GB-class: 70B Q4 or 35B+ MoE with 128K contexts."),
       "MacUltra64" => format!("{ram_gb:.1} GB unified memory. 64GB-class: huge contexts (65K, cap 131K) with the 256K planner are comfortable."),
       "MacPro32" => format!("{ram_gb:.1} GB unified memory. 32GB-class: 14B Q4 with a 32K context fits with room for other apps."),
       "MacBalanced" => format!("{ram_gb:.1} GB unified memory. 16GB-class: 7B Q4 with a 16K context; keep one resident model."),
@@ -9069,7 +9114,14 @@ fn parse_modelfile_from_model(raw: &str) -> String {
     .unwrap_or_default()
 }
 
-fn parse_modelfile_params(raw: &str) -> Vec<ModelfileParam> {
+/// Strip commas and whitespace from a numeric parameter string so that
+/// formatted values like "65,536" parse cleanly as 65536 instead of silently
+/// truncating to 65.
+pub(crate) fn sanitize_numeric_param(value: &str) -> String {
+  value.chars().filter(|c| !c.is_whitespace() && *c != ',').collect()
+}
+
+pub(crate) fn parse_modelfile_params(raw: &str) -> Vec<ModelfileParam> {
   let param_re = match Regex::new(r"(?im)^\s*PARAMETER\s+([A-Za-z0-9_.-]+)\s+(.+?)\s*$") {
     Ok(r) => r,
     Err(_) => return Vec::new(),
@@ -9083,9 +9135,15 @@ fn parse_modelfile_params(raw: &str) -> Vec<ModelfileParam> {
       if key.is_empty() || value.is_empty() {
         None
       } else {
+        // Sanitize numeric params: strip commas/whitespace so "65,536" -> "65536"
+        let sanitized_value = if key.starts_with("num_") || key.starts_with("top_") || key.starts_with("repeat_") {
+          sanitize_numeric_param(value)
+        } else {
+          value.to_string()
+        };
         Some(ModelfileParam {
           key: key.to_string(),
-          value: value.to_string(),
+          value: sanitized_value,
         })
       }
     })
@@ -9104,6 +9162,30 @@ pub struct CustomModelDef {
   pub nickname: String,
   pub enabled: bool,
   pub note: String,
+}
+
+/// Per-model runtime parameter overrides for a directly bound Ollama tag.
+/// Every field is optional; `None` means "use the profile/budget default".
+/// These hot-apply through `apply_role_params_to_options` with zero restart.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRuntimeParams {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub num_ctx: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub num_keep: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub num_predict: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub temperature: Option<f32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub top_p: Option<f32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub top_k: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub repeat_penalty: Option<f32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub repeat_last_n: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -9144,6 +9226,11 @@ pub struct ModelConfig {
   /// Ollama base URL override (default "http://127.0.0.1:11434").
   #[serde(default)]
   pub ollama_base_url: Option<String>,
+  /// Per-model runtime parameter overrides keyed by bound Ollama tag
+  /// (e.g. "qwen4-planner-256k:latest"). Checked first by
+  /// `apply_role_params_to_options` before legacy Modelfile params.
+  #[serde(default)]
+  pub model_params: std::collections::HashMap<String, ModelRuntimeParams>,
 }
 
 fn default_true() -> bool { true }
@@ -9164,6 +9251,7 @@ impl Default for ModelConfig {
       unified_single_model: false,
       keep_alive: None,
       ollama_base_url: None,
+      model_params: std::collections::HashMap::new(),
     }
   }
 }
@@ -9283,6 +9371,144 @@ mod model_config_tests {
     assert_eq!(restored.ollama_base_url.as_deref(), Some("http://192.168.1.10:11434"));
     assert!(restored.unified_single_model);
   }
+
+  #[test]
+  fn model_runtime_params_roundtrip_camel_case() {
+    let params = ModelRuntimeParams {
+      num_ctx: Some(65536),
+      num_keep: Some(64),
+      num_predict: Some(4096),
+      temperature: Some(0.18),
+      top_p: Some(0.92),
+      top_k: Some(48),
+      repeat_penalty: Some(1.06),
+      repeat_last_n: Some(192),
+    };
+    let json = serde_json::to_string(&params).unwrap();
+    assert!(json.contains("\"numCtx\":65536"), "expected camelCase numCtx in {json}");
+    assert!(json.contains("\"numPredict\":4096"), "expected camelCase numPredict in {json}");
+    assert!(json.contains("\"repeatLastN\":192"), "expected camelCase repeatLastN in {json}");
+    let restored: ModelRuntimeParams = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.num_ctx, Some(65536));
+    assert_eq!(restored.num_keep, Some(64));
+    assert_eq!(restored.num_predict, Some(4096));
+    assert_eq!(restored.temperature, Some(0.18));
+    assert_eq!(restored.top_p, Some(0.92));
+    assert_eq!(restored.top_k, Some(48));
+    assert_eq!(restored.repeat_penalty, Some(1.06));
+    assert_eq!(restored.repeat_last_n, Some(192));
+  }
+
+  #[test]
+  fn model_runtime_params_partial_overrides_serialize_without_none_fields() {
+    let params = ModelRuntimeParams { num_ctx: Some(32768), ..Default::default() };
+    let json = serde_json::to_string(&params).unwrap();
+    assert!(json.contains("\"numCtx\":32768"));
+    assert!(!json.contains("numPredict"), "None fields must be skipped: {json}");
+    assert!(!json.contains("temperature"), "None fields must be skipped: {json}");
+    // A config with a model_params map round-trips through JSON cleanly.
+    let mut map = std::collections::HashMap::new();
+    map.insert("qwen4-planner-256k:latest".to_string(), params);
+    let config = ModelConfig { model_params: map, ..Default::default() };
+    let json = serde_json::to_string(&config).unwrap();
+    let restored: ModelConfig = serde_json::from_str(&json).unwrap();
+    let entry = restored.model_params.get("qwen4-planner-256k:latest").unwrap();
+    assert_eq!(entry.num_ctx, Some(32768));
+    assert!(entry.num_predict.is_none());
+  }
+
+  #[test]
+  fn legacy_model_config_json_without_model_params_still_deserializes() {
+    let legacy = r#"{"coderEnabled":true,"visionEnabled":true,"summarizerEnabled":true,"customModels":[],"modelNotes":{},"statusVerbs":{}}"#;
+    let config: ModelConfig = serde_json::from_str(legacy).unwrap();
+    assert!(config.model_params.is_empty());
+  }
+
+  #[test]
+  fn pick_best_installed_model_excludes_wrappers_embedders_and_base_models() {
+    let installed = vec![
+      "iris-organizer:latest".to_string(),
+      "bge-m3:latest".to_string(),
+      "qwen2.5-coder:7b-base".to_string(),
+      "qwen4-planner-256k:latest".to_string(),
+    ];
+    // On MacUltra64 the 256K planner wins over everything else installed.
+    assert_eq!(
+      pick_best_installed_model_for_profile(&installed, ModelProfile::MacUltra64).as_deref(),
+      Some("qwen4-planner-256k:latest")
+    );
+    // Embedders, FIM -base models and iris-* wrappers are never returned.
+    let only_junk = vec![
+      "iris-coder:latest".to_string(),
+      "bge-m3:latest".to_string(),
+      "nomic-embed-text:latest".to_string(),
+      "qwen3:14b-base".to_string(),
+    ];
+    assert_eq!(pick_best_installed_model_for_profile(&only_junk, ModelProfile::MacUltra64), None);
+    // Empty install list yields no best model.
+    assert_eq!(pick_best_installed_model_for_profile(&[], ModelProfile::MacPro32), None);
+  }
+
+  #[test]
+  fn pick_best_installed_model_prefers_size_class_per_tier() {
+    // MacPro32 (24-32 GB) prefers a 14B-32B chat model.
+    let installed = vec![
+      "qwen2.5:3b".to_string(),
+      "qwen3:14b".to_string(),
+      "qwen4:35b-a3b".to_string(),
+    ];
+    assert_eq!(
+      pick_best_installed_model_for_profile(&installed, ModelProfile::MacPro32).as_deref(),
+      Some("qwen3:14b")
+    );
+    // MacBalanced (16 GB) prefers 4B-14B.
+    assert_eq!(
+      pick_best_installed_model_for_profile(&installed, ModelProfile::MacBalanced).as_deref(),
+      Some("qwen3:14b")
+    );
+    // Low/Minimal prefer 1.5B-4B.
+    assert_eq!(
+      pick_best_installed_model_for_profile(&installed, ModelProfile::Low).as_deref(),
+      Some("qwen2.5:3b")
+    );
+    // When nothing matches the class, fall back to the strongest model.
+    let small_only = vec!["qwen2.5:3b".to_string()];
+    assert_eq!(
+      pick_best_installed_model_for_profile(&small_only, ModelProfile::MacUltra64).as_deref(),
+      Some("qwen2.5:3b")
+    );
+  }
+
+  #[test]
+  fn recommended_model_and_installed_detection_per_profile() {
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacStudio512), "qwen4:35b-a3b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacStudio256), "qwen4:35b-a3b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacStudio128), "qwen4:35b-a3b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacUltra64), "qwen4:35b-a3b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacPro32), "qwen3:14b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::Ultra), "qwen3:14b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::High), "qwen3:14b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MacBalanced), "qwen3:8b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::MediumHigh), "qwen3:8b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::Medium), "qwen3.5:4b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::Low), "qwen2.5:3b");
+    assert_eq!(recommended_model_for_profile(ModelProfile::Minimal), "qwen2.5:3b");
+    // The 256K planner counts as a matching variant of qwen4:35b-a3b.
+    let installed = vec!["qwen4-planner-256k:latest".to_string()];
+    assert!(recommended_model_installed(&installed, "qwen4:35b-a3b"));
+    assert!(!recommended_model_installed(&installed, "qwen3:14b"));
+    // Blueprint payload sanity for MacUltra64.
+    let blueprint = build_profile_blueprint("MacUltra64", &installed);
+    assert_eq!(blueprint.profile, "MacUltra64");
+    assert_eq!(blueprint.scale_label, "Pro 64 (48–64 GB)");
+    assert_eq!(blueprint.organizer_ctx, 65536);
+    assert_eq!(blueprint.recommended_model, "qwen4:35b-a3b");
+    assert_eq!(blueprint.recommended_embedder, "bge-m3:latest");
+    assert_eq!(blueprint.best_installed_model.as_deref(), Some("qwen4-planner-256k:latest"));
+    assert!(blueprint.recommended_installed);
+    assert!(blueprint.repos_enabled);
+    assert_eq!(blueprint.mcp_mode, "Full");
+  }
 }
 
 #[cfg(test)]
@@ -9291,6 +9517,12 @@ mod apple_silicon_profile_tests {
 
   #[test]
   fn detect_apple_silicon_profile_maps_ram_tiers() {
+    assert_eq!(detect_apple_silicon_profile(512.0), "MacStudio512");
+    assert_eq!(detect_apple_silicon_profile(384.0), "MacStudio512");
+    assert_eq!(detect_apple_silicon_profile(256.0), "MacStudio256");
+    assert_eq!(detect_apple_silicon_profile(192.0), "MacStudio256");
+    assert_eq!(detect_apple_silicon_profile(128.0), "MacStudio128");
+    assert_eq!(detect_apple_silicon_profile(96.0), "MacStudio128");
     assert_eq!(detect_apple_silicon_profile(64.0), "MacUltra64");
     assert_eq!(detect_apple_silicon_profile(48.0), "MacUltra64");
     assert_eq!(detect_apple_silicon_profile(32.0), "MacPro32");
@@ -9302,6 +9534,9 @@ mod apple_silicon_profile_tests {
 
   #[test]
   fn model_profile_parses_new_apple_silicon_variants() {
+    assert!(matches!(ModelProfile::parse("MacStudio512"), ModelProfile::MacStudio512));
+    assert!(matches!(ModelProfile::parse("MacStudio256"), ModelProfile::MacStudio256));
+    assert!(matches!(ModelProfile::parse("MacStudio128"), ModelProfile::MacStudio128));
     assert!(matches!(ModelProfile::parse("MacUltra64"), ModelProfile::MacUltra64));
     assert!(matches!(ModelProfile::parse("MacPro32"), ModelProfile::MacPro32));
     assert!(matches!(ModelProfile::parse("MacBalanced"), ModelProfile::MacBalanced));
@@ -9318,11 +9553,38 @@ mod apple_silicon_profile_tests {
 
   #[test]
   fn model_profile_roundtrips_as_str() {
+    assert_eq!(ModelProfile::MacStudio512.as_str(), "MacStudio512");
+    assert_eq!(ModelProfile::MacStudio256.as_str(), "MacStudio256");
+    assert_eq!(ModelProfile::MacStudio128.as_str(), "MacStudio128");
     assert_eq!(ModelProfile::MacUltra64.as_str(), "MacUltra64");
     assert_eq!(ModelProfile::MacPro32.as_str(), "MacPro32");
     assert_eq!(ModelProfile::MacBalanced.as_str(), "MacBalanced");
     assert_eq!(ModelProfile::MacQuality14B.as_str(), "MacQuality14B");
     assert_eq!(ModelProfile::MacLarge13B.as_str(), "MacLarge13B");
+  }
+
+  #[test]
+  fn profile_params_mac_studio512_has_256k_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio512, "organizer");
+    assert_eq!(num_ctx, 262144, "MacStudio512 organizer num_ctx should be 262144");
+    let (num_ctx_coder, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio512, "coder");
+    assert_eq!(num_ctx_coder, 131072, "MacStudio512 coder num_ctx should be 131072");
+  }
+
+  #[test]
+  fn profile_params_mac_studio256_has_256k_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio256, "organizer");
+    assert_eq!(num_ctx, 262144, "MacStudio256 organizer num_ctx should be 262144");
+    let (num_ctx_coder, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio256, "coder");
+    assert_eq!(num_ctx_coder, 131072, "MacStudio256 coder num_ctx should be 131072");
+  }
+
+  #[test]
+  fn profile_params_mac_studio128_has_128k_context() {
+    let (num_ctx, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio128, "organizer");
+    assert_eq!(num_ctx, 131072, "MacStudio128 organizer num_ctx should be 131072");
+    let (num_ctx_coder, _, _, _, _, _, _, _) = profile_params(ModelProfile::MacStudio128, "coder");
+    assert_eq!(num_ctx_coder, 65536, "MacStudio128 coder num_ctx should be 65536");
   }
 
   #[test]
@@ -9347,6 +9609,27 @@ mod apple_silicon_profile_tests {
 
   #[test]
   fn default_base_models_use_modern_qwen_gemma() {
+    // Organizer/coder on MacStudio512 use the 256K planner.
+    assert_eq!(
+      default_base_model_for("iris-organizer:latest", ModelProfile::MacStudio512),
+      "qwen4-planner-256k:latest"
+    );
+    assert_eq!(
+      default_base_model_for("iris-coder:latest", ModelProfile::MacStudio512),
+      "qwen4-planner-256k:latest"
+    );
+    assert_eq!(default_base_model_for("iris-summarizer:latest", ModelProfile::MacStudio512), "qwen3.5:4b");
+    assert_eq!(default_base_model_for("iris-vision:latest", ModelProfile::MacStudio512), "qwen4-planner-256k:latest");
+    // Organizer/coder on MacStudio256 use the 256K planner.
+    assert_eq!(
+      default_base_model_for("iris-organizer:latest", ModelProfile::MacStudio256),
+      "qwen4-planner-256k:latest"
+    );
+    // Organizer/coder on MacStudio128 use the 256K planner.
+    assert_eq!(
+      default_base_model_for("iris-organizer:latest", ModelProfile::MacStudio128),
+      "qwen4-planner-256k:latest"
+    );
     // Organizer/coder on MacPro32 use modern Qwen2.5 14B Q4.
     assert_eq!(
       default_base_model_for("iris-organizer:latest", ModelProfile::MacPro32),
@@ -9366,6 +9649,9 @@ mod apple_silicon_profile_tests {
     );
     // No stale llama2/codellama/llava defaults remain for any Mac tier.
     for profile in [
+      ModelProfile::MacStudio512,
+      ModelProfile::MacStudio256,
+      ModelProfile::MacStudio128,
       ModelProfile::MacUltra64,
       ModelProfile::MacPro32,
       ModelProfile::MacBalanced,
@@ -9381,6 +9667,14 @@ mod apple_silicon_profile_tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn sanitize_numeric_param_strips_commas_and_whitespace() {
+    assert_eq!(sanitize_numeric_param("65,536"), "65536");
+    assert_eq!(sanitize_numeric_param(" 131,072 "), "131072");
+    assert_eq!(sanitize_numeric_param("262144"), "262144");
+    assert_eq!(sanitize_numeric_param("0.18"), "0.18");
   }
 }
 
@@ -9406,6 +9700,224 @@ pub fn save_model_config(app: tauri::AppHandle, config: ModelConfig) -> Result<(
   let path = model_config_path(&app)?;
   let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
   atomic_write_json(&path, &json)
+}
+
+// ---------------------------------------------------------------------------
+// Profile Blueprint — transparent summary of what a profile controls,
+// including the canonical recommended model and the best installed match.
+// ---------------------------------------------------------------------------
+
+/// Human-friendly scale label for a profile (e.g. "Pro 64", "Studio 128").
+pub(crate) fn profile_scale_label(profile: ModelProfile) -> &'static str {
+  match profile {
+    ModelProfile::MacStudio512 => "Max (384–512 GB)",
+    ModelProfile::MacStudio256 => "Studio 256 (192–256 GB)",
+    ModelProfile::MacStudio128 => "Studio 128 (96–128 GB)",
+    ModelProfile::MacUltra64 => "Pro 64 (48–64 GB)",
+    ModelProfile::MacPro32 => "Standard 32 (24–32 GB)",
+    ModelProfile::MacBalanced => "Baseline 16 (12–16 GB)",
+    ModelProfile::MacLarge13B => "Legacy 13B",
+    ModelProfile::MacQuality14B => "Legacy 14B",
+    ModelProfile::Ultra => "Ultra (VRAM ≥ 16 GB)",
+    ModelProfile::High => "High (VRAM ≥ 12 GB)",
+    ModelProfile::MediumHigh => "Medium-High (8 GB VRAM + 32 GB RAM)",
+    ModelProfile::Medium => "Medium (6–8 GB VRAM + 16 GB RAM)",
+    ModelProfile::Low => "Low (VRAM ≤ 4 GB or RAM < 16 GB)",
+    ModelProfile::Minimal => "Minimal (CPU only)",
+  }
+}
+
+/// Canonical Ollama tag recommended for a profile's memory class.
+pub(crate) fn recommended_model_for_profile(profile: ModelProfile) -> &'static str {
+  match profile {
+    ModelProfile::MacStudio512 | ModelProfile::MacStudio256 | ModelProfile::MacStudio128 | ModelProfile::MacUltra64 => "qwen4:35b-a3b",
+    ModelProfile::MacPro32 | ModelProfile::Ultra | ModelProfile::High => "qwen3:14b",
+    ModelProfile::MacBalanced | ModelProfile::MediumHigh => "qwen3:8b",
+    ModelProfile::Medium => "qwen3.5:4b",
+    ModelProfile::Low | ModelProfile::Minimal | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B => "qwen2.5:3b",
+  }
+}
+
+/// True when `name` is an embedding model (never a chat candidate).
+pub(crate) fn is_embedder_model(name: &str) -> bool {
+  let lower = name.to_lowercase();
+  lower.contains("bge") || lower.contains("embed") || lower.contains("nomic") || lower.contains("mxbai")
+}
+
+/// True when `name` is a legacy iris-* wrapper tag.
+pub(crate) fn is_legacy_wrapper_model(name: &str) -> bool {
+  name.to_lowercase().starts_with("iris-")
+}
+
+/// True when `name` is a FIM "-base" completion model (not chat-tuned).
+/// Checks all colon-separated segments so tags like "qwen3:14b-base" and
+/// "qwen2.5-coder:7b-base:latest" are correctly identified.
+pub(crate) fn is_base_model(name: &str) -> bool {
+  name.split(':').any(|part| part.to_lowercase().ends_with("-base"))
+}
+
+/// True when a model tag is eligible as a chat binding candidate.
+pub(crate) fn is_chat_candidate(name: &str) -> bool {
+  !is_embedder_model(name) && !is_legacy_wrapper_model(name) && !is_base_model(name)
+}
+
+/// Extract the parameter-size label (e.g. "35B", "14B", "3B") from a tag, if present.
+fn model_size_billions(name: &str) -> Option<f64> {
+  let base = name.split(':').next().unwrap_or("").to_lowercase();
+  let mut digits = String::new();
+  let mut saw_digit = false;
+  for ch in base.chars() {
+    if ch.is_ascii_digit() || ch == '.' {
+      digits.push(ch);
+      saw_digit = true;
+    } else if saw_digit {
+      break;
+    }
+  }
+  if !saw_digit { return None; }
+  digits.parse::<f64>().ok()
+}
+
+/// True when `installed` satisfies the recommended tag `recommended`
+/// (exact match, or a known matching variant like qwen4-planner-256k for qwen4:35b-a3b).
+pub(crate) fn recommended_model_installed(installed: &[String], recommended: &str) -> bool {
+  let rec = recommended.to_lowercase();
+  let rec_base = rec.split(':').next().unwrap_or("");
+  installed.iter().any(|name| {
+    let lower = name.to_lowercase();
+    let base = lower.split(':').next().unwrap_or("");
+    lower == rec
+      || base == rec_base
+      || (rec_base == "qwen4" && (base == "qwen4-planner-256k" || base.starts_with("qwen4-planner")))
+  })
+}
+
+/// Pick the best installed chat model for a profile's memory class.
+/// Excludes embedders, FIM `-base` models, and legacy iris-* wrappers.
+/// Prefers the 256K planner / 30B+ on 48 GB+ tiers, 14B–32B on 24–32 GB,
+/// 4B–14B on 8–16 GB, 1.5B–4B on Light/Minimal, and finally falls back to
+/// the strongest remaining non-embedder/non-wrapper model if available.
+pub(crate) fn pick_best_installed_model_for_profile(installed: &[String], profile: ModelProfile) -> Option<String> {
+  let candidates: Vec<&String> = installed.iter()
+    .filter(|name| is_chat_candidate(name))
+    .collect();
+  if candidates.is_empty() { return None; }
+
+  // 1) Exact / variant match against the canonical recommendation.
+  let recommended = recommended_model_for_profile(profile);
+  if let Some(hit) = candidates.iter().find(|name| recommended_model_installed(&[name.to_string()], recommended)) {
+    return Some((*hit).clone());
+  }
+
+  // 2) Size-class preference per memory tier.
+  let (lo, hi): (f64, f64) = match profile {
+    ModelProfile::MacStudio512 | ModelProfile::MacStudio256 | ModelProfile::MacStudio128 | ModelProfile::MacUltra64 => (30.0, 400.0),
+    ModelProfile::MacPro32 | ModelProfile::Ultra | ModelProfile::High => (14.0, 32.0),
+    ModelProfile::MacBalanced | ModelProfile::MediumHigh => (4.0, 14.0),
+    ModelProfile::Low | ModelProfile::Minimal | ModelProfile::MacLarge13B | ModelProfile::MacQuality14B => (1.5, 4.0),
+    ModelProfile::Medium => (4.0, 8.0),
+  };
+  let in_class: Vec<&&String> = candidates.iter()
+    .filter(|name| model_size_billions(name).map_or(false, |b| b >= lo && b <= hi))
+    .collect();
+  if !in_class.is_empty() {
+    // Prefer the largest model within the class (closest to the ceiling).
+    let best = in_class.into_iter().max_by(|a, b| {
+      model_size_billions(a).unwrap_or(0.0).partial_cmp(&model_size_billions(b).unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    return Some(best.map(|s| (*s).clone()).unwrap_or_default()).filter(|s| !s.is_empty());
+  }
+
+  // 3) Fallback: strongest remaining chat model by parameter size.
+  let strongest = candidates.into_iter().max_by(|a, b| {
+    model_size_billions(a).unwrap_or(0.0).partial_cmp(&model_size_billions(b).unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+  })?;
+  Some(strongest.clone())
+}
+
+/// Transparent JSON payload describing everything the active profile controls.
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileBlueprint {
+  pub profile: String,
+  pub scale_label: String,
+  pub organizer_ctx: usize,
+  pub num_predict: usize,
+  pub planner_budget: usize,
+  pub repos_enabled: bool,
+  pub mcp_mode: String,
+  pub recommended_model: String,
+  pub recommended_embedder: String,
+  pub best_installed_model: Option<String>,
+  pub recommended_installed: bool,
+}
+
+/// Build the blueprint for a profile against the given installed-model list.
+pub(crate) fn build_profile_blueprint(profile_name: &str, installed: &[String]) -> ProfileBlueprint {
+  let profile = ModelProfile::parse(profile_name);
+  let (organizer_ctx, _num_keep, num_predict, _temperature, _top_p, _top_k, _repeat_penalty, _repeat_last_n) =
+    profile_params(profile, "organizer");
+  let constrained = matches!(profile, ModelProfile::Low | ModelProfile::Minimal);
+  let repos_enabled = !constrained;
+  let mcp_mode = if constrained {
+    "OFF".to_string()
+  } else if matches!(profile, ModelProfile::Ultra | ModelProfile::High | ModelProfile::MacStudio512 | ModelProfile::MacStudio256 | ModelProfile::MacStudio128 | ModelProfile::MacUltra64 | ModelProfile::MacPro32) {
+    "Full".to_string()
+  } else {
+    "Selective".to_string()
+  };
+  let recommended_model = recommended_model_for_profile(profile).to_string();
+  let best_installed_model = pick_best_installed_model_for_profile(installed, profile);
+  let recommended_installed = recommended_model_installed(installed, &recommended_model);
+  let planner_budget = derive_planner_budget_for_profile(profile, organizer_ctx);
+  ProfileBlueprint {
+    profile: profile.as_str().to_string(),
+    scale_label: profile_scale_label(profile).to_string(),
+    organizer_ctx,
+    num_predict,
+    planner_budget,
+    repos_enabled,
+    mcp_mode,
+    recommended_model,
+    recommended_embedder: "bge-m3:latest".to_string(),
+    best_installed_model,
+    recommended_installed,
+  }
+}
+
+/// Planner memory budget for a profile, mirroring the frontend's
+/// `derivePlannerTokenBudget` (35% of organizer ctx, clamped to the tier band).
+pub(crate) fn derive_planner_budget_for_profile(profile: ModelProfile, organizer_ctx: usize) -> usize {
+  let (base, cap) = match profile {
+    ModelProfile::MacStudio512 | ModelProfile::MacStudio256 => (6144, 12288),
+    ModelProfile::MacStudio128 => (4096, 8192),
+    ModelProfile::MacUltra64 => (8400, 12800),
+    ModelProfile::MacPro32 => (4800, 6400),
+    ModelProfile::MacBalanced => (2200, 3200),
+    ModelProfile::MacLarge13B | ModelProfile::MacQuality14B => (1200, 1800),
+    ModelProfile::Ultra => (4200, 5600),
+    ModelProfile::High => (3200, 4600),
+    ModelProfile::MediumHigh => (2600, 3600),
+    ModelProfile::Medium => (2000, 2800),
+    ModelProfile::Low => (1300, 1700),
+    ModelProfile::Minimal => (900, 1200),
+  };
+  let scaled = (organizer_ctx * 35) / 100;
+  base.max(cap.min(scaled))
+}
+
+/// Tauri command: full transparent blueprint for the given profile.
+#[tauri::command]
+pub async fn get_profile_blueprint(
+  app: tauri::AppHandle,
+  profile: String,
+  base_url: Option<String>,
+) -> Result<ProfileBlueprint, String> {
+  let installed = match crate::ollama_discovery::list_ollama_models(app.clone(), base_url).await {
+    Ok(models) => models.into_iter().map(|m| m.name).collect::<Vec<String>>(),
+    Err(_) => Vec::new(),
+  };
+  Ok(build_profile_blueprint(&profile, &installed))
 }
 
 #[tauri::command]
@@ -9692,7 +10204,13 @@ pub fn save_modelfile_params(app: tauri::AppHandle, args: SaveModelfileParamsArg
     }
     if in_params_section && !trimmed.starts_with("PARAMETER ") && !params_written {
       for p in &args.params {
-        out_lines.push(format!("PARAMETER {} {}", p.key, p.value));
+        // Sanitize numeric params before writing
+        let sanitized_value = if p.key.starts_with("num_") || p.key.starts_with("top_") || p.key.starts_with("repeat_") {
+          sanitize_numeric_param(&p.value)
+        } else {
+          p.value.clone()
+        };
+        out_lines.push(format!("PARAMETER {} {}", p.key, sanitized_value));
       }
       params_written = true;
       in_params_section = false;
@@ -9709,7 +10227,13 @@ pub fn save_modelfile_params(app: tauri::AppHandle, args: SaveModelfileParamsArg
       out_lines.push(String::new());
     }
     for p in &args.params {
-      out_lines.push(format!("PARAMETER {} {}", p.key, p.value));
+      // Sanitize numeric params before writing
+      let sanitized_value = if p.key.starts_with("num_") || p.key.starts_with("top_") || p.key.starts_with("repeat_") {
+        sanitize_numeric_param(&p.value)
+      } else {
+        p.value.clone()
+      };
+      out_lines.push(format!("PARAMETER {} {}", p.key, sanitized_value));
     }
   }
 

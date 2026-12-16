@@ -143,6 +143,8 @@ fn main() {
                     commands::controller_server::rotate_controller_token,
                     commands::controller_server::rotate_controller_pin,
                     ollama_discovery::list_ollama_models,
+                    ollama_discovery::pull_ollama_model,
+                    commands::get_profile_blueprint,
                     sidecars::get_sidecar_config,
                     sidecars::save_sidecar_config,
                     sidecars::get_zoo_sidecar_preset,

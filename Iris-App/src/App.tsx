@@ -2413,6 +2413,16 @@ type ModelfileChangeEntry = {
 };
 
 type CustomModelDef = { id: string; filename: string; nickname: string; enabled: boolean; note: string };
+type ModelRuntimeParamsFE = {
+  numCtx?: number;
+  numKeep?: number;
+  numPredict?: number;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  repeatPenalty?: number;
+  repeatLastN?: number;
+};
 type ModelConfigFE = {
   coderEnabled: boolean;
   visionEnabled: boolean;
@@ -2420,7 +2430,38 @@ type ModelConfigFE = {
   customModels: CustomModelDef[];
   modelNotes: Record<string, string>;
   statusVerbs: Record<string, string>;
+  organizerModel?: string;
+  coderModel?: string;
+  summarizerModel?: string;
+  visionModel?: string;
+  unifiedSingleModel?: boolean;
+  keepAlive?: string;
+  ollamaBaseUrl?: string;
+  modelParams?: Record<string, ModelRuntimeParamsFE>;
 };
+
+type ProfileBlueprintFE = {
+  profile: string;
+  scaleLabel: string;
+  organizerCtx: number;
+  numPredict: number;
+  plannerBudget: number;
+  reposEnabled: boolean;
+  mcpMode: string;
+  recommendedModel: string;
+  recommendedEmbedder: string;
+  bestInstalledModel?: string | null;
+  recommendedInstalled: boolean;
+};
+
+type SidecarConfigFE = {
+  embedder: { enabled: boolean; provider: string; baseUrl: string; model: string; dimensions: number };
+  qdrant: { enabled: boolean; url: string; collection: string; apiKey?: string };
+  fastHelper: { enabled: boolean; baseUrl: string; model: string; purpose: string };
+  autocompleteFim: { enabled: boolean; baseUrl: string; model: string };
+};
+
+const isLegacyWrapperTag = (name: string) => String(name || "").toLowerCase().startsWith("iris-");
 
 type PendingImage = {
   id: string;
@@ -3437,6 +3478,17 @@ function App() {
   // Direct Model Bindings state (shared with DirectModelPanel)
   const [directBindings, setDirectBindings] = useState<DirectModelBindings | null>(null);
   const unifiedSingleModelMode = directBindings?.unifiedSingleModel ?? false;
+
+  // ── Sprint 1D: Transparent profile blueprint + one-click pull + hot-apply params ──
+  const [profileBlueprint, setProfileBlueprint] = useState<ProfileBlueprintFE | null>(null);
+  const [profileApplyStatus, setProfileApplyStatus] = useState<string | null>(null);
+  const [pullProgress, setPullProgress] = useState<{ model: string; status: string; percent: number; done: boolean; error?: string } | null>(null);
+  const [pullingModel, setPullingModel] = useState<string | null>(null);
+  const [sidecarConfig, setSidecarConfig] = useState<SidecarConfigFE | null>(null);
+  const [boundParamsModel, setBoundParamsModel] = useState<string>("");
+  const [boundParamsDraft, setBoundParamsDraft] = useState<Record<string, string>>({});
+  const [boundParamsStatus, setBoundParamsStatus] = useState<string | null>(null);
+  const boundParamsDirtyRef = useRef(false);
 
   const MODEFILE_HISTORY_STORAGE_KEY = "iris.modelfiles.history.v1";
   const MODEFILE_CHANGELOG_STORAGE_KEY = "iris.modelfiles.changelog.v1";
@@ -10026,12 +10078,237 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           customModels: next.customModels,
           modelNotes: next.modelNotes,
           statusVerbs: next.statusVerbs,
+          organizerModel: next.organizerModel,
+          coderModel: next.coderModel,
+          summarizerModel: next.summarizerModel,
+          visionModel: next.visionModel,
+          unifiedSingleModel: next.unifiedSingleModel ?? false,
+          keepAlive: next.keepAlive,
+          ollamaBaseUrl: next.ollamaBaseUrl,
+          modelParams: next.modelParams ?? {},
         },
       });
       setModelConfigDirty(false);
     } catch (e) {
       console.warn("Failed to persist model config", e);
     }
+  }
+
+  // ── Sprint 1D helpers: profile blueprint, auto-bind, one-click pull, hot-apply params ──
+
+  /** Load the transparent blueprint for a profile and store it for the summary card. */
+  async function refreshProfileBlueprint(profile: LlmProfile) {
+    try {
+      const blueprint = await invoke<ProfileBlueprintFE>("get_profile_blueprint", { profile });
+      setProfileBlueprint(blueprint);
+      return blueprint;
+    } catch (e) {
+      console.warn("Failed to load profile blueprint", e);
+      return null;
+    }
+  }
+
+  /**
+   * Apply profile defaults & auto-bind: updates the profile, binds the organizer to the
+   * best installed model (unified single-model mode ON), writes num_ctx/num_predict into
+   * modelParams[boundModel], saves ModelConfig, and reports every changed setting inline.
+   */
+  async function applyProfileDefaultsAndAutoBind(profile: LlmProfile): Promise<string | null> {
+    try {
+      const blueprint = await invoke<ProfileBlueprintFE>("get_profile_blueprint", { profile });
+      setProfileBlueprint(blueprint);
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const boundModel = (blueprint.bestInstalledModel || "").trim();
+      const next: ModelConfigFE = {
+        ...current,
+        organizerModel: boundModel || current.organizerModel,
+        unifiedSingleModel: boundModel ? true : (current.unifiedSingleModel ?? false),
+        modelParams: { ...(current.modelParams || {}) },
+      };
+      const changed: string[] = [];
+      if (boundModel && next.organizerModel !== current.organizerModel) {
+        changed.push(`Bound -> ${boundModel}`);
+      }
+      if (boundModel) {
+        const existing = next.modelParams![boundModel] || {};
+        next.modelParams![boundModel] = {
+          ...existing,
+          numCtx: blueprint.organizerCtx,
+          numPredict: blueprint.numPredict,
+        };
+        changed.push(`Context ${blueprint.organizerCtx.toLocaleString()}`);
+        changed.push(`Output ${blueprint.numPredict.toLocaleString()}`);
+      }
+      changed.push(`Repos ${blueprint.reposEnabled ? "ON" : "OFF"}`);
+      changed.push(`MCP ${blueprint.mcpMode}`);
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setDirectBindings({
+        organizerModel: next.organizerModel || "",
+        coderModel: next.coderModel || "",
+        visionModel: next.visionModel || "",
+        summarizerModel: next.summarizerModel || "",
+        unifiedSingleModel: next.unifiedSingleModel ?? false,
+      });
+      const summary = `Applied ${blueprint.scaleLabel}: ${changed.join(" · ")}`;
+      setProfileApplyStatus(summary);
+      return summary;
+    } catch (e) {
+      const msg = "Profile apply failed: " + (e instanceof Error ? e.message : String(e));
+      setProfileApplyStatus(msg);
+      return null;
+    }
+  }
+
+  /** One-click pull of a recommended model with live progress from "ollama-pull-progress". */
+  async function pullRecommendedModel(model: string) {
+    if (!model || pullingModel) return;
+    setPullingModel(model);
+    setPullProgress({ model, status: "starting…", percent: 0, done: false });
+    try {
+      await invoke("pull_ollama_model", { model });
+      setPullProgress({ model, status: "pulled", percent: 100, done: true });
+      // Refresh installed models so the blueprint/binding UI reflects the new model.
+      await refreshProfileBlueprint(llmProfile);
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      setModelConfig(current);
+    } catch (e) {
+      setPullProgress({ model, status: "error", percent: 0, done: true, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setPullingModel(null);
+    }
+  }
+
+  // Live pull progress listener.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    listen<{ model: string; status: string; completed: number; total: number; percent: number; done: boolean; error?: string }>(
+      "ollama-pull-progress",
+      (event) => {
+        setPullProgress({
+          model: event.payload.model,
+          status: event.payload.status,
+          percent: event.payload.percent,
+          done: event.payload.done,
+          error: event.payload.error,
+        });
+      },
+    ).then((fn) => {
+      if (cancelled) { fn(); return; }
+      unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Load blueprint + sidecar config when the LLMs tab opens.
+  useEffect(() => {
+    if (settingsTab !== "LLMs") return;
+    void refreshProfileBlueprint(llmProfile);
+    invoke<SidecarConfigFE>("get_sidecar_config")
+      .then((cfg) => setSidecarConfig(cfg))
+      .catch(() => setSidecarConfig(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsTab, llmProfile]);
+
+  /** Distinct models currently bound (primary + distinct roles when unified is OFF + fast helper). */
+  function computeBoundModelList(): { model: string; label: string }[] {
+    const list: { model: string; label: string }[] = [];
+    const seen = new Set<string>();
+    const push = (model: string | undefined, label: string) => {
+      const tag = (model || "").trim();
+      if (!tag || seen.has(tag)) return;
+      seen.add(tag);
+      list.push({ model: tag, label });
+    };
+    push(directBindings?.organizerModel || modelConfig.organizerModel, "Primary");
+    if (!unifiedSingleModelMode) {
+      push(directBindings?.coderModel || modelConfig.coderModel, "Coder");
+      push(directBindings?.visionModel || modelConfig.visionModel, "Vision");
+      push(directBindings?.summarizerModel || modelConfig.summarizerModel, "Summarizer");
+    }
+    if (sidecarConfig?.fastHelper?.enabled) {
+      push(sidecarConfig.fastHelper.model, "Fast Helper");
+    }
+    return list;
+  }
+
+  /** Draft field descriptors for the bound-model parameter editor. */
+  const BOUND_PARAM_FIELDS: { key: string; label: string; numeric: boolean }[] = [
+    { key: "numCtx", label: "num_ctx", numeric: true },
+    { key: "numKeep", label: "num_keep", numeric: true },
+    { key: "numPredict", label: "num_predict", numeric: true },
+    { key: "temperature", label: "temperature", numeric: true },
+    { key: "topP", label: "top_p", numeric: true },
+    { key: "topK", label: "top_k", numeric: true },
+    { key: "repeatPenalty", label: "repeat_penalty", numeric: true },
+    { key: "repeatLastN", label: "repeat_last_n", numeric: true },
+  ];
+
+  /** Build the draft editor state for a bound model from saved params or profile defaults. */
+  function buildBoundParamsDraft(model: string): Record<string, string> {
+    const saved = (modelConfig.modelParams || {})[model];
+    const blueprintDefaults = profileBlueprint;
+    const draft: Record<string, string> = {};
+    for (const field of BOUND_PARAM_FIELDS) {
+      const value = saved?.[field.key as keyof ModelRuntimeParamsFE];
+      if (value !== undefined && value !== null) {
+        draft[field.key] = String(value);
+      } else if (field.key === "numCtx" && blueprintDefaults) {
+        draft[field.key] = String(blueprintDefaults.organizerCtx);
+      } else if (field.key === "numPredict" && blueprintDefaults) {
+        draft[field.key] = String(blueprintDefaults.numPredict);
+      } else {
+        draft[field.key] = "";
+      }
+    }
+    return draft;
+  }
+
+  /** Persist the draft params for the selected bound model (hot-apply, no restart). */
+  async function saveBoundModelParams(model: string) {
+    try {
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const params: ModelRuntimeParamsFE = {};
+      for (const field of BOUND_PARAM_FIELDS) {
+        const raw = String(boundParamsDraft[field.key] ?? "").replace(/[,\s]/g, "");
+        if (!raw) continue;
+        if (field.numeric) {
+          const num = Number(raw);
+          if (!Number.isFinite(num)) continue;
+          if (field.key === "temperature" || field.key === "topP" || field.key === "repeatPenalty") {
+            (params as any)[field.key] = num;
+          } else {
+            (params as any)[field.key] = Math.round(num);
+          }
+        }
+      }
+      const next: ModelConfigFE = {
+        ...current,
+        modelParams: { ...(current.modelParams || {}), [model]: params },
+      };
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setBoundParamsStatus(`Saved ${model} — hot-applied, no restart needed.`);
+      setTimeout(() => setBoundParamsStatus(null), 4000);
+    } catch (e) {
+      setBoundParamsStatus("Failed to save: " + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /** Reset the draft for the selected bound model to profile defaults. */
+  function resetBoundParamsToProfileDefaults(model: string) {
+    const draft = buildBoundParamsDraft(model);
+    // Force profile defaults regardless of saved overrides.
+    if (profileBlueprint) {
+      draft.numCtx = String(profileBlueprint.organizerCtx);
+      draft.numPredict = String(profileBlueprint.numPredict);
+    }
+    setBoundParamsDraft(draft);
+    boundParamsDirtyRef.current = true;
   }
 
   function shouldUseNetworkForPrompt(userText: string): boolean {
@@ -13838,6 +14115,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       setHwToast(msg);
                       if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
                       hwToastTimerRef.current = setTimeout(() => setHwToast(null), 7000);
+                      // Auto-apply profile defaults & auto-bind the best installed model.
+                      await applyProfileDefaultsAndAutoBind(next);
                     } catch (err: any) {
                       setHwToast("Hardware scan failed: " + (err?.message || String(err)));
                       if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
@@ -13866,8 +14145,10 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     try {
                       await invoke("apply_model_profile", { profile: next });
                       await invoke("set_setup_flags", { args: { modelProfile: next } });
+                      // Confirming a profile change auto-applies defaults & auto-binds.
+                      await applyProfileDefaultsAndAutoBind(next);
                     } catch (err: any) {
-                      alert("Failed to apply profile defaults: " + (err?.message || err));
+                      setProfileApplyStatus("Failed to apply profile defaults: " + (err?.message || String(err)));
                     }
                   }}
                   style={{ minWidth: 240, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
@@ -13894,389 +14175,157 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               </div>
 
+              {/* ── What This Profile Controls (transparent blueprint) ── */}
+              {profileBlueprint && (
+                <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>
+                    What This Profile Controls — {profileBlueprint.scaleLabel}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, fontSize: 12 }}>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Context & Output</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>num_ctx {profileBlueprint.organizerCtx.toLocaleString()}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>num_predict {profileBlueprint.numPredict.toLocaleString()}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px" }}>Planner {profileBlueprint.plannerBudget.toLocaleString()}</span>
+                      </div>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Capabilities</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>Repos {profileBlueprint.reposEnabled ? "ON" : "OFF"}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px" }}>MCP {profileBlueprint.mcpMode}</span>
+                      </div>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Active / Best Installed Match</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        {profileBlueprint.bestInstalledModel || "No local chat model installed"}
+                      </div>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Recommended Model</div>
+                      <div style={{ color: "#d8e6ff", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span>{profileBlueprint.recommendedModel}</span>
+                        {!profileBlueprint.recommendedInstalled && (
+                          <button
+                            className="setup-btn primary"
+                            style={{ fontSize: 11, padding: "4px 10px" }}
+                            disabled={!!pullingModel}
+                            onClick={() => void pullRecommendedModel(profileBlueprint.recommendedModel)}
+                          >
+                            {pullingModel === profileBlueprint.recommendedModel ? "Pulling…" : `Pull ${profileBlueprint.recommendedModel}`}
+                          </button>
+                        )}
+                      </div>
+                      {pullProgress && pullProgress.model === profileBlueprint.recommendedModel && (
+                        <div style={{ marginTop: 6 }}>
+                          <div style={{ height: 6, borderRadius: 3, background: "rgba(122,148,187,0.25)", overflow: "hidden" }}>
+                            <div style={{ height: "100%", width: `${Math.max(0, Math.min(100, pullProgress.percent))}%`, background: pullProgress.error ? "#ff9999" : "#7dd87d", transition: "width 0.2s" }} />
+                          </div>
+                          <div style={{ marginTop: 4, fontSize: 11, color: pullProgress.error ? "#ff9999" : "#9fb2c9" }}>
+                            {pullProgress.error || `${pullProgress.status} · ${pullProgress.percent.toFixed(0)}%`}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {profileApplyStatus && (
+                    <div style={{ marginTop: 8, fontSize: 12, color: profileApplyStatus.startsWith("Applied") ? "#7dd87d" : "#ffb2b2" }}>
+                      {profileApplyStatus}
+                    </div>
+                  )}
+                  <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
+                    <button
+                      className="setup-btn"
+                      style={{ fontSize: 11, padding: "5px 12px" }}
+                      onClick={() => void applyProfileDefaultsAndAutoBind(llmProfile)}
+                    >
+                      Apply Profile Defaults & Auto-Bind
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <DirectModelPanel onBindingsChange={setDirectBindings} />
 
-              {/* ── Modelfile editor ── */}
-              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
-                <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700 }}>Model Parameters (Hot-Apply)</div>
-                <div style={{ marginBottom: 10, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
-                  {(() => {
-                    const role = modelfileRoleFromFilename(modelfileSubTab);
-                    const activeModel = role === "organizer" ? directBindings?.organizerModel
-                      : role === "coder" ? directBindings?.coderModel
-                      : role === "summarizer" ? directBindings?.summarizerModel
-                      : role === "vision" ? directBindings?.visionModel
-                      : "";
-                    const isUnified = unifiedSingleModelMode;
-                    const displayModel = isUnified ? (directBindings?.organizerModel || "Auto (iris-organizer wrapper)") : (activeModel || "Auto (iris-" + role + " wrapper)");
-                    return (
-                      <span>
-                        {isUnified && (
-                          <span style={{ display: "block", marginBottom: 8, padding: "6px 10px", borderRadius: 6, background: "rgba(125,216,125,0.12)", border: "1px solid rgba(125,216,125,0.3)", color: "#7dd87d", fontSize: 12 }}>
-                            Unified Single-Model Mode is ON — these parameters hot-apply directly to <strong>{displayModel}</strong> with no restart.
-                          </span>
-                        )}
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          Active model: <span style={{ background: "rgba(122,148,187,0.2)", border: "1px solid rgba(122,148,187,0.4)", borderRadius: 6, padding: "3px 10px", fontSize: 12, color: "#cde0ff", fontWeight: 600 }}>{displayModel}</span>
-                        </span>
-                      </span>
-                    );
-                  })()}
-                </div>
-
-                {modelfileLoadError && (
-                  <div style={{ marginBottom: 10, fontSize: 12, color: "#ffb2b2" }}>
-                    Could not load modelfiles: {modelfileLoadError}
-                  </div>
-                )}
-
-                <details style={{ marginBottom: 12 }}>
-                  <summary style={{ cursor: "pointer", color: "#cde0ff", fontWeight: 600, fontSize: 12, padding: "6px 0" }}>Advanced: Legacy Wrapper Modelfiles & Routing (Optional)</summary>
-                  <div style={{ marginTop: 8, marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Active Models</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input type="checkbox" checked disabled />
-                      Organizer (always active)
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.summarizerEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, summarizerEnabled: e.target.checked })}
-                      />
-                      Summarizer
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.coderEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, coderEnabled: e.target.checked })}
-                      />
-                      Coder
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.visionEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, visionEnabled: e.target.checked })}
-                      />
-                      Vision
-                    </label>
-                    {modelConfig.customModels.map((m) => (
-                      <label key={`active_${m.id}`} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <input
-                          type="checkbox"
-                          checked={m.enabled}
-                          onChange={async (e) => {
-                            const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, enabled: e.target.checked } : x);
-                            await persistModelConfig({ ...modelConfig, customModels: nextCustom });
+              {/* ── Bound Model Parameters (Hot-Apply) ── */}
+              {(() => {
+                const boundModels = computeBoundModelList();
+                if (boundModels.length === 0) return null;
+                const selectedModel = boundModels.some((b) => b.model === boundParamsModel)
+                  ? boundParamsModel
+                  : boundModels[0].model;
+                return (
+                  <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Bound Model Parameters (Hot-Apply)</div>
+                    <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
+                      Edit runtime parameters for the models currently bound below. Changes persist to the active model config and hot-apply with zero restart and zero legacy Modelfiles.
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+                      {boundModels.map((b) => (
+                        <button
+                          key={b.model}
+                          className="setup-btn"
+                          style={{
+                            borderColor: selectedModel === b.model ? "#87b4ff" : undefined,
+                            opacity: selectedModel === b.model ? 1 : 0.8,
+                            fontSize: 11,
+                            padding: "5px 10px",
                           }}
-                        />
-                        {m.nickname || m.filename}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Iris is... Status Verbs</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Optional verbs used by the status indicator. Leave empty to use automatic defaults.
-                  </div>
-                  {["iris-organizer", "iris-coder", "iris-summarizer", "iris-vision"].map((modelKey) => (
-                    <div key={`verb_${modelKey}`} style={{ marginBottom: 6 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>{modelKey}</label>
-                      <input
-                        value={modelConfig.statusVerbs?.[modelKey] || ""}
-                        onChange={(e) => {
-                          const next = {
-                            ...modelConfig,
-                            statusVerbs: { ...modelConfig.statusVerbs, [modelKey]: e.target.value },
-                          };
-                          setModelConfig(next);
-                        }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        placeholder="e.g. orchestrating"
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
+                          onClick={() => {
+                            setBoundParamsModel(b.model);
+                            setBoundParamsDraft(buildBoundParamsDraft(b.model));
+                            setBoundParamsStatus(null);
+                          }}
+                        >
+                          {b.model} ({b.label})
+                        </button>
+                      ))}
                     </div>
-                  ))}
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Routing Preview</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Configured orchestration route based on enabled models. The backend planner may skip stages per request intent.
-                  </div>
-                  <div style={{ fontSize: 12, color: "#d8e6ff", marginBottom: 6 }}>
-                    {configuredRouteSummary}
-                  </div>
-                  {!!plannerRouteSummary && plannerRouteSummary !== configuredRouteSummary && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Last planner-selected route: {plannerRouteSummary.replace(/^Planner route:\s*/i, "")}
-                    </div>
-                  )}
-                  {!!plannerPhase && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 6 }}>
-                      Planner phase: {plannerPhase.replace(/_/g, " ")} {plannerCheckpointCount > 0 ? `| checkpoints: ${plannerCheckpointCount}` : ""}
-                    </div>
-                  )}
-                  {!!plannerResumeHint && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Resume hint: {plannerResumeHint}
-                    </div>
-                  )}
-                  {!!plannerSelectedProfile && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 6 }}>
-                      Planner thinking profile: {plannerSelectedProfile}
-                    </div>
-                  )}
-                  {!!plannerProfileReason && plannerProfileReason !== "specified_via_request_or_settings" && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Profile rationale: {plannerProfileReason}
-                    </div>
-                  )}
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {configuredRouteModels.map((m, i) => (
-                      <span key={`route_${m}_${i}`} style={{ border: "1px solid rgba(151,176,214,0.45)", borderRadius: 999, padding: "2px 8px", fontSize: 11, color: "#d4e4ff" }}>{m}</span>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Organizer Dispatch Notes</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Notes here are appended to organizer routing instructions before it iterates through enabled models.
-                  </div>
-                  {["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].map((filename) => (
-                    <div key={filename} style={{ marginBottom: 6 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>
-                        {(modelfileDatas[filename]?.displayName || filename)} note
-                      </label>
-                      <input
-                        value={modelConfig.modelNotes[filename] || ""}
-                        onChange={async (e) => {
-                          const next = {
-                            ...modelConfig,
-                            modelNotes: { ...modelConfig.modelNotes, [filename]: e.target.value },
-                          };
-                          setModelConfig(next);
-                        }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                    <div style={{ color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Custom Models</div>
-                    <button className="setup-btn" onClick={addCustomModel}>Add Model</button>
-                  </div>
-                  {modelConfig.customModels.length === 0 && (
-                    <div style={{ fontSize: 12, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>No custom models yet.</div>
-                  )}
-                  {modelConfig.customModels.map((m) => (
-                    <div key={m.id} style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: 8, marginBottom: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 200px) minmax(160px, 1fr)", gap: 8, alignItems: "center", marginBottom: 12 }}>
+                      {BOUND_PARAM_FIELDS.map((field) => (
+                        <div key={`${selectedModel}_${field.key}`} style={{ display: "contents" }}>
+                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{field.label}</div>
                           <input
-                            type="checkbox"
-                            checked={m.enabled}
-                            onChange={async (e) => {
-                              const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, enabled: e.target.checked } : x);
-                              await persistModelConfig({ ...modelConfig, customModels: nextCustom });
-                            }}
-                          />
-                          Enabled
-                        </label>
-                        <span style={{ fontWeight: 600 }}>{m.nickname || m.filename}</span>
-                        <button className="setup-btn" onClick={async () => removeCustomModel(m.id)}>Remove</button>
-                      </div>
-                      <div style={{ marginBottom: 6, fontSize: 12, color: "#a6bbdc" }}>{m.filename}</div>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>Organizer note for this model</label>
-                      <input
-                        value={m.note || ""}
-                        onChange={(e) => {
-                          const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, note: e.target.value } : x);
-                          setModelConfig({ ...modelConfig, customModels: nextCustom });
-                        }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)", marginBottom: 6 }}
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-                  {modelfileFilenames.map((filename) => {
-                    const item = modelfileDatas[filename];
-                    const role = modelfileRoleFromFilename(filename);
-                    const isDimmed = unifiedSingleModelMode && (role === "coder" || role === "vision");
-                    return (
-                      <button
-                        key={filename}
-                        className="setup-btn"
-                        style={{
-                          opacity: isDimmed ? 0.4 : (modelfileSubTab === filename ? 1 : 0.85),
-                          borderColor: modelfileSubTab === filename ? "#87b4ff" : undefined,
-                          cursor: isDimmed ? "default" : "pointer",
-                          pointerEvents: isDimmed ? "none" : "auto",
-                        }}
-                        onClick={() => setModelfileSubTab(filename)}
-                      >
-                        {item?.nickname || item?.displayName || filename}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!!modelfileSubTab && modelfileDatas[modelfileSubTab] && (
-                  <div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-                      <button
-                        className="setup-btn"
-                        onClick={() => applyAutomaticModelfileSettings(modelfileSubTab)}
-                        title="Auto-detect practical settings from active profile and base model size"
-                      >
-                        Automatic
-                      </button>
-                      <button
-                        className="setup-btn"
-                        disabled={!((modelfileHistory[modelfileSubTab] || []).length)}
-                        onClick={() => undoModelfileStep(modelfileSubTab)}
-                        title="Undo one recorded modelfile edit step"
-                      >
-                        Undo
-                      </button>
-                      <button
-                        className="setup-btn"
-                        onClick={() => clearModelfileDraft(modelfileSubTab)}
-                        title="Clear current draft values for this modelfile"
-                      >
-                        Clear
-                      </button>
-                      <button
-                        className="setup-btn primary"
-                        disabled={!!modelfileSaving[modelfileSubTab] || (!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab])}
-                        style={!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab]
-                          ? { background: "#6a6f78", borderColor: "#6a6f78", color: "#e7eaef", cursor: "default" }
-                          : undefined}
-                        onClick={() => saveModelfile(modelfileSubTab, {
-                          systemPrompt: ["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)
-                            ? undefined
-                            : modelfileDatas[modelfileSubTab]?.systemPrompt,
-                          nickname: ["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)
-                            ? undefined
-                            : modelfileDatas[modelfileSubTab]?.nickname,
-                        })}
-                      >
-                        {modelfileSaving[modelfileSubTab]
-                          ? "Saving..."
-                          : (!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab] ? "Saved!" : "Save Modelfile")}
-                      </button>
-                    </div>
-                    <div style={{ marginBottom: 10 }}>
-                      {/* Unified Single-Model Mode note */}
-                      {unifiedSingleModelMode && (
-                        <div style={{ marginBottom: 10, padding: "6px 10px", borderRadius: 6, background: "rgba(125,216,125,0.12)", border: "1px solid rgba(125,216,125,0.3)", color: "#7dd87d", fontSize: 12 }}>
-                          Unified Single-Model Mode is ON — these parameters hot-apply directly to <strong>{directBindings?.organizerModel || "Auto (iris-organizer wrapper)"}</strong> with no restart.
-                        </div>
-                      )}
-                      {!(["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)) && (
-                        <div style={{ marginTop: 8 }}>
-                          <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Display nickname (from modelfile note)</label>
-                          <input
-                            value={modelfileDatas[modelfileSubTab]?.nickname || ""}
+                            value={boundParamsDraft[field.key] ?? ""}
                             onChange={(e) => {
-                              recordModelfileStep(modelfileSubTab, "nickname");
-                              const nextNick = e.target.value;
-                              setModelfileDatas((prev) => ({
-                                ...prev,
-                                [modelfileSubTab]: {
-                                  ...(prev[modelfileSubTab] || { filename: modelfileSubTab, displayName: modelfileSubTab, nickname: "", fromModel: "", systemPrompt: "", params: [] }),
-                                  nickname: nextNick,
-                                  displayName: nextNick || prev[modelfileSubTab]?.displayName || modelfileSubTab,
-                                },
-                              }));
-                              markModelfileDirtyState(modelfileSubTab);
+                              const next = { ...boundParamsDraft, [field.key]: e.target.value };
+                              setBoundParamsDraft(next);
+                              boundParamsDirtyRef.current = true;
                             }}
-                            style={{ width: "100%", maxWidth: 520, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
+                            inputMode={field.numeric ? "numeric" : "text"}
+                            placeholder={field.key === "numCtx" && profileBlueprint ? String(profileBlueprint.organizerCtx) : field.key === "numPredict" && profileBlueprint ? String(profileBlueprint.numPredict) : ""}
+                            style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
                           />
-
-                          <label style={{ display: "block", margin: "8px 0 6px", color: "var(--app-text)" }}>System prompt (custom models only)</label>
-                          <textarea
-                            rows={6}
-                            value={modelfileDatas[modelfileSubTab]?.systemPrompt || ""}
-                            onChange={(e) => {
-                              recordModelfileStep(modelfileSubTab, "system-prompt");
-                              const nextPrompt = e.target.value;
-                              setModelfileDatas((prev) => ({
-                                ...prev,
-                                [modelfileSubTab]: {
-                                  ...(prev[modelfileSubTab] || { filename: modelfileSubTab, displayName: modelfileSubTab, nickname: "", fromModel: "", systemPrompt: "", params: [] }),
-                                  systemPrompt: nextPrompt,
-                                },
-                              }));
-                              markModelfileDirtyState(modelfileSubTab);
-                            }}
-                            style={{ width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", padding: 8 }}
-                          />
-                        </div>
-                      )}
-                      {["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab) && (
-                        <div style={{ marginTop: 6, fontSize: 11, color: "#8fa4c6" }}>
-                          For default models, system prompt and nickname should be edited directly in their modelfiles.
-                        </div>
-                      )}
-                    </div>
-
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "minmax(160px, 220px) minmax(160px, 1fr)",
-                        gap: 8,
-                        alignItems: "center",
-                        marginBottom: 10,
-                      }}
-                    >
-                      {(modelfileEdits[modelfileSubTab] || []).map((p) => (
-                        <div key={`${modelfileSubTab}_${p.key}`} style={{ display: "contents" }}>
-                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{p.key}</div>
-                          {isBooleanParamValue(p.value) ? (
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "#d6e5ff" }}>
-                              <input
-                                type="checkbox"
-                                checked={boolParamChecked(p.value)}
-                                onChange={(e) => updateModelfileParam(modelfileSubTab, p.key, e.target.checked ? "true" : "false")}
-                              />
-                              {boolParamChecked(p.value) ? "true" : "false"}
-                            </label>
-                          ) : (
-                            <input
-                              value={p.value}
-                              onChange={(e) => updateModelfileParam(modelfileSubTab, p.key, e.target.value)}
-                              inputMode={/^(num_|mirostat|top_k|repeat_last_n|seed)/i.test(p.key) ? "numeric" : "text"}
-                              style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
-                            />
-                          )}
                         </div>
                       ))}
                     </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        className="setup-btn"
+                        onClick={() => resetBoundParamsToProfileDefaults(selectedModel)}
+                      >
+                        Reset to Profile Defaults
+                      </button>
+                      <button
+                        className="setup-btn primary"
+                        disabled={!boundParamsDirtyRef.current}
+                        onClick={() => void saveBoundModelParams(selectedModel)}
+                      >
+                        Save & Hot-Apply
+                      </button>
+                    </div>
+                    {boundParamsStatus && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: boundParamsStatus.startsWith("Failed") ? "#ffb2b2" : "#7dd87d" }}>
+                        {boundParamsStatus}
+                      </div>
+                    )}
                   </div>
-                )}
-                </details>
-              </div>
+                );
+              })()}
 
-              <SidecarSettingsPanel />
+              <SidecarSettingsPanel onSidecarChange={setSidecarConfig} />
 
               {/* ── Performance Guide ── */}
               <div style={{ marginBottom: 18 }}>
@@ -14371,27 +14420,6 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               </div>
 
-              <details style={{ marginBottom: 12 }}>
-                <summary style={{ cursor: "pointer", color: "#cde0ff", fontWeight: 600, fontSize: 12, padding: "6px 0" }}>Advanced: Legacy Wrapper Modelfiles & Routing (Optional)</summary>
-                <div style={{ marginTop: 8 }}>
-                  <div className="llm-settings-actions" style={{ marginBottom: 8 }}>
-                    <button className="setup-btn" onClick={handleOpenModelfiles}>
-                      Open Modelfiles Folder
-                    </button>
-                  </div>
-                  <div style={{ padding: 10, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, background: "rgba(14,20,30,0.25)" }}>
-                    <div style={{ marginBottom: 6, fontSize: 12, color: "#9fb2c9", fontWeight: 600 }}>
-                      Legacy iris-* Wrapper Rebuild
-                    </div>
-                    <div style={{ marginBottom: 8, fontSize: 11, color: "#8a9bb3", lineHeight: 1.4 }}>
-                      Only needed when modifying legacy iris-* Modelfile SYSTEM prompts or custom wrapper models. Not required when using Direct Model Bindings above.
-                    </div>
-                    <button className="setup-btn" onClick={handleApplyModelsAndRestart} style={{ fontSize: 11, padding: "6px 12px" }}>
-                      Rebuild Legacy iris-* Wrappers & Restart
-                    </button>
-                  </div>
-                </div>
-              </details>
             </div>
           )}
           {settingsTab === "Server" && (

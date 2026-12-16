@@ -101,7 +101,7 @@ pub fn default_zoo_sidecars() -> SidecarConfig {
         fast_helper: FastHelperSidecarConfig {
             enabled: true,
             base_url: "http://127.0.0.1:11434".to_string(),
-            model: "qwen3.5:4b".to_string(),
+            model: "qwen2.5:3b".to_string(),
             purpose: "triage_and_summaries".to_string(),
         },
         autocomplete_fim: AutocompleteFimSidecarConfig {
@@ -209,6 +209,17 @@ pub fn save_sidecar_config(
 #[tauri::command]
 pub fn get_zoo_sidecar_preset() -> SidecarConfig {
     default_zoo_sidecars()
+}
+
+/// Return the active Fast Helper model when enabled and configured.
+/// Returns `Some((base_url, model))` when `fast_helper.enabled` is true and `model` is non-empty.
+pub(crate) fn active_fast_helper_model(app: &tauri::AppHandle) -> Option<(String, String)> {
+    let config = get_sidecar_config(app.clone()).ok()?;
+    if config.fast_helper.enabled && !config.fast_helper.model.trim().is_empty() {
+        Some((config.fast_helper.base_url.clone(), config.fast_helper.model.clone()))
+    } else {
+        None
+    }
 }
 
 fn disabled_item() -> SidecarProbeItem {
@@ -429,7 +440,7 @@ mod tests {
         assert_eq!(restored.embedder.model, "bge-m3:latest");
         assert_eq!(restored.embedder.dimensions, 1024);
         assert_eq!(restored.qdrant.collection, "iris_codebase");
-        assert_eq!(restored.fast_helper.model, "qwen3.5:4b");
+        assert_eq!(restored.fast_helper.model, "qwen2.5:3b");
         assert!(!restored.autocomplete_fim.enabled);
     }
 
