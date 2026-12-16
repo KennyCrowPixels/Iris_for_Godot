@@ -9,6 +9,7 @@ mod commands;
 mod ollama_discovery;
 mod sidecars;
 mod qdrant_memory;
+mod qdrant_codebase;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -153,6 +154,9 @@ fn main() {
                     sidecars::probe_sidecar_health,
                     qdrant_memory::get_dataweb_qdrant_status,
                     qdrant_memory::sync_local_datawebs_to_qdrant,
+                    qdrant_codebase::index_repo_codebase,
+                    qdrant_codebase::clear_repo_codebase_index,
+                    qdrant_codebase::get_codebase_index_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

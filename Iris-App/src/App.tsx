@@ -3342,6 +3342,9 @@ function App() {
   const [repoTreeExpanded, setRepoTreeExpanded] = useState<Record<string, boolean>>({});
   const [repoAutoSelectingId, setRepoAutoSelectingId] = useState<string | null>(null);
   const [repoAutoStatus, setRepoAutoStatus] = useState<Record<string, string>>({});
+  const [codebaseIndexStatus, setCodebaseIndexStatus] = useState<Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }>>({});
+  const [codebaseIndexBusy, setCodebaseIndexBusy] = useState<Record<string, boolean>>({});
+  const [codebaseIndexError, setCodebaseIndexError] = useState<Record<string, string>>({});
   const [projectTreeExpanded, setProjectTreeExpanded] = useState<Record<string, boolean>>({});
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
@@ -3478,6 +3481,17 @@ function App() {
       setCoderReady(false);
     }
   }, [setupResult]);
+
+  // Listen for codebase indexing progress events.
+  useEffect(() => {
+    const unlisten = listen<{ repoId: string; processedFiles: number; totalFiles: number; chunksIndexed: number; status: string }>("codebase-index-progress", (event) => {
+      const { repoId, processedFiles, totalFiles, chunksIndexed, status } = event.payload;
+      if (status === "indexing") {
+        setCodebaseIndexStatus((prev) => ({ ...prev, [repoId]: { totalChunks: chunksIndexed, repoChunks: chunksIndexed, detail: `Indexing: ${processedFiles}/${totalFiles} files, ${chunksIndexed} chunks`, connected: true } }));
+      }
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
 
   // Modelfile editor state
   const [modelfileDatas, setModelfileDatas] = useState<Record<string, ModelfileDataFE>>({});
@@ -9104,6 +9118,24 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   const [settingsTab, setSettingsTab] = useState<"General" | "Projects" | "Repos" | "Bridges" | "LLMs" | "Network" | "Server">("General");
 
+  // Load codebase index status when the Repos settings tab is open.
+  useEffect(() => {
+    if (settingsTab !== "Repos" || repoStore.repos.length === 0) return;
+    void (async () => {
+      try {
+        const status = await invoke<{ totalChunks: number; connected: boolean; detail: string }> ("get_codebase_index_status", {});
+        const next: Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }> = {};
+        for (const repo of repoStore.repos) {
+          const repoStatus = await invoke<{ totalChunks: number; repoChunks: number; detail: string; connected: boolean }> ("get_codebase_index_status", { repoId: repo.id });
+          next[repo.id] = { totalChunks: status.totalChunks, repoChunks: repoStatus.repoChunks, detail: repoStatus.detail, connected: repoStatus.connected };
+        }
+        setCodebaseIndexStatus(next);
+      } catch {
+        // Silently ignore; status will remain "unknown"
+      }
+    })();
+  }, [settingsTab, repoStore.repos.length]);
+
   function handleSettings() {
     if (menuLocked) return;
     const existingSettingsTab = tabs.find(tab => tab.type === "settings");
@@ -12985,6 +13017,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   Turning this off can significantly improve speed and reduce cognitive bandwidth usage, especially on lower-powered devices.
                 </div>
               </div>
+              <div style={{ marginBottom: 12, border: "1px solid var(--app-border)", background: isLightMode ? "rgba(86, 112, 138, 0.14)" : "#17202a", borderRadius: 8, padding: "9px 10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 12, color: isLightMode ? "#2f4359" : "#cfd9e8" }}>
+                    Semantic codebase index: {Object.keys(codebaseIndexStatus).length > 0 ? `${codebaseIndexStatus[Object.keys(codebaseIndexStatus)[0]]?.totalChunks ?? 0} chunks indexed` : "loading..."}
+                  </span>
+                  <button
+                    className="setup-btn"
+                    onClick={async () => {
+                      for (const repo of repoStore.repos) {
+                        if (!repo.enabled) continue;
+                        setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
+                        setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                        try {
+                          const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
+                          setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files`, connected: true } }));
+                        } catch (err) {
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                        } finally {
+                          setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
+                        }
+                      }
+                    }}
+                  >
+                    Index All for Semantic Search
+                  </button>
+                </div>
+              </div>
               <div className="llm-settings-actions" style={{ marginBottom: 12 }}>
                 <button className="setup-btn primary" onClick={handleAddRepoFolder}>Add Repository Folder</button>
                 <button className="setup-btn" onClick={handleRefreshAllRepos}>Refresh All</button>
@@ -13074,6 +13133,44 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <div style={{ fontSize: 12, color: "#8fb2ff", marginBottom: 8 }}>{repoAutoStatus[repo.id]}</div>
                     )}
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                      <span style={{ fontSize: 11, color: codebaseIndexStatus[repo.id]?.connected ? "#6fbf73" : "#c98a4b", border: "1px solid var(--app-border)", borderRadius: 999, padding: "2px 8px" }}>
+                        {codebaseIndexStatus[repo.id] ? `${codebaseIndexStatus[repo.id].repoChunks} chunks` : "index: unknown"}
+                      </span>
+                      <button
+                        className="setup-btn"
+                        disabled={!!codebaseIndexBusy[repo.id]}
+                        onClick={async () => {
+                          setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                          try {
+                            const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number; elapsedMs: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
+                            setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files in ${report.elapsedMs}ms`, connected: true } }));
+                          } catch (err) {
+                            setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          } finally {
+                            setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        {codebaseIndexBusy[repo.id] ? "Indexing..." : "Index for Semantic Search"}
+                      </button>
+                      <button
+                        className="setup-btn"
+                        onClick={async () => {
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                          try {
+                            await invoke<string> ("clear_repo_codebase_index", { repoId: repo.id });
+                            setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: 0, repoChunks: 0, detail: "Index cleared", connected: true } }));
+                          } catch (err) {
+                            setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          }
+                        }}
+                      >
+                        Clear Index
+                      </button>
+                      {!!codebaseIndexError[repo.id] && (
+                        <div style={{ fontSize: 12, color: "#e08a8a", marginBottom: 4 }}>{codebaseIndexError[repo.id]}</div>
+                      )}
                       <button
                         className="setup-btn"
                         onClick={async () => {

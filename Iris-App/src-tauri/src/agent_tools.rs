@@ -17,6 +17,7 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
         if flags.network_enabled {
             tools.push(schema("clone_repository", "Clone HTTPS repo into a linked root after approval; never runs repo code.", serde_json::json!({"repo_id":{"type":"string"},"url":{"type":"string"}}), &["repo_id","url"]));
         }
+        tools.push(schema("codebase_search", "Semantic search over indexed repo code (bge-m3 + Qdrant). Read-only; no approval needed. Returns path:start-end snippets. If empty or offline, fall back to project_files search/read.", serde_json::json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20},"repo_id":{"type":"string"}}), &["query"]));
     }
     if flags.network_enabled {
         tools.push(schema("read_web_page", "Fetch HTTP(S) page text with source URL; offset reads long documents.", serde_json::json!({"url":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["url"]));
@@ -28,7 +29,7 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"read_web_page"|"desktop_action")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action")
 }
 
 fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -496,6 +497,26 @@ pub(super) async fn execute(
             verifies_state = false;
             serde_json::json!({"result":blocking_call(move||clone_repo_into_folder(url,root)).await?})
         }
+        "codebase_search" => {
+            // Read-only semantic search over the indexed codebase; no approval, no plan.
+            let query = string_arg(args,"query")?.to_string();
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(12) as usize;
+            let repo_ids: Vec<String> = match args.get("repo_id").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => vec![id.to_string()],
+                None => {
+                    // Scope to the active project's linked repos; fall back to all indexed repos.
+                    let store = read_repo_project_store(app);
+                    store.projects.iter().find(|project| project.enabled && Some(&project.id) == task.project_id.as_ref())
+                        .map(|project| store.repos.iter().filter(|repo| repo.enabled && project.repo_ids.contains(&repo.id)).map(|repo| repo.id.clone()).collect())
+                        .unwrap_or_default()
+                }
+            };
+            match crate::qdrant_codebase::search_codebase_chunks(app,&query,&repo_ids,limit).await {
+                Ok(hits) if hits.is_empty() => serde_json::json!({"query":query,"hits":[],"note":"No semantic matches (or the repo is not indexed yet). Fall back to project_files with action search/read."}),
+                Ok(hits) => serde_json::json!({"query":query,"hits":hits.iter().map(|hit| serde_json::json!({"location":format!("{}:{}-{} (score {:.2})",hit.rel_path,hit.start_line,hit.end_line,hit.score),"repoId":hit.repo_id,"snippet":hit.snippet})).collect::<Vec<_>>()}),
+                Err(error) => serde_json::json!({"query":query,"hits":[],"note":format!("Semantic search unavailable ({error}). Fall back to project_files with action search/read.")}),
+            }
+        }
         "read_web_page" => read_web(string_arg(args,"url")?,args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize).await?,
         "desktop_action" => {
             let action = string_arg(args,"action")?;
@@ -574,6 +595,19 @@ mod tests {
             let validator = jsonschema::validator_for(&tool["function"]["parameters"]).unwrap();
             assert!(!validator.is_valid(&serde_json::json!({"invented":true})));
         }
+    }
+
+    #[test]
+    fn codebase_search_schema_accepts_query_and_rejects_bad_args() {
+        let mut flags = SetupFlags::default();
+        flags.repos_enabled = true;
+        let tool = catalog(&flags).into_iter().find(|tool| tool["function"]["name"] == "codebase_search").expect("codebase_search registered when repos enabled");
+        let validator = jsonschema::validator_for(&tool["function"]["parameters"]).unwrap();
+        assert!(validator.is_valid(&serde_json::json!({"query":"player jump"})));
+        assert!(validator.is_valid(&serde_json::json!({"query":"player jump","limit":5,"repo_id":"repo-a"})));
+        assert!(!validator.is_valid(&serde_json::json!({})), "missing query must be rejected");
+        assert!(!validator.is_valid(&serde_json::json!({"query":"x","invented":true})), "unknown extra fields must be rejected");
+        assert!(!requires_plan("codebase_search",&serde_json::json!({"query":"player jump"})));
     }
 
     #[test]
