@@ -2375,7 +2375,7 @@ type MemoryLanes = {
 };
 
 type ResolverKind = "none" | "math" | "recall";
-type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacPro32" | "MacUltra64" | "MacLarge13B" | "MacQuality14B";
+type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacPro32" | "MacUltra64" | "MacLarge13B" | "MacQuality14B" | "MacStudio512" | "MacStudio256" | "MacStudio128";
 type ThemePreset = "Black" | "Blue" | "Pink" | "Purple" | "Silver" | "Grey" | "Custom";
 
 type HardwareProfile = {
@@ -2697,6 +2697,8 @@ function computeEffectiveContextFootprint(params: {
   } = params;
 
   const profileBase =
+    profile === "MacStudio512" || profile === "MacStudio256" ? 3.2 :
+    profile === "MacStudio128" ? 2.8 :
     profile === "Ultra" ? 2.8 :
     profile === "High" ? 2.2 :
     profile === "MediumHigh" ? 1.7 :
@@ -2706,6 +2708,8 @@ function computeEffectiveContextFootprint(params: {
   // Normalize token load relative to the profile's recommended context size
   // This prevents 65536 ctx on MacUltra64 from showing as "Very Heavy"
   const recommendedCtx =
+    profile === "MacStudio512" || profile === "MacStudio256" ? 262144 :
+    profile === "MacStudio128" ? 131072 :
     profile === "MacUltra64" ? 65536 :
     profile === "MacPro32" ? 32768 :
     profile === "MacBalanced" || profile === "MacLarge13B" || profile === "MacQuality14B" ? 16384 :
@@ -10144,16 +10148,24 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       if (boundModel && next.organizerModel !== current.organizerModel) {
         changed.push(`Bound -> ${boundModel}`);
       }
+      
+      // Seed Primary model params via get_recommended_model_params
       if (boundModel) {
-        const existing = next.modelParams![boundModel] || {};
-        next.modelParams![boundModel] = {
-          ...existing,
-          numCtx: blueprint.organizerCtx,
-          numPredict: blueprint.numPredict,
-        };
-        changed.push(`Context ${blueprint.organizerCtx.toLocaleString()}`);
-        changed.push(`Output ${blueprint.numPredict.toLocaleString()}`);
+        const primaryParams = await fetchRecommendedParams(boundModel, "primary", profile);
+        next.modelParams![boundModel] = { ...primaryParams };
+        changed.push(`Primary ctx ${primaryParams.numCtx?.toLocaleString() || blueprint.organizerCtx.toLocaleString()}`);
+        changed.push(`Primary predict ${primaryParams.numPredict?.toLocaleString() || blueprint.numPredict.toLocaleString()}`);
       }
+      
+      // Seed Fast Helper params if enabled in sidecar config
+      if (sidecarConfig?.fastHelper?.enabled && sidecarConfig.fastHelper.model) {
+        const helperModel = sidecarConfig.fastHelper.model.trim();
+        const helperParams = await fetchRecommendedParams(helperModel, "fast_helper", profile);
+        next.modelParams![helperModel] = { ...helperParams };
+        changed.push(`FastHelper ctx ${helperParams.numCtx?.toLocaleString() || "8192"}`);
+        changed.push(`FastHelper predict ${helperParams.numPredict?.toLocaleString() || "1024"}`);
+      }
+      
       changed.push(`Repos ${blueprint.reposEnabled ? "ON" : "OFF"}`);
       changed.push(`MCP ${blueprint.mcpMode}`);
       await invoke("save_model_config", { config: next });
@@ -10230,23 +10242,23 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }, [settingsTab, llmProfile]);
 
   /** Distinct models currently bound (primary + distinct roles when unified is OFF + fast helper). */
-  function computeBoundModelList(): { model: string; label: string }[] {
-    const list: { model: string; label: string }[] = [];
+  function computeBoundModelList(): { model: string; label: string; role: string }[] {
+    const list: { model: string; label: string; role: string }[] = [];
     const seen = new Set<string>();
-    const push = (model: string | undefined, label: string) => {
+    const push = (model: string | undefined, label: string, role: string) => {
       const tag = (model || "").trim();
       if (!tag || seen.has(tag)) return;
       seen.add(tag);
-      list.push({ model: tag, label });
+      list.push({ model: tag, label, role });
     };
-    push(directBindings?.organizerModel || modelConfig.organizerModel, "Primary");
+    push(directBindings?.organizerModel || modelConfig.organizerModel, "Primary", "primary");
     if (!unifiedSingleModelMode) {
-      push(directBindings?.coderModel || modelConfig.coderModel, "Coder");
-      push(directBindings?.visionModel || modelConfig.visionModel, "Vision");
-      push(directBindings?.summarizerModel || modelConfig.summarizerModel, "Summarizer");
+      push(directBindings?.coderModel || modelConfig.coderModel, "Coder", "coder");
+      push(directBindings?.visionModel || modelConfig.visionModel, "Vision", "vision");
+      push(directBindings?.summarizerModel || modelConfig.summarizerModel, "Summarizer", "summarizer");
     }
     if (sidecarConfig?.fastHelper?.enabled) {
-      push(sidecarConfig.fastHelper.model, "Fast Helper");
+      push(sidecarConfig.fastHelper.model, "Fast Helper", "fast_helper");
     }
     return list;
   }
@@ -10283,6 +10295,30 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     return draft;
   }
 
+  /** Fetch recommended params from Rust backend for a given model+role+profile, with safe fallback. */
+  async function fetchRecommendedParams(model: string, role: string, profile: LlmProfile): Promise<ModelRuntimeParamsFE> {
+    try {
+      const result = await invoke<ModelRuntimeParamsFE>("get_recommended_model_params", { model, role, profile });
+      return result || {};
+    } catch {
+      // Fallback when not in Tauri or command unavailable
+      const fallback: ModelRuntimeParamsFE = {};
+      if (role === "fast_helper" || role === "summarizer") {
+        fallback.numCtx = 8192;
+        fallback.numPredict = 1024;
+        fallback.temperature = 0.15;
+      } else {
+        // Use profile blueprint defaults as fallback
+        if (profileBlueprint) {
+          fallback.numCtx = profileBlueprint.organizerCtx;
+          fallback.numPredict = profileBlueprint.numPredict;
+          fallback.temperature = 0.15;
+        }
+      }
+      return fallback;
+    }
+  }
+
   /** Persist the draft params for the selected bound model (hot-apply, no restart). */
   async function saveBoundModelParams(model: string) {
     try {
@@ -10314,16 +10350,53 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }
 
-  /** Reset the draft for the selected bound model to profile defaults. */
-  function resetBoundParamsToProfileDefaults(model: string) {
-    const draft = buildBoundParamsDraft(model);
-    // Force profile defaults regardless of saved overrides.
-    if (profileBlueprint) {
-      draft.numCtx = String(profileBlueprint.organizerCtx);
-      draft.numPredict = String(profileBlueprint.numPredict);
+  /** Reset the draft for the selected bound model to profile defaults and persist via save_model_config. */
+  async function resetBoundParamsToProfileDefaults(model: string) {
+    // Find the role for this model from bound models list
+    const boundModels = computeBoundModelList();
+    const boundModel = boundModels.find((b) => b.model === model);
+    const role = boundModel?.role || "primary";
+    
+    // Fetch recommended params from Rust backend
+    const recommended = await fetchRecommendedParams(model, role, llmProfile);
+    
+    // Build draft with recommended values
+    const draft: Record<string, string> = {};
+    for (const field of BOUND_PARAM_FIELDS) {
+      const val = recommended[field.key as keyof ModelRuntimeParamsFE];
+      draft[field.key] = val !== undefined && val !== null ? String(val) : "";
     }
     setBoundParamsDraft(draft);
     boundParamsDirtyRef.current = true;
+    
+    // Persist the reset params immediately via save_model_config
+    try {
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const params: ModelRuntimeParamsFE = {};
+      for (const field of BOUND_PARAM_FIELDS) {
+        const raw = draft[field.key];
+        if (!raw) continue;
+        if (field.numeric) {
+          const num = Number(raw);
+          if (!Number.isFinite(num)) continue;
+          if (field.key === "temperature" || field.key === "topP" || field.key === "repeatPenalty") {
+            (params as any)[field.key] = num;
+          } else {
+            (params as any)[field.key] = Math.round(num);
+          }
+        }
+      }
+      const next: ModelConfigFE = {
+        ...current,
+        modelParams: { ...(current.modelParams || {}), [model]: params },
+      };
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setBoundParamsStatus(`Reset ${model} to profile defaults — hot-applied.`);
+      setTimeout(() => setBoundParamsStatus(null), 4000);
+    } catch (e) {
+      setBoundParamsStatus("Failed to persist reset: " + (e instanceof Error ? e.message : String(e)));
+    }
   }
 
   function shouldUseNetworkForPrompt(userText: string): boolean {
@@ -14287,10 +14360,22 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             fontSize: 11,
                             padding: "5px 10px",
                           }}
-                          onClick={() => {
+                          onClick={async () => {
                             setBoundParamsModel(b.model);
-                            setBoundParamsDraft(buildBoundParamsDraft(b.model));
                             setBoundParamsStatus(null);
+                            // Check if there's a saved override; if not, fetch recommended params
+                            const saved = (modelConfig.modelParams || {})[b.model];
+                            if (!saved || Object.keys(saved).length === 0) {
+                              const recommended = await fetchRecommendedParams(b.model, b.role, llmProfile);
+                              const draft: Record<string, string> = {};
+                              for (const field of BOUND_PARAM_FIELDS) {
+                                const val = recommended[field.key as keyof ModelRuntimeParamsFE];
+                                draft[field.key] = val !== undefined && val !== null ? String(val) : "";
+                              }
+                              setBoundParamsDraft(draft);
+                            } else {
+                              setBoundParamsDraft(buildBoundParamsDraft(b.model));
+                            }
                           }}
                         >
                           {b.model} ({b.label})
