@@ -9188,6 +9188,100 @@ pub struct ModelRuntimeParams {
   pub repeat_last_n: Option<u32>,
 }
 
+/// Parse approximate model size in billions from model tag (e.g., ":3b", ":4b", ":7b", ":8b", ":14b", ":32b", ":35b").
+/// Returns None if size cannot be determined.
+fn parse_model_size_billions(model_tag: &str) -> Option<f64> {
+    let lower = model_tag.to_lowercase();
+    
+    // Try to find patterns like ":3b", ":4b", etc.
+    for pattern in &["3b", "4b", "7b", "8b", "14b", "32b", "35b", "70b"] {
+        if lower.contains(pattern) {
+            return pattern.trim_end_matches('b').parse::<f64>().ok();
+        }
+    }
+    
+    // Try to extract number before 'b' in various formats
+    if let Some(idx) = lower.find('b') {
+        if idx > 0 {
+            let prefix = &lower[..idx];
+            // Find the last numeric segment
+            for part in prefix.split(|c: char| !c.is_numeric()) {
+                if !part.is_empty() {
+                    if let Ok(num) = part.parse::<f64>() {
+                        return Some(num);
+                    }
+                }
+            }
+        }
+    }
+    
+    None
+}
+
+/// Get recommended runtime parameters for a model based on its size and role.
+/// This ensures small helper models don't inherit the Primary Organizer's 65K context.
+pub fn recommended_params_for_bound_model(
+    model_tag: &str,
+    role: &str,
+    profile: ModelProfile,
+) -> ModelRuntimeParams {
+    let size_b = parse_model_size_billions(model_tag);
+    
+    // Fast helper / summarizer roles get conservative defaults
+    if role == "fast_helper" || role == "summarizer" {
+        let ctx = if matches!(profile, ModelProfile::Low | ModelProfile::Minimal) {
+            4096
+        } else {
+            8192
+        };
+        return ModelRuntimeParams {
+            num_ctx: Some(ctx),
+            num_predict: Some(1024),
+            temperature: Some(0.15),
+            ..Default::default()
+        };
+    }
+    
+    // For other roles, start from profile defaults and clamp by model size
+    let (base_ctx, base_predict) = match profile {
+        ModelProfile::MacStudio512 | ModelProfile::MacStudio256 | ModelProfile::MacStudio128 => (131072, 8192),
+        ModelProfile::MacUltra64 => (65536, 4096),
+        ModelProfile::MacPro32 => (32768, 3072),
+        ModelProfile::MacBalanced => (16384, 2048),
+        ModelProfile::MacLarge13B | ModelProfile::MacQuality14B => (16384, 2048),
+        ModelProfile::Ultra => (32768, 4096),
+        ModelProfile::High => (16384, 3072),
+        ModelProfile::MediumHigh => (16384, 2048),
+        ModelProfile::Medium => (8192, 2048),
+        ModelProfile::Low => (4096, 1024),
+        ModelProfile::Minimal => (4096, 512),
+    };
+    
+    // Clamp by model size if we can determine it
+    let (ctx, predict) = if let Some(size) = size_b {
+        if size <= 4.0 {
+            (base_ctx.min(16384), base_predict.min(2048))
+        } else if size <= 9.0 {
+            (base_ctx.min(32768), base_predict.min(3072))
+        } else if size <= 20.0 {
+            (base_ctx.min(32768), base_predict.min(4096))
+        } else {
+            // 24B+ or unknown: full profile defaults
+            (base_ctx, base_predict)
+        }
+    } else {
+        // Unknown size: use full profile defaults
+        (base_ctx, base_predict)
+    };
+    
+    ModelRuntimeParams {
+        num_ctx: Some(ctx),
+        num_predict: Some(predict),
+        temperature: Some(0.15),
+        ..Default::default()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfig {
@@ -9509,6 +9603,21 @@ mod model_config_tests {
     assert!(blueprint.repos_enabled);
     assert_eq!(blueprint.mcp_mode, "Full");
   }
+
+  #[test]
+  fn recommended_params_for_fast_helper_3b_model() {
+    let params = recommended_params_for_bound_model("qwen2.5:3b", "fast_helper", ModelProfile::MacUltra64);
+    assert_eq!(params.num_ctx, Some(8192));
+    assert_eq!(params.num_predict, Some(1024));
+    assert_eq!(params.temperature, Some(0.15));
+  }
+
+  #[test]
+  fn recommended_params_for_primary_256k_model() {
+    let params = recommended_params_for_bound_model("qwen4-planner-256k:latest", "primary", ModelProfile::MacUltra64);
+    assert_eq!(params.num_ctx, Some(65536));
+    assert_eq!(params.num_predict, Some(4096));
+  }
 }
 
 #[cfg(test)]
@@ -9700,6 +9809,14 @@ pub fn save_model_config(app: tauri::AppHandle, config: ModelConfig) -> Result<(
   let path = model_config_path(&app)?;
   let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
   atomic_write_json(&path, &json)
+}
+
+/// Get recommended runtime parameters for a model based on its size and role.
+/// This ensures small helper models don't inherit the Primary Organizer's 65K context.
+#[tauri::command]
+pub fn get_recommended_model_params(model: String, role: String, profile: String) -> ModelRuntimeParams {
+    let profile_enum = ModelProfile::parse(&profile);
+    recommended_params_for_bound_model(&model, &role, profile_enum)
 }
 
 // ---------------------------------------------------------------------------

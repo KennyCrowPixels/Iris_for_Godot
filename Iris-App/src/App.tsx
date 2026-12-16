@@ -2703,14 +2703,29 @@ function computeEffectiveContextFootprint(params: {
     profile === "Medium" ? 1.2 :
     profile === "Low" ? 0.8 : 0.5;
 
-  const tokenLoad = Math.max(0, (tokenBudget - 2048) / 2048) * 0.8;
+  // Normalize token load relative to the profile's recommended context size
+  // This prevents 65536 ctx on MacUltra64 from showing as "Very Heavy"
+  const recommendedCtx =
+    profile === "MacUltra64" ? 65536 :
+    profile === "MacPro32" ? 32768 :
+    profile === "MacBalanced" || profile === "MacLarge13B" || profile === "MacQuality14B" ? 16384 :
+    profile === "Ultra" ? 32768 :
+    profile === "High" ? 16384 :
+    profile === "MediumHigh" ? 8192 :
+    profile === "Medium" ? 6144 :
+    profile === "Low" ? 4096 : 4096;
+  
+  const ratio = tokenBudget / recommendedCtx;
+  const tokenLoad = Math.max(0, Math.min(1.5, ratio - 0.5)) * 1.2;
+  
   const repoLoad = reposOn ? (fullRag ? 1.2 : 0.7) : 0.0;
   const mcpLoad = mcpOn ? (multiMcp ? 1.1 : 0.6) : 0.0;
   const reasoningLoad = deepReasoning ? 0.8 : 0.25;
   const netLoad = networkOn ? 0.5 : 0.0;
   const plannerLoad = interpretV2On ? 0.4 : 0.0;
 
-  const score = Number((profileBase + tokenLoad + repoLoad + mcpLoad + reasoningLoad + netLoad + plannerLoad).toFixed(2));
+  const rawScore = profileBase + tokenLoad + repoLoad + mcpLoad + reasoningLoad + netLoad + plannerLoad;
+  const score = Number(Math.min(6.5, Math.max(0.0, rawScore)).toFixed(2));
 
   const level: FootprintLevel =
     score < 2.0 ? "Very Light" :
@@ -14092,8 +14107,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             <div className="llm-settings-card">
               <h3>Model Files</h3>
               <p>
-                Choose a default performance profile, then optionally fine-tune files manually.
-                Apply and Restart recreates the Iris models from the current modelfiles.
+                Choose a hardware profile to auto-match your local Ollama models and sidecars, then tune bound-model parameters with instant hot-apply.
               </p>
               <div style={{ marginBottom: 12, fontSize: 12, color: isLightMode ? "#516579" : "#9fb2c9", border: `1px solid ${isLightMode ? "rgba(89, 118, 150, 0.32)" : "#344a63"}`, background: isLightMode ? "rgba(93, 128, 168, 0.10)" : "#142131", borderRadius: 8, padding: "8px 10px" }}>
                 Vision functions (paste/drag image analysis) require the Vision model to be correctly created from its modelfile and enabled in Active Models.

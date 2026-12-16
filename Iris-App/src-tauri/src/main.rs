@@ -8,6 +8,7 @@ mod platform_macos;
 mod commands;
 mod ollama_discovery;
 mod sidecars;
+mod qdrant_memory;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -145,10 +146,13 @@ fn main() {
                     ollama_discovery::list_ollama_models,
                     ollama_discovery::pull_ollama_model,
                     commands::get_profile_blueprint,
+                    commands::get_recommended_model_params,
                     sidecars::get_sidecar_config,
                     sidecars::save_sidecar_config,
                     sidecars::get_zoo_sidecar_preset,
                     sidecars::probe_sidecar_health,
+                    qdrant_memory::get_dataweb_qdrant_status,
+                    qdrant_memory::sync_local_datawebs_to_qdrant,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

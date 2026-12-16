@@ -56,9 +56,13 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [probing, setProbing] = useState(false);
+  const [datawebStatus, setDatawebStatus] = useState<any>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<string | null>(null);
 
   useEffect(() => {
     loadConfig();
+    loadDatawebStatus();
   }, []);
 
   async function loadConfig() {
@@ -102,10 +106,37 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
     try {
       const report = await invoke<SidecarHealthReport>("probe_sidecar_health", { config });
       setHealthReport(report);
+      // Refresh dataweb status after probing
+      setTimeout(() => loadDatawebStatus(), 500);
     } catch (e: any) {
       setSaveStatus("Probe failed: " + (e?.message || e));
     } finally {
       setProbing(false);
+    }
+  }
+
+  async function loadDatawebStatus() {
+    try {
+      const status = await invoke<any>("get_dataweb_qdrant_status");
+      setDatawebStatus(status);
+    } catch (e: any) {
+      // Silently fail if Qdrant is not available
+      setDatawebStatus(null);
+    }
+  }
+
+  async function handleSyncDatawebs() {
+    setSyncing(true);
+    setSyncStatus(null);
+    try {
+      const result = await invoke<any>("sync_local_datawebs_to_qdrant");
+      setSyncStatus(`Synced ${result.syncedCount} entries to iris_dataweb`);
+      // Refresh status after sync
+      setTimeout(() => loadDatawebStatus(), 500);
+    } catch (e: any) {
+      setSyncStatus("Sync failed: " + (e?.message || e));
+    } finally {
+      setSyncing(false);
     }
   }
 
@@ -359,6 +390,49 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
             />
           </div>
         </div>
+        
+        {/* 3-Layer Dataweb Memory Status */}
+        {config.qdrant.enabled && (
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--app-border)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+              <span style={{ fontSize: 11, color: "var(--app-text)", fontWeight: 600 }}>3-Layer Dataweb Memory (iris_dataweb)</span>
+              {datawebStatus && (
+                <span style={{
+                  fontSize: 10,
+                  padding: "2px 6px",
+                  borderRadius: 4,
+                  background: datawebStatus.connected ? "rgba(76,175,80,0.2)" : "rgba(244,67,54,0.2)",
+                  color: datawebStatus.connected ? "#4caf50" : "#f44336",
+                  fontWeight: 600,
+                }}>
+                  {datawebStatus.connected ? "Connected" : "Offline"}
+                </span>
+              )}
+            </div>
+            {datawebStatus && datawebStatus.connected && (
+              <div style={{ fontSize: 11, color: "var(--app-text-secondary)", marginBottom: 8 }}>
+                General: {datawebStatus.generalCount} · Project: {datawebStatus.projectCount} · Chat: {datawebStatus.chatCount}
+              </div>
+            )}
+            <button
+              className="setup-btn"
+              onClick={handleSyncDatawebs}
+              disabled={syncing || !config.qdrant.enabled}
+              style={{ fontSize: 11, padding: "4px 8px" }}
+            >
+              {syncing ? "Syncing..." : "Sync Local Datawebs → Qdrant"}
+            </button>
+            {syncStatus && (
+              <div style={{
+                marginTop: 6,
+                fontSize: 10,
+                color: syncStatus.startsWith("Sync failed") ? "#f44336" : "#4caf50",
+              }}>
+                {syncStatus}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Fast Helper */}

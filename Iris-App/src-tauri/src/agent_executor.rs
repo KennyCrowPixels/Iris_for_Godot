@@ -575,48 +575,29 @@ fn apply_model_params_overrides(
 /// Read the active role's saved Modelfile numeric parameters and apply them to the Ollama options.
 /// This allows tuning parameters in the LLMs Customizer to hot-apply immediately on Direct Model Bindings.
 /// Per-model overrides in `ModelConfig.model_params` (keyed by the resolved bound tag) are
-/// checked FIRST; legacy Modelfile params are only consulted when no override entry exists.
+/// checked FIRST; when no override entry exists, we use role- and size-aware recommended defaults
+/// instead of applying the Primary Organizer's 65K ctx to a 3B Fast Helper.
 fn apply_role_params_to_options(app: &tauri::AppHandle, role: &str, resolved_model: &str, options: &mut serde_json::Map<String, Value>, budget: &ModelBudget) {
     // 1) Per-model runtime parameter map wins when an entry exists for the bound tag.
     if apply_model_params_overrides(app, resolved_model, options, budget) {
         return;
     }
-    // 2) Legacy fallback: role Modelfile params (only when no model_params entry exists).
-    let filename = match role {
-        "organizer" => "modelfile_organizer.txt",
-        "coder" => "modelfile_coder.txt",
-        "summarizer" => "modelfile_summarizer.txt",
-        "vision" => "modelfile_vision.txt",
-        _ => return,
-    };
-    let Ok(params_data) = crate::commands::read_modelfile_params(app.clone(), filename.to_string()) else { return; };
-    for param in params_data.params {
-        let key = param.key.as_str();
-        let value = param.value.as_str();
-        // Respect ModelBudget safety ceilings
-        match key {
-            "num_ctx" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    options.insert("num_ctx".to_string(), json!(n.min(budget.context_tokens)));
-                }
-            }
-            "num_predict" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    options.insert("num_predict".to_string(), json!(n.min(budget.output_tokens)));
-                }
-            }
-            "temperature" | "top_p" | "repeat_penalty" => {
-                if let Ok(f) = value.parse::<f64>() {
-                    options.insert(key.to_string(), json!(f));
-                }
-            }
-            "top_k" | "repeat_last_n" => {
-                if let Ok(n) = value.parse::<usize>() {
-                    options.insert(key.to_string(), json!(n));
-                }
-            }
-            _ => {}
-        }
+    
+    // 2) No saved override: use role- and size-aware recommended defaults
+    let config = read_model_config(app);
+    let profile = detect_hardware_profile().map(|p| p.detected_profile).unwrap_or_else(|_| "Medium".to_string());
+    let profile_enum = crate::commands::ModelProfile::parse(&profile);
+    let recommended = crate::commands::recommended_params_for_bound_model(resolved_model, role, profile_enum);
+    
+    // Apply recommended params, respecting budget ceilings
+    if let Some(n) = recommended.num_ctx {
+        options.insert("num_ctx".to_string(), json!((n as usize).min(budget.context_tokens)));
+    }
+    if let Some(n) = recommended.num_predict {
+        options.insert("num_predict".to_string(), json!((n as usize).min(budget.output_tokens)));
+    }
+    if let Some(f) = recommended.temperature {
+        options.insert("temperature".to_string(), json!(f64::from(f)));
     }
 }
 

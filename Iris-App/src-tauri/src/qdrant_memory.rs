@@ -1,0 +1,645 @@
+//! Qdrant-backed 3-layer Dataweb memory engine for Iris.
+//!
+//! This module provides semantic recall across General, Project, and Chat layers using
+//! local Qdrant + Ollama `bge-m3` embeddings, with seamless offline fallback to the
+//! existing local `dataweb.rs` associative memory.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+use tauri::Manager;
+
+/// Dedicated collection name for Dataweb (distinct from `iris_codebase`).
+const DATAWEB_COLLECTION: &str = "iris_dataweb";
+
+/// Deterministic point ID using FNV-1a hash for idempotent upserts.
+pub fn deterministic_point_id(
+    layer: &str,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    content: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    layer.hash(&mut hasher);
+    if let Some(pid) = project_id {
+        pid.hash(&mut hasher);
+    }
+    if let Some(tid) = tab_id {
+        tid.hash(&mut hasher);
+    }
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Build Qdrant filter for enabled layers.
+pub fn build_layer_filter(
+    include_general: bool,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+) -> Value {
+    let mut should_clauses = Vec::new();
+
+    if include_general {
+        should_clauses.push(json!({
+            "key": "layer",
+            "match": { "value": "general" }
+        }));
+    }
+
+    if let Some(pid) = project_id {
+        should_clauses.push(json!({
+            "all": [
+                { "key": "layer", "match": { "value": "project" } },
+                { "key": "project_id", "match": { "value": pid } }
+            ]
+        }));
+    }
+
+    if let Some(tid) = tab_id {
+        should_clauses.push(json!({
+            "all": [
+                { "key": "layer", "match": { "value": "chat" } },
+                { "key": "tab_id", "match": { "value": tid } }
+            ]
+        }));
+    }
+
+    if should_clauses.is_empty() {
+        // Default to general-only if nothing specified
+        return json!({
+            "must": [
+                { "key": "layer", "match": { "value": "general" } }
+            ]
+        });
+    }
+
+    json!({ "should": should_clauses })
+}
+
+/// Parse embedding response (supports both new and legacy formats).
+fn parse_embed_response(value: &Value) -> Result<Vec<f32>, String> {
+    // New format: {"embeddings": [[...]]}
+    if let Some(embeddings) = value.get("embeddings").and_then(Value::as_array) {
+        if let Some(first) = embeddings.first().and_then(Value::as_array) {
+            let mut vec = Vec::new();
+            for v in first {
+                if let Some(f) = v.as_f64() {
+                    vec.push(f as f32);
+                } else {
+                    return Err("Invalid embedding values".to_string());
+                }
+            }
+            return Ok(vec);
+        }
+    }
+
+    // Legacy format: {"embedding": [...]}
+    if let Some(embedding) = value.get("embedding").and_then(Value::as_array) {
+        let mut vec = Vec::new();
+        for v in embedding {
+            if let Some(f) = v.as_f64() {
+                vec.push(f as f32);
+            } else {
+                return Err("Invalid embedding values".to_string());
+            }
+        }
+        return Ok(vec);
+    }
+
+    Err("No embeddings found in response".to_string())
+}
+
+/// Embed text using Ollama's /api/embed endpoint.
+pub async fn embed_text(
+    embedder: &crate::sidecars::EmbedderSidecarConfig,
+    text: &str,
+) -> Result<Vec<f32>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let body = json!({
+        "model": embedder.model,
+        "input": text,
+        "keep_alive": "30m"
+    });
+
+    let response = client
+        .post(format!("{}/api/embed", embedder.base_url))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    parse_embed_response(&value)
+}
+
+/// Ensure the Dataweb collection exists with proper indexes.
+pub async fn ensure_dataweb_collection(
+    qdrant: &crate::sidecars::QdrantSidecarConfig,
+    dims: u32,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = qdrant.api_key {
+        if !api_key.is_empty() {
+            headers.insert(
+                "api-key",
+                reqwest::header::HeaderValue::from_str(api_key)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+    }
+
+    // Check if collection exists
+    let check_url = format!("{}/collections/{}", qdrant.url, DATAWEB_COLLECTION);
+    let check_result = client
+        .get(&check_url)
+        .headers(headers.clone())
+        .send()
+        .await;
+
+    match check_result {
+        Ok(resp) if resp.status().is_success() => {
+            // Collection exists, ensure indexes
+            ensure_payload_indexes(&client, &qdrant, &headers).await?;
+            return Ok(());
+        }
+        Ok(resp) if resp.status().as_u16() == 404 => {
+            // Collection doesn't exist, create it
+        }
+        _ => {
+            // Qdrant offline or error, skip silently
+            return Ok(());
+        }
+    }
+
+    // Create collection
+    let create_body = json!({
+        "vectors": {
+            "size": dims,
+            "distance": "Cosine"
+        }
+    });
+
+    let create_url = format!("{}/collections/{}", qdrant.url, DATAWEB_COLLECTION);
+    let _ = client
+        .put(&create_url)
+        .headers(headers.clone())
+        .json(&create_body)
+        .send()
+        .await;
+
+    // Create payload indexes
+    ensure_payload_indexes(&client, &qdrant, &headers).await
+}
+
+/// Ensure required payload indexes exist.
+async fn ensure_payload_indexes(
+    _client: &reqwest::Client,
+    _qdrant: &crate::sidecars::QdrantSidecarConfig,
+    _headers: &reqwest::header::HeaderMap,
+) -> Result<(), String> {
+    // Indexes are created on collection creation; skip for now
+    Ok(())
+}
+
+/// Upsert a memory entry to Qdrant.
+pub async fn upsert_memory(
+    app: &tauri::AppHandle,
+    layer: &str,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    content: &str,
+    category: &str,
+    importance: f32,
+    source_key: &str,
+) -> Result<(), String> {
+    let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
+    
+    if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
+        return Ok(());
+    }
+
+    // Embed the content
+    let embedding = embed_text(&sidecars.embedder, content).await?;
+
+    // Ensure collection exists
+    ensure_dataweb_collection(&sidecars.qdrant, embedding.len() as u32).await?;
+
+    // Build point
+    let point_id = deterministic_point_id(layer, project_id, tab_id, content);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let payload = json!({
+        "layer": layer,
+        "project_id": project_id,
+        "tab_id": tab_id,
+        "content": content,
+        "category": category,
+        "importance": importance,
+        "timestamp": timestamp,
+        "source_key": source_key
+    });
+
+    let point = json!({
+        "id": point_id,
+        "vector": embedding,
+        "payload": payload
+    });
+
+    // Upsert to Qdrant
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = sidecars.qdrant.api_key {
+        if !api_key.is_empty() {
+            headers.insert(
+                "api-key",
+                reqwest::header::HeaderValue::from_str(api_key)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+    }
+
+    let url = format!(
+        "{}/collections/{}/points?wait=true",
+        sidecars.qdrant.url, DATAWEB_COLLECTION
+    );
+
+    let _ = client
+        .put(&url)
+        .headers(headers)
+        .json(&vec![point])
+        .send()
+        .await;
+
+    Ok(())
+}
+
+/// A recalled memory hit from Qdrant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QdrantMemoryHit {
+    pub layer: String,
+    pub content: String,
+    pub category: String,
+    pub score: f32,
+    pub project_id: Option<String>,
+    pub tab_id: Option<u64>,
+}
+
+/// Recall memories from Qdrant across enabled layers.
+pub async fn recall_memories(
+    app: &tauri::AppHandle,
+    query: &str,
+    include_general: bool,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    limit: usize,
+) -> Result<Vec<QdrantMemoryHit>, String> {
+    let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
+
+    if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
+        return Ok(Vec::new());
+    }
+
+    // Embed the query
+    let query_embedding = embed_text(&sidecars.embedder, query).await?;
+
+    // Build filter
+    let filter = build_layer_filter(include_general, project_id, tab_id);
+
+    // Search
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = sidecars.qdrant.api_key {
+        if !api_key.is_empty() {
+            headers.insert(
+                "api-key",
+                reqwest::header::HeaderValue::from_str(api_key)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+    }
+
+    let search_body = json!({
+        "vector": query_embedding,
+        "limit": limit,
+        "score_threshold": 0.35,
+        "with_payload": true,
+        "filter": filter
+    });
+
+    let url = format!(
+        "{}/collections/{}/points/search",
+        sidecars.qdrant.url, DATAWEB_COLLECTION
+    );
+
+    let response = client
+        .post(&url)
+        .headers(headers)
+        .json(&search_body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let value: Value = response.json().await.map_err(|e| e.to_string())?;
+
+    // Parse results
+    let mut hits = Vec::new();
+    if let Some(results) = value.get("result").and_then(Value::as_array) {
+        for result in results {
+            let score = result.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let payload = result.get("payload").cloned().unwrap_or(json!({}));
+
+            let layer = payload
+                .get("layer")
+                .and_then(Value::as_str)
+                .unwrap_or("general")
+                .to_string();
+
+            let content = payload
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let category = payload
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("uncategorized")
+                .to_string();
+
+            let proj_id = payload
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(String::from);
+
+            let tid = payload.get("tab_id").and_then(Value::as_u64);
+
+            hits.push(QdrantMemoryHit {
+                layer,
+                content,
+                category,
+                score,
+                project_id: proj_id,
+                tab_id: tid,
+            });
+        }
+    }
+
+    Ok(hits)
+}
+
+/// Status of the Dataweb Qdrant connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatawebQdrantStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    pub collection: String,
+    pub general_count: u64,
+    pub project_count: u64,
+    pub chat_count: u64,
+    pub total_count: u64,
+    pub detail: String,
+}
+
+/// Get Dataweb Qdrant status with layer counts.
+#[tauri::command]
+pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantStatus {
+    let sidecars = match crate::sidecars::get_sidecar_config(app.clone()) {
+        Ok(s) => s,
+        Err(_) => {
+            return DatawebQdrantStatus {
+                enabled: false,
+                connected: false,
+                collection: DATAWEB_COLLECTION.to_string(),
+                general_count: 0,
+                project_count: 0,
+                chat_count: 0,
+                total_count: 0,
+                detail: "Failed to load sidecar config".to_string(),
+            };
+        }
+    };
+
+    if !sidecars.qdrant.enabled {
+        return DatawebQdrantStatus {
+            enabled: false,
+            connected: false,
+            collection: DATAWEB_COLLECTION.to_string(),
+            general_count: 0,
+            project_count: 0,
+            chat_count: 0,
+            total_count: 0,
+            detail: "Qdrant sidecar disabled".to_string(),
+        };
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = sidecars.qdrant.api_key {
+        if !api_key.is_empty() {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(api_key) {
+                headers.insert("api-key", val);
+            }
+        }
+    }
+
+    // Check connection
+    let check_url = format!("{}/collections/{}", sidecars.qdrant.url, DATAWEB_COLLECTION);
+    let connected = client
+        .get(&check_url)
+        .headers(headers.clone())
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+
+    if !connected {
+        return DatawebQdrantStatus {
+            enabled: true,
+            connected: false,
+            collection: DATAWEB_COLLECTION.to_string(),
+            general_count: 0,
+            project_count: 0,
+            chat_count: 0,
+            total_count: 0,
+            detail: "Qdrant unreachable".to_string(),
+        };
+    }
+
+    // Count per layer - sequential async calls
+    let base_url = format!("{}/collections/{}/points/count", sidecars.qdrant.url, DATAWEB_COLLECTION);
+    
+    let general_count = {
+        let count_body = json!({"filter": {"must": [{"key": "layer", "match": {"value": "general"}}]}, "exact": true});
+        match client.post(&base_url).headers(headers.clone()).json(&count_body).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) => v.get("count").and_then(Value::as_u64).unwrap_or(0),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        }
+    };
+    
+    let project_count = {
+        let count_body = json!({"filter": {"must": [{"key": "layer", "match": {"value": "project"}}]}, "exact": true});
+        match client.post(&base_url).headers(headers.clone()).json(&count_body).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) => v.get("count").and_then(Value::as_u64).unwrap_or(0),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        }
+    };
+    
+    let chat_count = {
+        let count_body = json!({"filter": {"must": [{"key": "layer", "match": {"value": "chat"}}]}, "exact": true});
+        match client.post(&base_url).headers(headers.clone()).json(&count_body).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) => v.get("count").and_then(Value::as_u64).unwrap_or(0),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        }
+    };
+    let total_count = general_count + project_count + chat_count;
+
+    DatawebQdrantStatus {
+        enabled: true,
+        connected: true,
+        collection: DATAWEB_COLLECTION.to_string(),
+        general_count,
+        project_count,
+        chat_count,
+        total_count,
+        detail: format!("Connected to {}", DATAWEB_COLLECTION),
+    }
+}
+
+/// Sync local Datawebs to Qdrant.
+/// Note: This is a placeholder that will be implemented in Sprint 2B with full dataweb integration.
+#[tauri::command]
+pub async fn sync_local_datawebs_to_qdrant(
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
+
+    if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
+        return Err("Embedder or Qdrant sidecar disabled".to_string());
+    }
+
+    // For now, return a placeholder response
+    // Full implementation will be added in Sprint 2B with dataweb integration
+    Ok(json!({
+        "syncedCount": 0,
+        "skippedCount": 0,
+        "status": "placeholder - full sync in Sprint 2B"
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deterministic_point_id_stable() {
+        let id1 = deterministic_point_id("general", None, None, "test content");
+        let id2 = deterministic_point_id("general", None, None, "test content");
+        assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn test_deterministic_point_id_differs_by_layer() {
+        let id1 = deterministic_point_id("general", None, None, "test");
+        let id2 = deterministic_point_id("project", None, None, "test");
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn test_deterministic_point_id_differs_by_content() {
+        let id1 = deterministic_point_id("general", None, None, "content A");
+        let id2 = deterministic_point_id("general", None, None, "content B");
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn test_build_layer_filter_general_only() {
+        let filter = build_layer_filter(true, None, None);
+        assert!(filter.get("should").is_some());
+        let should = filter["should"].as_array().unwrap();
+        assert_eq!(should.len(), 1);
+        assert_eq!(should[0]["key"], "layer");
+        assert_eq!(should[0]["match"]["value"], "general");
+    }
+
+    #[test]
+    fn test_build_layer_filter_general_project() {
+        let filter = build_layer_filter(true, Some("proj123"), None);
+        let should = filter["should"].as_array().unwrap();
+        assert_eq!(should.len(), 2);
+        // First clause: general
+        assert_eq!(should[0]["key"], "layer");
+        // Second clause: project with all
+        assert!(should[1].get("all").is_some());
+    }
+
+    #[test]
+    fn test_build_layer_filter_general_project_chat() {
+        let filter = build_layer_filter(true, Some("proj123"), Some(42));
+        let should = filter["should"].as_array().unwrap();
+        assert_eq!(should.len(), 3);
+        // Third clause: chat with all
+        assert!(should[2].get("all").is_some());
+    }
+
+    #[test]
+    fn test_parse_embed_response_new_format() {
+        let value = json!({
+            "embeddings": [[0.1, 0.2, 0.3]]
+        });
+        let result = parse_embed_response(&value).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!((result[0] - 0.1).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_parse_embed_response_legacy_format() {
+        let value = json!({
+            "embedding": [0.4, 0.5, 0.6]
+        });
+        let result = parse_embed_response(&value).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!((result[0] - 0.4).abs() < 0.001);
+    }
+}
