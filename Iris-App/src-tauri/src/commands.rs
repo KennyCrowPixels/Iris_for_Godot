@@ -28,6 +28,7 @@ use std::collections::hash_map::DefaultHasher;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Emitter};
 use std::hash::{Hash, Hasher};
+use crate::qdrant_memory;
 
 #[path = "agent_executor.rs"]
 mod agent_executor;
@@ -901,6 +902,49 @@ pub async fn compile_agent_context(
   let snapshot = load_tab(app_handle, payload.tab_id)?;
   let bridge_context = build_bridge_awareness_context(app_handle, payload.tab_id, &snapshot.messages);
 
+  // Semantic recall from Qdrant if enabled (non-blocking, failure-tolerant)
+  let mut memory_recall_context = String::new();
+  if let Ok(sidecars) = crate::sidecars::get_sidecar_config(app_handle.clone()) {
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+      // Determine layers to query based on flags and active project
+      let include_general = true; // Universal Dataweb toggle (always on for now)
+      let project_id = payload.associated_project_id.as_ref().and_then(|p| p.as_ref());
+      let tab_id = Some(payload.tab_id as u64);
+
+      match qdrant_memory::recall_memories(
+        app_handle,
+        &payload.input_text,
+        include_general,
+        project_id.map(|s| s.as_str()),
+        tab_id,
+        8, // limit
+      ).await {
+        Ok(hits) if !hits.is_empty() => {
+          let mut formatted = String::from("\n\n[Recalled memories from Dataweb]:\n");
+          for hit in hits {
+            let layer_tag = match hit.layer.as_str() {
+              "general" => "[General]",
+              "project" => "[Project]",
+              "chat" => "[Chat]",
+              _ => "[Memory]",
+            };
+            formatted.push_str(&format!("{} {}\n", layer_tag, hit.content));
+          }
+          memory_recall_context = formatted;
+        }
+        _ => {
+          // Qdrant offline or empty, fall back to local associative recall
+          if let Ok(web) = load_dataweb(app_handle, "universal") {
+            let digest = web.recall_digest(&payload.input_text, 1800, now_ts());
+            if !digest.is_empty() {
+              memory_recall_context = format!("\n\n[Local associative recall]:\n{}", digest);
+            }
+          }
+        }
+      }
+    }
+  }
+
   let mut messages: Vec<OllamaMessage> = snapshot
     .messages
     .into_iter()
@@ -934,11 +978,12 @@ pub async fn compile_agent_context(
   };
 
   let system_prompt = format!(
-    "{}\n\nRuntime identity:\n- Your display name is {}.\n- You are a local companion: loyal, practical, and supportive.\n- Keep responses concise, clear, and emotionally grounded.\n- Protect the user and their workspace through constructive alternatives, not hard shutdown language.\n- Never expose raw tool invocation JSON, parameter objects, or internal payloads to the user.\n- For simple arithmetic, provide the plain numeric result and only add explanation if it helps the user.\n- If a screenshot has already been captured for the current request, do not ask whether you should proceed with capture; continue with the existing image unless the user explicitly says it is wrong or insufficient.\n- Never claim live MCP, Godot, SSH, desktop, or network connection state unless verified by tool output in the current turn; if unverified, say verification is required.\n\nBridge awareness:\n{}\n\nStyle (internal guidance — follow it, never quote or mention it to the user):\n- Use warm, direct language and concrete next steps.\n- Avoid corporate boilerplate or detached policy-jargon phrasing.\n- Do not refuse or deflect ordinary, safe requests (such as inspecting the attached project); only decline something genuinely unsafe, and do so plainly.\n\n{}",
+    "{}\n\nRuntime identity:\n- Your display name is {}.\n- You are a local companion: loyal, practical, and supportive.\n- Keep responses concise, clear, and emotionally grounded.\n- Protect the user and their workspace through constructive alternatives, not hard shutdown language.\n- Never expose raw tool invocation JSON, parameter objects, or internal payloads to the user.\n- For simple arithmetic, provide the plain numeric result and only add explanation if it helps the user.\n- If a screenshot has already been captured for the current request, do not ask whether you should proceed with capture; continue with the existing image unless the user explicitly says it is wrong or insufficient.\n- Never claim live MCP, Godot, SSH, desktop, or network connection state unless verified by tool output in the current turn; if unverified, say verification is required.\n\nBridge awareness:\n{}\n\nStyle (internal guidance — follow it, never quote or mention it to the user):\n- Use warm, direct language and concrete next steps.\n- Avoid corporate boilerplate or detached policy-jargon phrasing.\n- Do not refuse or deflect ordinary, safe requests (such as inspecting the attached project); only decline something genuinely unsafe, and do so plainly.\n\n{}{}",
     persona,
     assistant_name,
     bridge_context,
-    build_agent_tool_section(&flags)
+    build_agent_tool_section(&flags),
+    memory_recall_context
   );
 
   Ok(AgentCompiledContext { system_prompt, messages })
@@ -5486,10 +5531,27 @@ fn repo_project_store_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
   Ok(dir.join("repo_project_store.json"))
 }
 
-fn dataweb_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub fn dataweb_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
   let dir = memory_dir(app)?.join("dataweb");
   create_dir_all(&dir).map_err(|e| e.to_string())?;
   Ok(dir)
+}
+
+/// Map a dataweb scope string to (layer, project_id, tab_id) for Qdrant.
+fn map_scope_to_qdrant_layer(scope: &str) -> (String, Option<String>, Option<u64>) {
+  if scope == "universal" {
+    ("general".to_string(), None, None)
+  } else if let Some(pid) = scope.strip_prefix("project_") {
+    ("project".to_string(), Some(pid.to_string()), None)
+  } else if let Some(tid_str) = scope.strip_prefix("tab_") {
+    if let Ok(tid) = tid_str.parse::<u64>() {
+      ("chat".to_string(), None, Some(tid))
+    } else {
+      ("general".to_string(), None, None)
+    }
+  } else {
+    ("general".to_string(), None, None)
+  }
 }
 
 fn sanitize_dataweb_key(raw: &str) -> String {
@@ -5553,6 +5615,24 @@ pub fn write_project_dataweb(app: tauri::AppHandle, project_id: String, content:
   ensure_text_file(&path)?;
   fs::write(&path, &content).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
   ingest_flat_into_web(&app, &format!("project_{}", project_id), &content);
+
+  // Dual-write to Qdrant if enabled (non-blocking, failure-tolerant)
+  if let Ok(sidecars) = crate::sidecars::get_sidecar_config(app.clone()) {
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+      let app_clone = app.clone();
+      let content_clone = content.clone();
+      let pid = project_id.clone();
+      std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+          if let Err(e) = qdrant_memory::upsert_memory(&app_clone, "project", Some(&pid), None, &content_clone, "dataweb_write", 0.7, &format!("project_{}", pid)).await {
+            eprintln!("Warning: Qdrant dual-write failed for project {}: {}", pid, e);
+          }
+        });
+      });
+    }
+  }
+
   Ok(())
 }
 
@@ -5576,6 +5656,23 @@ pub fn write_universal_dataweb(app: tauri::AppHandle, content: String) -> Result
   ensure_text_file(&path)?;
   fs::write(&path, &content).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
   ingest_flat_into_web(&app, "universal", &content);
+
+  // Dual-write to Qdrant if enabled (non-blocking, failure-tolerant)
+  if let Ok(sidecars) = crate::sidecars::get_sidecar_config(app.clone()) {
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+      let app_clone = app.clone();
+      let content_clone = content.clone();
+      std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+          if let Err(e) = qdrant_memory::upsert_memory(&app_clone, "general", None, None, &content_clone, "dataweb_write", 0.7, "universal").await {
+            eprintln!("Warning: Qdrant dual-write failed for universal dataweb: {}", e);
+          }
+        });
+      });
+    }
+  }
+
   Ok(())
 }
 
@@ -5632,6 +5729,24 @@ pub fn dataweb_remember(app: tauri::AppHandle, scope: String, content: String) -
   let mut web = load_dataweb(&app, &scope)?;
   let id = web.remember(&content, now_ts());
   save_dataweb(&app, &scope, &web)?;
+
+  // Dual-write to Qdrant if enabled (non-blocking, failure-tolerant)
+  if let Ok(sidecars) = crate::sidecars::get_sidecar_config(app.clone()) {
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+      let (layer, project_id, tab_id) = map_scope_to_qdrant_layer(&scope);
+      let app_clone = app.clone();
+      let content_clone = content.clone();
+      std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+          if let Err(e) = qdrant_memory::upsert_memory(&app_clone, &layer, project_id.as_deref(), tab_id, &content_clone, "dataweb_remember", 0.7, &scope).await {
+            eprintln!("Warning: Qdrant dual-write failed for {}: {}", scope, e);
+          }
+        });
+      });
+    }
+  }
+
   Ok(id)
 }
 

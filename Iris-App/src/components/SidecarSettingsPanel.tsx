@@ -167,8 +167,11 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
       );
     }
     return (
-      <span style={{ fontSize: 11, color: "#f44336" }} title={item.detail}>
-        ✗ Error
+      <span style={{ fontSize: 11, color: "#f44336", display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <span title={item.detail}>✗ Error</span>
+        <span style={{ fontSize: 10, color: "#ffb2b2", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {item.detail}
+        </span>
       </span>
     );
   }
@@ -426,7 +429,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
               <div style={{
                 marginTop: 6,
                 fontSize: 10,
-                color: syncStatus.startsWith("Sync failed") ? "#f44336" : "#4caf50",
+                color: syncStatus.startsWith("Sync failed") || syncStatus.startsWith("Failed") ? "#f44336" : "#4caf50",
               }}>
                 {syncStatus}
               </div>

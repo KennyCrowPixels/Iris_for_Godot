@@ -234,6 +234,8 @@ fn disabled_item() -> SidecarProbeItem {
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
+        // Local sidecars live on localhost; never route them through a system proxy.
+        .no_proxy()
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
@@ -340,23 +342,23 @@ async fn probe_qdrant_sidecar(
                         .collect()
                 })
                 .unwrap_or_default();
-            if collections.iter().any(|c| c == &cfg.collection) {
-                SidecarProbeItem {
-                    ok: true,
-                    enabled: true,
-                    latency_ms,
-                    detail: format!("Reachable, collection '{}' ready", cfg.collection),
-                }
+            // A 2xx from /collections proves Qdrant is up. The expected collection
+            // may not exist yet (it is created on first sync/write), so report ok
+            // either way and surface the collection count in the detail string.
+            let count = collections.len();
+            let detail = if collections.iter().any(|c| c == &cfg.collection) {
+                format!("Connected ({} collections) — '{}' ready", count, cfg.collection)
             } else {
-                SidecarProbeItem {
-                    ok: false,
-                    enabled: true,
-                    latency_ms,
-                    detail: format!(
-                        "Reachable, but collection '{}' not found",
-                        cfg.collection
-                    ),
-                }
+                format!(
+                    "Connected ({} collections) — '{}' will be created on first sync or memory write",
+                    count, cfg.collection
+                )
+            };
+            SidecarProbeItem {
+                ok: true,
+                enabled: true,
+                latency_ms,
+                detail,
             }
         }
         Ok(resp) => SidecarProbeItem {

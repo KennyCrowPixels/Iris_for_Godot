@@ -119,6 +119,7 @@ pub async fn embed_text(
 ) -> Result<Vec<f32>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -150,15 +151,17 @@ pub async fn ensure_dataweb_collection(
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ref api_key) = qdrant.api_key {
-        if !api_key.is_empty() {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
             headers.insert(
                 "api-key",
-                reqwest::header::HeaderValue::from_str(api_key)
+                reqwest::header::HeaderValue::from_str(trimmed)
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -267,15 +270,17 @@ pub async fn upsert_memory(
     // Upsert to Qdrant
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ref api_key) = sidecars.qdrant.api_key {
-        if !api_key.is_empty() {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
             headers.insert(
                 "api-key",
-                reqwest::header::HeaderValue::from_str(api_key)
+                reqwest::header::HeaderValue::from_str(trimmed)
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -332,15 +337,17 @@ pub async fn recall_memories(
     // Search
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ref api_key) = sidecars.qdrant.api_key {
-        if !api_key.is_empty() {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
             headers.insert(
                 "api-key",
-                reqwest::header::HeaderValue::from_str(api_key)
+                reqwest::header::HeaderValue::from_str(trimmed)
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -463,29 +470,31 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
+        .no_proxy()
         .build()
         .unwrap_or_default();
 
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(ref api_key) = sidecars.qdrant.api_key {
-        if !api_key.is_empty() {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(api_key) {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
                 headers.insert("api-key", val);
             }
         }
     }
 
-    // Check connection
-    let check_url = format!("{}/collections/{}", sidecars.qdrant.url, DATAWEB_COLLECTION);
-    let connected = client
-        .get(&check_url)
+    // First check if Qdrant is reachable at all via /collections (2xx = up).
+    let base_check_url = format!("{}/collections", sidecars.qdrant.url.trim_end_matches('/'));
+    let qdrant_reachable = client
+        .get(&base_check_url)
         .headers(headers.clone())
         .send()
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
 
-    if !connected {
+    if !qdrant_reachable {
         return DatawebQdrantStatus {
             enabled: true,
             connected: false,
@@ -495,6 +504,29 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
             chat_count: 0,
             total_count: 0,
             detail: "Qdrant unreachable".to_string(),
+        };
+    }
+
+    // Qdrant is up. Check if the iris_dataweb collection exists yet.
+    let check_url = format!("{}/collections/{}", sidecars.qdrant.url.trim_end_matches('/'), DATAWEB_COLLECTION);
+    let collection_exists = client
+        .get(&check_url)
+        .headers(headers.clone())
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+
+    if !collection_exists {
+        return DatawebQdrantStatus {
+            enabled: true,
+            connected: true,
+            collection: DATAWEB_COLLECTION.to_string(),
+            general_count: 0,
+            project_count: 0,
+            chat_count: 0,
+            total_count: 0,
+            detail: "Connected — collection will be created on first sync or memory write".to_string(),
         };
     }
 
@@ -548,7 +580,8 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
 }
 
 /// Sync local Datawebs to Qdrant.
-/// Note: This is a placeholder that will be implemented in Sprint 2B with full dataweb integration.
+/// Reads universal.txt, project_*.txt, and web_*.json from the dataweb directory,
+/// splits into paragraphs, embeds, and upserts to iris_dataweb collection.
 #[tauri::command]
 pub async fn sync_local_datawebs_to_qdrant(
     app: tauri::AppHandle,
@@ -556,16 +589,116 @@ pub async fn sync_local_datawebs_to_qdrant(
     let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
 
     if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
-        return Err("Embedder or Qdrant sidecar disabled".to_string());
+        return Err("Enable both Embedder and Qdrant sidecars before syncing.".to_string());
     }
 
-    // For now, return a placeholder response
-    // Full implementation will be added in Sprint 2B with dataweb integration
+    // Ensure collection exists (will create if missing)
+    let dims = sidecars.embedder.dimensions;
+    ensure_dataweb_collection(&sidecars.qdrant, dims).await
+        .map_err(|e| format!("Failed to ensure iris_dataweb collection: {e}"))?;
+
+    let dataweb_dir = crate::commands::dataweb_dir(&app)?;
+    let mut synced_count: u64 = 0;
+    let mut skipped_count: u64 = 0;
+
+    // 1. Sync universal.txt -> layer "general"
+    let universal_path = dataweb_dir.join("universal.txt");
+    if universal_path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&universal_path) {
+            let paragraphs = split_into_paragraphs(&content);
+            for para in paragraphs {
+                match upsert_memory(&app, "general", None, None, &para, "dataweb_sync", 0.5, "universal.txt").await {
+                    Ok(_) => synced_count += 1,
+                    Err(_) => skipped_count += 1,
+                }
+            }
+        }
+    }
+
+    // 2. Sync project_*.txt -> layer "project" with project_id
+    if let Ok(entries) = std::fs::read_dir(&dataweb_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("project_") && name.ends_with(".txt") {
+                    // Extract project_id from filename: project_{id}.txt
+                    let project_id = name.trim_start_matches("project_").trim_end_matches(".txt");
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        let paragraphs = split_into_paragraphs(&content);
+                        for para in paragraphs {
+                            match upsert_memory(&app, "project", Some(project_id), None, &para, "dataweb_sync", 0.5, name).await {
+                                Ok(_) => synced_count += 1,
+                                Err(_) => skipped_count += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Sync web_*.json associative stores -> map to general/project/chat based on scope
+    if let Ok(entries) = std::fs::read_dir(&dataweb_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("web_") && name.ends_with(".json") {
+                    // Parse scope from filename: web_{scope}.json
+                    let scope = name.trim_start_matches("web_").trim_end_matches(".json");
+                    let (layer, project_id, tab_id) = map_scope_to_layer(scope);
+
+                    if let Ok(json_str) = std::fs::read_to_string(&path) {
+                        if let Ok(web) = serde_json::from_str::<crate::dataweb::DataWeb>(&json_str) {
+                            for node in web.nodes {
+                                let content = node.content.trim();
+                                if content.is_empty() {
+                                    skipped_count += 1;
+                                    continue;
+                                }
+                                match upsert_memory(&app, &layer, project_id.as_deref(), tab_id, content, "dataweb_sync", 0.5, name).await {
+                                    Ok(_) => synced_count += 1,
+                                    Err(_) => skipped_count += 1,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(json!({
-        "syncedCount": 0,
-        "skippedCount": 0,
-        "status": "placeholder - full sync in Sprint 2B"
+        "syncedCount": synced_count,
+        "skippedCount": skipped_count,
+        "status": format!("Synced {} entries, skipped {}", synced_count, skipped_count)
     }))
+}
+
+/// Split text into clean non-empty paragraphs/entries.
+fn split_into_paragraphs(text: &str) -> Vec<String> {
+    text.split('\n')
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && line.chars().filter(|c| c.is_alphanumeric()).count() >= 6)
+        .map(|line| line.to_string())
+        .collect()
+}
+
+/// Map a scope string to (layer, project_id, tab_id).
+/// Scopes like "universal" -> general, "project_X" -> project with id X, "tab_N" -> chat with tab_id N.
+fn map_scope_to_layer(scope: &str) -> (String, Option<String>, Option<u64>) {
+    if scope == "universal" {
+        ("general".to_string(), None, None)
+    } else if let Some(pid) = scope.strip_prefix("project_") {
+        ("project".to_string(), Some(pid.to_string()), None)
+    } else if let Some(tid_str) = scope.strip_prefix("tab_") {
+        if let Ok(tid) = tid_str.parse::<u64>() {
+            ("chat".to_string(), None, Some(tid))
+        } else {
+            ("general".to_string(), None, None)
+        }
+    } else {
+        ("general".to_string(), None, None)
+    }
 }
 
 #[cfg(test)]
