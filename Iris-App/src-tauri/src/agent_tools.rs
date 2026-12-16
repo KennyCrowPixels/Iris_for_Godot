@@ -25,11 +25,13 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     if flags.desktop_tools_enabled {
         tools.push(schema("desktop_action", "Inspect windows or launch/focus an application. Focus/launch requires approval.", serde_json::json!({"action":{"enum":["list","focus","launch"]},"target":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}), &["action"]));
     }
+    // Always-available read-only tools (no approval, no plan, no gating).
+    tools.push(schema("roll_dice", "Roll standard RPG dice notation (NdS, optional khK/klK keep highest/lowest, optional +/-M modifier). Returns individual rolls, kept rolls, modifier, and totals. Use for tabletop/simulation chats.", serde_json::json!({"expression":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"label":{"type":"string"}}), &["expression"]));
     tools
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"roll_dice")
 }
 
 fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -161,6 +163,109 @@ fn paged_text(text: &str, offset: usize, limit: usize) -> Value {
         "complete":offset.saturating_add(limit)>=total,"nextOffset":if offset.saturating_add(limit)<total {Some(offset+limit)} else {None}})
 }
 
+/// Parse and roll standard RPG dice notation (NdS, optional khK/klK, optional +/-M modifier).
+/// Returns individual rolls, kept rolls, modifier, and totals.
+fn roll_dice_tool(expression: &str, count: usize, label: Option<String>) -> Result<Value, String> {
+    // Parse expression: NdS[khK|klK][+M|-M]
+    let expr = expression.trim();
+    if expr.is_empty() {
+        return Err("Dice expression cannot be empty".into());
+    }
+
+    // Simple regex-like parsing (no external crate needed).
+    let mut parts = expr.split_whitespace();
+    let main_part = parts.next().ok_or("Invalid dice expression")?;
+
+    // Parse NdS (allow optional spaces around 'd' and modifier)
+    let (count_str, rest) = main_part.split_once('d').ok_or("Expected NdS format (e.g., 1d6)")?;
+    let n: usize = count_str.trim().parse().map_err(|_| "Invalid dice count")?;
+    if !(1..=50).contains(&n) {
+        return Err("Dice count must be between 1 and 50".into());
+    }
+
+    // Split rest into sides and optional modifier (e.g., "6kh3" or "10+3")
+    let rest_trimmed = rest.trim();
+    let (sides_part, modifier_str) = if let Some(plus_pos) = rest_trimmed.find('+') {
+        (&rest_trimmed[..plus_pos], Some(&rest_trimmed[plus_pos..]))
+    } else if let Some(minus_pos) = rest_trimmed.find('-') {
+        (&rest_trimmed[..minus_pos], Some(&rest_trimmed[minus_pos..]))
+    } else {
+        (rest_trimmed, None)
+    };
+
+    // Check for khK or klK suffix (case-insensitive)
+    let lower_sides = sides_part.to_lowercase();
+    let (final_sides, keep) = if let Some(pos) = lower_sides.find("kh") {
+        let (s, k) = sides_part.split_at(pos);
+        (s, Some(("kh", &k[2..])))
+    } else if let Some(pos) = lower_sides.find("kl") {
+        let (s, k) = sides_part.split_at(pos);
+        (s, Some(("kl", &k[2..])))
+    } else {
+        (sides_part, None)
+    };
+
+    let s: usize = final_sides.parse().map_err(|_| "Invalid dice sides")?;
+    if !(2..=1000).contains(&s) {
+        return Err("Dice sides must be between 2 and 1000".into());
+    }
+
+    // Parse modifier (+M or -M) from the already-split modifier_str
+    let modifier = if let Some(mod_part) = modifier_str {
+        if let Some(stripped) = mod_part.strip_prefix('+') {
+            stripped.parse::<i32>().map_err(|_| "Invalid modifier")?
+        } else if let Some(stripped) = mod_part.strip_prefix('-') {
+            -stripped.parse::<i32>().map_err(|_| "Invalid modifier")?
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    // Roll dice using uuid::Uuid::new_v4() bytes for real entropy.
+    let mut rolls: Vec<u32> = Vec::new();
+    for _ in 0..n {
+        let uuid = uuid::Uuid::new_v4();
+        let bytes = uuid.as_bytes();
+        // Use first 4 bytes as u32, modulo sides + 1.
+        let raw = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let roll = (raw % (s as u32)) + 1;
+        rolls.push(roll);
+    }
+
+    // Apply keep highest/lowest if specified.
+    let (kept, dropped) = if let Some((kind, k_str)) = keep {
+        let k: usize = k_str.parse().map_err(|_| "Invalid keep count")?;
+        if k > n {
+            return Err("Keep count exceeds dice count".into());
+        }
+        let mut sorted = rolls.clone();
+        if kind == "kh" {
+            sorted.sort_unstable_by(|a, b| b.cmp(a)); // Descending for keep highest.
+        } else {
+            sorted.sort_unstable(); // Ascending for keep lowest.
+        }
+        let kept_vals: Vec<u32> = sorted.into_iter().take(k).collect();
+        let dropped_vals: Vec<u32> = rolls.iter().filter(|r| !kept_vals.contains(r)).cloned().collect();
+        (kept_vals, dropped_vals)
+    } else {
+        (rolls.clone(), Vec::new())
+    };
+
+    let total: i32 = kept.iter().map(|&r| r as i32).sum::<i32>() + modifier;
+
+    Ok(serde_json::json!({
+        "expression": expr,
+        "rolls": rolls,
+        "kept": kept,
+        "dropped": dropped,
+        "modifier": modifier,
+        "total": total,
+        "label": label
+    }))
+}
+
 fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     let action = string_arg(args, "action")?;
     let relative = args.get("path").and_then(Value::as_str).unwrap_or(".");
@@ -232,6 +337,14 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             atomic_write_text(&path,&original.replacen(old,replacement,1))?;
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
         }
+        "apply_diff" => {
+            // Surgical multi-hunk SEARCH/REPLACE diff editing.
+            let original = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+            let diff = string_arg(args,"diff")?;
+            let modified = apply_multi_hunk_diff(&original, diff)?;
+            atomic_write_text(&path,&modified)?;
+            Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
+        }
         "mkdir" => { fs::create_dir_all(path).map_err(|err| err.to_string())?; Ok(serde_json::json!({"created":relative})) }
         "move" => { let to = resolve_within_root(root,string_arg(args,"to")?)?; if to.exists() {return Err("Move target already exists".into());} fs::rename(path,to).map_err(|err| err.to_string())?; Ok(serde_json::json!({"moved":relative})) }
         "delete" => { if path==fs::canonicalize(root).map_err(|err|err.to_string())? {return Err("Cannot delete the linked root".into());} if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) }.map_err(|err|err.to_string())?; Ok(serde_json::json!({"deleted":relative})) }
@@ -298,9 +411,9 @@ fn extract_web_content(body: &str, content_type: &str, url: &str, offset: usize)
 
 pub(super) fn requires_plan(tool: &str, args: &Value) -> bool {
     match tool {
-        // An exact-text replace is approved by the user and read back automatically, so it does not
-        // also need a multi-step plan; creating, moving or deleting files still does.
-        "project_files" => !matches!(args["action"].as_str(), Some("list" | "search" | "read" | "replace")),
+        // An exact-text replace or multi-hunk diff is approved by the user and read back automatically,
+        // so it does not also need a multi-step plan; creating, moving or deleting files still does.
+        "project_files" => !matches!(args["action"].as_str(), Some("list" | "search" | "read" | "replace" | "apply_diff")),
         "ssh_action" => !matches!(args["action"].as_str(), Some("list" | "read")),
         "desktop_action" => args["action"].as_str() != Some("list"),
         "call_project_tool" => args.get("effect").and_then(Value::as_str) == Some("write"),
@@ -471,6 +584,13 @@ pub(super) async fn execute(
             let arguments = args.clone();
             blocking_call(move||local_files(&root,&arguments)).await?
         }
+        "roll_dice" => {
+            // Always-available read-only tool: no approval, no plan, no gating.
+            let expression = string_arg(args,"expression")?.to_string();
+            let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let label = args.get("label").and_then(Value::as_str).map(str::to_string);
+            blocking_call(move||roll_dice_tool(&expression,count,label)).await?
+        }
         "ssh_action" => {
             let (project,store) = project_for_task(app,task)?;
             let id = string_arg(args,"connection_id")?;
@@ -633,5 +753,126 @@ mod tests {
         assert!(!mcp_response_has_error(&serde_json::json!({"content":[{"type":"text","text":"if error: print('failed')"}]})));
         assert!(mcp_response_has_error(&serde_json::json!({"isError":true,"content":[]})));
         assert!(mcp_response_has_error(&serde_json::json!({"content":[{"type":"text","text":"{\"ok\":false}"}]})));
+    }
+}
+
+/// Apply one or more SEARCH/REPLACE hunks to a file's content.
+/// Validates ALL hunks match uniquely before writing atomically (all-or-nothing).
+/// Returns the modified content or a crisp diagnostic on failure.
+fn apply_multi_hunk_diff(original: &str, diff: &str) -> Result<String, String> {
+    let mut modified = original.to_string();
+    let mut hunks_applied = 0;
+
+    // Parse hunks: <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE
+    let mut lines = diff.lines().peekable();
+    let mut hunk_index = 0;
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("<<<<<<< SEARCH") {
+            hunk_index += 1;
+            // Optional :start_line:N hint (ignored for now, just parse).
+            let mut search_lines = Vec::new();
+            let mut replace_lines = Vec::new();
+            let mut in_search = true;
+
+            for hunk_line in lines.by_ref() {
+                let hunk_trimmed = hunk_line.trim();
+
+                if hunk_trimmed.starts_with("=======") {
+                    in_search = false;
+                    continue;
+                }
+
+                if hunk_trimmed.starts_with(">>>>>>> REPLACE") {
+                    break;
+                }
+
+                if in_search {
+                    search_lines.push(hunk_line);
+                } else {
+                    replace_lines.push(hunk_line);
+                }
+            }
+
+            if search_lines.is_empty() {
+                return Err(format!("Hunk {hunk_index}: SEARCH block is empty"));
+            }
+            if replace_lines.is_empty() {
+                return Err(format!("Hunk {hunk_index}: REPLACE block is empty"));
+            }
+
+            let search_text = search_lines.join("\n");
+            let replace_text = replace_lines.join("\n");
+
+            // Validate: search_text must occur exactly once in the current modified content.
+            let match_count = modified.matches(&search_text).count();
+            if match_count == 0 {
+                // Find nearby line numbers for diagnostic.
+                let search_preview: String = search_text.lines().take(3).collect::<Vec<_>>().join("\n");
+                return Err(format!(
+                    "Hunk {hunk_index}: SEARCH block not found. Preview:\n{search_preview}"
+                ));
+            }
+            if match_count > 1 {
+                return Err(format!(
+                    "Hunk {hunk_index}: SEARCH block matches {match_count} times; must be unique. Add more context."
+                ));
+            }
+
+            // Apply the replacement.
+            modified = modified.replacen(&search_text, &replace_text, 1);
+            hunks_applied += 1;
+        }
+    }
+
+    if hunks_applied == 0 {
+        return Err("No valid SEARCH/REPLACE hunks found in diff".into());
+    }
+
+    Ok(modified)
+}#[cfg(test)]
+mod dice_and_diff_tests {
+    use super::*;
+
+    #[test]
+    fn roll_dice_parses_and_bounds() {
+        // Valid expressions.
+        let result = roll_dice_tool("1d6", 1, None).unwrap();
+        assert!(result["rolls"].as_array().unwrap().len() == 1);
+        assert!(result["total"].as_i64().unwrap() >= 1 && result["total"].as_i64().unwrap() <= 6);
+
+        let result2 = roll_dice_tool("4d6kh3", 1, Some("Ability score".to_string())).unwrap();
+        assert!(result2["kept"].as_array().unwrap().len() == 3);
+        assert_eq!(result2["label"], "Ability score");
+
+        let result3 = roll_dice_tool("2d10+3", 1, None).unwrap();
+        assert_eq!(result3["modifier"], 3);
+
+        // Invalid expressions.
+        assert!(roll_dice_tool("", 1, None).is_err());
+        assert!(roll_dice_tool("0d6", 1, None).is_err());
+        assert!(roll_dice_tool("1d1", 1, None).is_err());
+        assert!(roll_dice_tool("51d6", 1, None).is_err());
+        assert!(roll_dice_tool("1d1001", 1, None).is_err());
+    }
+
+    #[test]
+    fn apply_diff_multi_hunk_exact_replacement() {
+        let original = "line1\nline2\nline3\n";
+        let diff = "<<<<<<< SEARCH\nline2\n=======\nline2 modified\n>>>>>>> REPLACE";
+        let modified = apply_multi_hunk_diff(original, diff).unwrap();
+        assert_eq!(modified, "line1\nline2 modified\nline3\n");
+    }
+
+    #[test]
+    fn apply_diff_atomic_rollback_on_mismatch() {
+        let original = "line1\nline2\nline3\n";
+        let diff = "<<<<<<< SEARCH\nline2\n=======\nline2 modified\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nline99\n=======\nshould not exist\n>>>>>>> REPLACE";
+        let result = apply_multi_hunk_diff(original, diff);
+        assert!(result.is_err());
+        // Original should be unchanged (all-or-nothing).
+        assert!(result.unwrap_err().contains("Hunk 2"));
     }
 }

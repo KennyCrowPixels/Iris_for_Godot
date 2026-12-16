@@ -667,10 +667,14 @@ pub async fn sync_local_datawebs_to_qdrant(
         }
     }
 
+    // Fetch fresh status after upserts complete so the UI can update instantly.
+    let fresh_status = get_dataweb_qdrant_status(app.clone()).await;
+
     Ok(json!({
         "syncedCount": synced_count,
         "skippedCount": skipped_count,
-        "status": format!("Synced {} entries, skipped {}", synced_count, skipped_count)
+        "status": format!("Synced {} entries, skipped {}", synced_count, skipped_count),
+        "qdrantStatus": fresh_status
     }))
 }
 

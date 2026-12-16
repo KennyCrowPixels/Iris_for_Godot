@@ -131,8 +131,12 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
     try {
       const result = await invoke<any>("sync_local_datawebs_to_qdrant");
       setSyncStatus(`Synced ${result.syncedCount} entries to iris_dataweb`);
-      // Refresh status after sync
-      setTimeout(() => loadDatawebStatus(), 500);
+      // Update status immediately from the sync result so counts refresh instantly.
+      if (result.qdrantStatus) {
+        setDatawebStatus(result.qdrantStatus);
+      } else {
+        await loadDatawebStatus();
+      }
     } catch (e: any) {
       setSyncStatus("Sync failed: " + (e?.message || e));
     } finally {
