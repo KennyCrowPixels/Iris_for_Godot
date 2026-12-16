@@ -37,7 +37,7 @@ import useOllamaStream from "./hooks/useOllamaStream";
 import OllamaSetupModal from "./components/OllamaSetupModal";
 import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
-import { DirectModelPanel } from "./components/DirectModelPanel";
+import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import { summarizeExchange } from "./lib/summarize";
 
@@ -2473,7 +2473,9 @@ function derivePlannerTokenBudget(profile: LlmProfile, organizerNumCtx: number):
 
 function readNumericParam(params: ModelfileParamFE[], key: string, fallback: number): number {
   const raw = params.find((p) => p.key === key)?.value;
-  const parsed = Number.parseInt(String(raw ?? ""), 10);
+  // Sanitize: strip commas and whitespace so "65,536" parses as 65536
+  const sanitized = String(raw ?? "").replace(/[,\s]/g, "");
+  const parsed = Number.parseInt(sanitized, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
@@ -3431,6 +3433,10 @@ function App() {
   const modelfileLoadedRef = useRef(false);
   const modelfileBaselineHashRef = useRef<Record<string, string>>({});
   const modelfileChangeLogRef = useRef<Record<string, ModelfileChangeEntry[]>>({});
+  
+  // Direct Model Bindings state (shared with DirectModelPanel)
+  const [directBindings, setDirectBindings] = useState<DirectModelBindings | null>(null);
+  const unifiedSingleModelMode = directBindings?.unifiedSingleModel ?? false;
 
   const MODEFILE_HISTORY_STORAGE_KEY = "iris.modelfiles.history.v1";
   const MODEFILE_CHANGELOG_STORAGE_KEY = "iris.modelfiles.changelog.v1";
@@ -9248,9 +9254,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   function updateModelfileParam(filename: string, key: string, nextValue: string) {
     recordModelfileStep(filename, `param:${key}`);
+    // Sanitize numeric params: strip commas and whitespace before storing
+    let sanitized = nextValue;
+    if (/^(num_|top_|repeat_)/i.test(key)) {
+      sanitized = nextValue.replace(/[,\s]/g, "");
+    }
     setModelfileEdits((prev) => ({
       ...prev,
-      [filename]: (prev[filename] || []).map((p) => (p.key === key ? { ...p, value: nextValue } : p)),
+      [filename]: (prev[filename] || []).map((p) => (p.key === key ? { ...p, value: sanitized } : p)),
     }));
     markModelfileDirtyState(filename);
   }
@@ -13861,6 +13872,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   }}
                   style={{ minWidth: 240, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
                 >
+                  <option value="MacStudio512">Apple Silicon — 384–512 GB Unified (256K ctx / 120B–400B+ MoE)</option>
+                  <option value="MacStudio256">Apple Silicon — 192–256 GB Unified (256K ctx / 70B–120B+)</option>
+                  <option value="MacStudio128">Apple Silicon — 96–128 GB Unified (128K ctx / 70B Q4 or 35B+ MoE)</option>
                   <option value="MacUltra64">Apple Silicon — 48–64+ GB Unified (64K–128K ctx / MoE 35B+)</option>
                   <option value="MacPro32">Apple Silicon — 24–32 GB Unified (32K ctx / 14B–32B)</option>
                   <option value="MacBalanced">Apple Silicon — 16 GB Unified (16K ctx / 7B–14B)</option>
@@ -13880,13 +13894,34 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               </div>
 
-              <DirectModelPanel />
+              <DirectModelPanel onBindingsChange={setDirectBindings} />
 
               {/* ── Modelfile editor ── */}
               <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
-                <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700 }}>Dynamic Modelfile Editor</div>
+                <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700 }}>Model Parameters (Hot-Apply)</div>
                 <div style={{ marginBottom: 10, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
-                  Organizer is always active. Summarizer, Coder, and Vision can be toggled. Add custom models, then set per-model note text that is appended to organizer routing instructions.
+                  {(() => {
+                    const role = modelfileRoleFromFilename(modelfileSubTab);
+                    const activeModel = role === "organizer" ? directBindings?.organizerModel
+                      : role === "coder" ? directBindings?.coderModel
+                      : role === "summarizer" ? directBindings?.summarizerModel
+                      : role === "vision" ? directBindings?.visionModel
+                      : "";
+                    const isUnified = unifiedSingleModelMode;
+                    const displayModel = isUnified ? (directBindings?.organizerModel || "Auto (iris-organizer wrapper)") : (activeModel || "Auto (iris-" + role + " wrapper)");
+                    return (
+                      <span>
+                        {isUnified && (
+                          <span style={{ display: "block", marginBottom: 8, padding: "6px 10px", borderRadius: 6, background: "rgba(125,216,125,0.12)", border: "1px solid rgba(125,216,125,0.3)", color: "#7dd87d", fontSize: 12 }}>
+                            Unified Single-Model Mode is ON — these parameters hot-apply directly to <strong>{displayModel}</strong> with no restart.
+                          </span>
+                        )}
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          Active model: <span style={{ background: "rgba(122,148,187,0.2)", border: "1px solid rgba(122,148,187,0.4)", borderRadius: 6, padding: "3px 10px", fontSize: 12, color: "#cde0ff", fontWeight: 600 }}>{displayModel}</span>
+                        </span>
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 {modelfileLoadError && (
@@ -13895,8 +13930,10 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </div>
                 )}
 
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Active Models</div>
+                <details style={{ marginBottom: 12 }}>
+                  <summary style={{ cursor: "pointer", color: "#cde0ff", fontWeight: 600, fontSize: 12, padding: "6px 0" }}>Advanced: Legacy Wrapper Modelfiles & Routing (Optional)</summary>
+                  <div style={{ marginTop: 8, marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
+                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Active Models</div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 }}>
                     <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <input type="checkbox" checked disabled />
@@ -14082,13 +14119,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
                   {modelfileFilenames.map((filename) => {
                     const item = modelfileDatas[filename];
+                    const role = modelfileRoleFromFilename(filename);
+                    const isDimmed = unifiedSingleModelMode && (role === "coder" || role === "vision");
                     return (
                       <button
                         key={filename}
                         className="setup-btn"
                         style={{
-                          opacity: modelfileSubTab === filename ? 1 : 0.85,
+                          opacity: isDimmed ? 0.4 : (modelfileSubTab === filename ? 1 : 0.85),
                           borderColor: modelfileSubTab === filename ? "#87b4ff" : undefined,
+                          cursor: isDimmed ? "default" : "pointer",
+                          pointerEvents: isDimmed ? "none" : "auto",
                         }}
                         onClick={() => setModelfileSubTab(filename)}
                       >
@@ -14144,19 +14185,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       </button>
                     </div>
                     <div style={{ marginBottom: 10 }}>
-                      <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>FROM model</label>
-                      <input
-                        value={modelfileFromEdits[modelfileSubTab] || ""}
-                        onChange={(e) => {
-                          recordModelfileStep(modelfileSubTab, "from-model");
-                          setModelfileFromEdits((prev) => ({
-                            ...prev,
-                            [modelfileSubTab]: e.target.value,
-                          }));
-                          markModelfileDirtyState(modelfileSubTab);
-                        }}
-                        style={{ width: "100%", maxWidth: 520, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
+                      {/* Unified Single-Model Mode note */}
+                      {unifiedSingleModelMode && (
+                        <div style={{ marginBottom: 10, padding: "6px 10px", borderRadius: 6, background: "rgba(125,216,125,0.12)", border: "1px solid rgba(125,216,125,0.3)", color: "#7dd87d", fontSize: 12 }}>
+                          Unified Single-Model Mode is ON — these parameters hot-apply directly to <strong>{directBindings?.organizerModel || "Auto (iris-organizer wrapper)"}</strong> with no restart.
+                        </div>
+                      )}
                       {!(["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)) && (
                         <div style={{ marginTop: 8 }}>
                           <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Display nickname (from modelfile note)</label>
@@ -14239,6 +14273,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     </div>
                   </div>
                 )}
+                </details>
               </div>
 
               <SidecarSettingsPanel />
@@ -14288,67 +14323,75 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <div style={{ marginBottom: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e" }}>
                   Use these baselines to compare your specs via online tools to find the best fit.
                 </div>
-                <div className="perf-guide-table">
-                  <div className="perf-guide-header">Profile</div>
-                  <div className="perf-guide-header">Recommended Specs</div>
-                  <div className="perf-guide-header">Performance Expectation</div>
-                  <div className="perf-guide-header">Enabled Capabilities</div>
-
-                  <div className="perf-guide-cell perf-guide-profile ultra">MacUltra64</div>
-                  <div className="perf-guide-cell">Apple Silicon — 48–64+ GB Unified</div>
-                  <div className="perf-guide-cell">64K–128K context, MoE 35B+ models (e.g., qwen4-planner-256k)</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Deep reasoning loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile ultra">MacPro32</div>
-                  <div className="perf-guide-cell">Apple Silicon — 24–32 GB Unified</div>
-                  <div className="perf-guide-cell">32K context, 14B–32B models</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Extended loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile mediumhigh">MacBalanced</div>
-                  <div className="perf-guide-cell">Apple Silicon — 16 GB Unified</div>
-                  <div className="perf-guide-cell">16K context, 7B–14B models</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Standard loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile ultra">Ultra</div>
-                  <div className="perf-guide-cell">VRAM ≥ 16 GB (e.g., RTX 3090 / 4090)</div>
-                  <div className="perf-guide-cell">Fastest quality, very large context (16K organizer baseline)</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Deep reasoning loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile high">High</div>
-                  <div className="perf-guide-cell">VRAM ≥ 12 GB (e.g., RTX 3060 12 GB / 4070 Ti)</div>
-                  <div className="perf-guide-cell">Excellent quality, large context (12K organizer baseline)</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Extended loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile mediumhigh">Medium-High</div>
-                  <div className="perf-guide-cell">VRAM ≈ 8 GB + RAM ≥ 32 GB — Developer Baseline</div>
-                  <div className="perf-guide-cell">Solid 7B performance, 8K organizer baseline</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Standard loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile medium">Medium</div>
-                  <div className="perf-guide-cell">VRAM 6–8 GB + RAM ≥ 16 GB</div>
-                  <div className="perf-guide-cell">Balanced 3B–7B models, 6K organizer baseline</div>
-                  <div className="perf-guide-cell">Basic Repo context · Single-tool MCP</div>
-
-                  <div className="perf-guide-cell perf-guide-profile low">Low</div>
-                  <div className="perf-guide-cell">VRAM ≤ 4 GB or RAM &lt; 16 GB</div>
-                  <div className="perf-guide-cell">Lightweight 1.5–3B models, 3K organizer baseline</div>
-                  <div className="perf-guide-cell">Repos OFF · MCP OFF (auto-gated)</div>
-
-                  <div className="perf-guide-cell perf-guide-profile minimal">Minimal</div>
-                  <div className="perf-guide-cell">CPU only / no dedicated GPU</div>
-                  <div className="perf-guide-cell">Smallest footprint, 2K organizer baseline</div>
-                  <div className="perf-guide-cell">Repos OFF · MCP OFF (auto-gated)</div>
+                <div className="perf-guide-table-sidebyside">
+                  <div className="perf-guide-header-scale">Scale</div>
+                  <div className="perf-guide-header-mac">Apple Silicon (Unified Memory)</div>
+                  <div className="perf-guide-header-pc">PC (GPU VRAM + System RAM)</div>
+                  <div className="perf-guide-header-cap">Capabilities</div>
+                
+                  <div className="perf-guide-row-scale">Max (384–512 GB)</div>
+                  <div className="perf-guide-row-mac">384–512 GB Unified (M3/M5 Ultra) — 120B–400B+ MoE, 256K ctx</div>
+                  <div className="perf-guide-row-pc">384+ GB VRAM (4× RTX PRO 6000 Blackwell 96 GB) — 120B–400B+ MoE, 256K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                
+                  <div className="perf-guide-row-scale">Studio 256 (192–256 GB)</div>
+                  <div className="perf-guide-row-mac">192–256 GB Unified (M-Ultra) — 70B–200B+ models, 256K ctx</div>
+                  <div className="perf-guide-row-pc">192–256 GB VRAM (2×–3× RTX PRO 6000 Blackwell or 6×–8× RTX 5090) — 70B–200B+ models, 128K–256K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                
+                  <div className="perf-guide-row-scale">Studio 128 (96–128 GB)</div>
+                  <div className="perf-guide-row-mac">96–128 GB Unified (M-Max / Ultra) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                  <div className="perf-guide-row-pc">96–128 GB VRAM (RTX PRO 6000 96 GB, 4× RTX 5090, or DGX Spark 128 GB) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                
+                  <div className="perf-guide-row-scale">Pro 64 (48–64 GB)</div>
+                  <div className="perf-guide-row-mac">48–64 GB Unified (M1–M5 Max) — 35B MoE (qwen4-planner-256k), 64K–256K ctx</div>
+                  <div className="perf-guide-row-pc">48–64 GB VRAM (2× RTX 3090/4090/5090 or RTX 6000 Ada 48 GB) — 35B MoE or 70B Q4, 64K–128K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                
+                  <div className="perf-guide-row-scale">Standard 32 (24–32 GB)</div>
+                  <div className="perf-guide-row-mac">24–32 GB Unified (M-Pro) — 14B–35B Q4, 32K–64K ctx</div>
+                  <div className="perf-guide-row-pc">24–32 GB VRAM (RTX 5090 32 GB / RTX 4090 / 3090 24 GB) — 14B–35B Q4, 32K–64K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Extended loops</div>
+                
+                  <div className="perf-guide-row-scale">Baseline 16 (12–16 GB)</div>
+                  <div className="perf-guide-row-mac">16 GB Unified (M-Base) — 7B–14B Q4, 16K ctx</div>
+                  <div className="perf-guide-row-pc">12–16 GB VRAM + 32 GB RAM (RTX 4080 / 5070 Ti / 4070 / 3060 12G) — 7B–14B Q4, 16K–32K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Standard loops</div>
+                
+                  <div className="perf-guide-row-scale">Light (8 GB)</div>
+                  <div className="perf-guide-row-mac">8 GB Unified — 3B–4B Q4, 4K–8K ctx</div>
+                  <div className="perf-guide-row-pc">8 GB VRAM + 16–32 GB RAM (RTX 4060 Baseline) — 4B–8B Q4, 8K–16K ctx</div>
+                  <div className="perf-guide-row-cap">Full RAG (32 GB RAM) · Selective MCP</div>
+                
+                  <div className="perf-guide-row-scale">Minimal (≤ 4 GB / CPU)</div>
+                  <div className="perf-guide-row-mac">Constrained / CPU fallback — 1.5B–3B, 2K ctx</div>
+                  <div className="perf-guide-row-pc">≤ 4 GB VRAM or CPU-only — 1.5B–3B, 2K–4K ctx</div>
+                  <div className="perf-guide-row-cap">Repos OFF · MCP OFF (auto-gated)</div>
                 </div>
               </div>
 
-              <div className="llm-settings-actions">
-                <button className="setup-btn" onClick={handleOpenModelfiles}>
-                  Open Modelfiles Folder
-                </button>
-                <button className="setup-btn primary" onClick={handleApplyModelsAndRestart}>
-                  Apply and Restart
-                </button>
-              </div>
+              <details style={{ marginBottom: 12 }}>
+                <summary style={{ cursor: "pointer", color: "#cde0ff", fontWeight: 600, fontSize: 12, padding: "6px 0" }}>Advanced: Legacy Wrapper Modelfiles & Routing (Optional)</summary>
+                <div style={{ marginTop: 8 }}>
+                  <div className="llm-settings-actions" style={{ marginBottom: 8 }}>
+                    <button className="setup-btn" onClick={handleOpenModelfiles}>
+                      Open Modelfiles Folder
+                    </button>
+                  </div>
+                  <div style={{ padding: 10, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, background: "rgba(14,20,30,0.25)" }}>
+                    <div style={{ marginBottom: 6, fontSize: 12, color: "#9fb2c9", fontWeight: 600 }}>
+                      Legacy iris-* Wrapper Rebuild
+                    </div>
+                    <div style={{ marginBottom: 8, fontSize: 11, color: "#8a9bb3", lineHeight: 1.4 }}>
+                      Only needed when modifying legacy iris-* Modelfile SYSTEM prompts or custom wrapper models. Not required when using Direct Model Bindings above.
+                    </div>
+                    <button className="setup-btn" onClick={handleApplyModelsAndRestart} style={{ fontSize: 11, padding: "6px 12px" }}>
+                      Rebuild Legacy iris-* Wrappers & Restart
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
           )}
           {settingsTab === "Server" && (
@@ -14680,7 +14723,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           const progress = agentProgressByTab[activeTab];
           const running = isGenerating && respondingTab === activeTab;
           const resumable = !!progress && !running && progress.status !== "completed";
-          const status = running ? activeInlinePermission ? "Awaiting approval" : "Working" : resumable ? "Paused: progress saved" : "Ready";
+          const status = running ? activeInlinePermission ? "Awaiting approval" : "Working" : resumable ? "Paused: progress saved" : (respondingTab !== null && respondingTab !== activeTab && isGenerating) ? `Busy in ${tabs.find(t => t.id === respondingTab)?.title || "another tab"}` : "Ready";
           const elapsed = Math.max(0, Math.floor((runtimeNow - (agentStartedAtByTab[activeTab] || runtimeNow)) / 1000));
           const task = autonomousTasks.find((item) => autonomousRuntimeById[item.id]?.linkedTabId === activeTab);
           const activity = (workLogByTab[activeTab] || []).slice(-8);
