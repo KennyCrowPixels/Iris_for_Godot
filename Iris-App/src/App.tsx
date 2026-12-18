@@ -39,6 +39,8 @@ import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
+import RoutingPanel from "./components/RoutingPanel";
+import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { summarizeExchange } from "./lib/summarize";
 
@@ -3286,6 +3288,11 @@ function App() {
   const [lastTaskTags, setLastTaskTags] = useState<string[]>([]);
   const [lastTaskConfidence, setLastTaskConfidence] = useState<number>(50);
   const agentStatsHydratedRef = useRef(false);
+  const [agentTelemetry, setAgentTelemetry] = useState<{
+    samples?: { ts: number; stage: string; inference?: { promptEvalCount?: number; evalCount?: number; tokensPerSecond?: number; wallClockMs?: number; model?: string }; toolLatencyMs?: number; sidecarLatencyMs?: number; ok: boolean }[];
+    summary?: { inferenceCalls?: number; toolCalls?: number; sidecarProbes?: number; lastTokensPerSecond?: number; lastWallClockMs?: number };
+  } | null>(null);
+  const [agentTelemetryStatus, setAgentTelemetryStatus] = useState("");
   const [themePreset, setThemePreset] = useState<ThemePreset>(() => readStoredThemePreset());
   const [customThemeColor, setCustomThemeColor] = useState(() => readStoredThemeColor());
   const [colorMode, setColorMode] = useState<"dark" | "light">(() => readStoredColorMode());
@@ -14569,6 +14576,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {settingsTab === "LLMs" && (
             <div className="llm-settings-card">
               <h3>Model Files</h3>
+              <RoutingPanel />
               <p>
                 Choose a hardware profile to auto-match your local Ollama models and sidecars, then tune bound-model parameters with instant hot-apply.
               </p>
@@ -15002,6 +15010,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <div className="settings-container">
           <div className="llm-settings-card">
             <h3>Tools Center</h3>
+            <ToolsCenterPanel />
             <p>
               Built-in tools are fixed guidance for Iris. Custom tools are instruction-only and let you add project-specific rules for how Iris should choose actions.
             </p>
@@ -15144,6 +15153,53 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <div className="llm-settings-card">
             <h3>Agent Stats</h3>
             <ResearchHistory />
+            <h4>Live Telemetry</h4>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8, marginBottom: 12 }}>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Generation (tok/s)</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.lastTokensPerSecond != null ? agentTelemetry.summary.lastTokensPerSecond.toFixed(1) : "—"}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Last call (ms)</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.lastWallClockMs ?? "—"}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Inference calls</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.inferenceCalls ?? 0}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Tool calls</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.toolCalls ?? 0}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Sidecar probes</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.sidecarProbes ?? 0}</strong>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+              <button className="setup-btn" onClick={async () => {
+                try {
+                  const value = await invoke<any>("get_agent_telemetry");
+                  setAgentTelemetry(value ?? null);
+                  setAgentTelemetryStatus("");
+                } catch (error) {
+                  setAgentTelemetryStatus(`Telemetry load failed: ${String(error)}`);
+                }
+              }}>Refresh Telemetry</button>
+              {agentTelemetryStatus && <span role="status" style={{ fontSize: 12, color: "var(--app-text)" }}>{agentTelemetryStatus}</span>}
+            </div>
+            {!!agentTelemetry?.samples?.length && (
+              <div style={{ marginBottom: 12, maxHeight: 180, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                {agentTelemetry.samples.slice(-12).reverse().map((sample, index) => (
+                  <div key={`${sample.ts}_${index}`} style={{ display: "flex", gap: 10, fontSize: 12, color: "var(--app-text)", padding: "3px 0", borderBottom: "1px solid var(--app-border)" }}>
+                    <span style={{ minWidth: 150 }}>{sample.stage}</span>
+                    <span>{sample.inference?.tokensPerSecond != null ? `${sample.inference.tokensPerSecond.toFixed(1)} tok/s` : sample.toolLatencyMs != null ? `${sample.toolLatencyMs} ms` : sample.sidecarLatencyMs != null ? `${sample.sidecarLatencyMs} ms` : "—"}</span>
+                    <span>{sample.inference?.promptEvalCount != null ? `prefill ${sample.inference.promptEvalCount}` : sample.inference?.evalCount != null ? `gen ${sample.inference.evalCount}` : "pending"}</span>
+                    <span>{sample.ok ? "ok" : "failed"}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <h4>Observed Tool Outcomes</h4>
             <div className="skill-outcomes">
               <div className="skill-outcome-row"><strong>Tool</strong><span>Success</span><span>Failed</span><span>Verified</span></div>

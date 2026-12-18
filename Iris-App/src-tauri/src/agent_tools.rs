@@ -34,6 +34,114 @@ pub(super) fn handles(name: &str) -> bool {
     matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"roll_dice")
 }
 
+/// One entry of the live Rust tool catalog surfaced by the Tools Center.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub summary: String,
+    /// True when the tool never mutates state (no approval needed).
+    pub read_only: bool,
+    /// True when the tool requires explicit user approval before running.
+    pub requires_approval: bool,
+    /// True when the tool is currently offered by the active setup flags.
+    pub enabled_by_flag: bool,
+    /// The setup-flag gate that controls this tool ("" when always on).
+    pub enabled_by: String,
+}
+
+/// Tools that only ever read state: safe to ping/check without approval.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "project_connections",
+    "list_project_tools",
+    "project_files",
+    "codebase_search",
+    "read_web_page",
+    "roll_dice",
+];
+
+/// Tools whose mutating actions require explicit user approval.
+const APPROVAL_TOOLS: &[&str] = &[
+    "call_project_tool",
+    "ssh_action",
+    "project_files",
+    "clone_repository",
+    "desktop_action",
+];
+
+/// Build the live tool catalog for the Tools Center: every tool the Rust
+/// runtime knows about, with its summary, safety flags, and whether the
+/// current setup flags enable it.
+pub fn catalog_entries(flags: &SetupFlags) -> Vec<ToolCatalogEntry> {
+    let schemas = catalog(flags);
+    let summaries: std::collections::HashMap<String, String> = schemas
+        .iter()
+        .filter_map(|schema| {
+            let function = schema.get("function")?;
+            let name = function.get("name")?.as_str()?.to_string();
+            let summary = function.get("description")?.as_str()?.to_string();
+            Some((name, summary))
+        })
+        .collect();
+    let all = [
+        ("project_connections", "mcp_enabled"),
+        ("list_project_tools", "mcp_enabled"),
+        ("call_project_tool", "mcp_enabled"),
+        ("ssh_action", "mcp_enabled"),
+        ("project_files", "repos_enabled"),
+        ("clone_repository", "repos_enabled"),
+        ("codebase_search", "repos_enabled"),
+        ("read_web_page", "network_enabled"),
+        ("desktop_action", "desktop_tools_enabled"),
+        ("roll_dice", ""),
+    ];
+    all.iter()
+        .map(|(name, gate)| {
+            let enabled_by_flag = match *gate {
+                "mcp_enabled" => flags.mcp_enabled,
+                "repos_enabled" => flags.repos_enabled,
+                "network_enabled" => flags.network_enabled,
+                "desktop_tools_enabled" => flags.desktop_tools_enabled,
+                _ => true,
+            };
+            ToolCatalogEntry {
+                name: (*name).to_string(),
+                summary: summaries
+                    .get(*name)
+                    .cloned()
+                    .unwrap_or_else(|| "Runtime tool".to_string()),
+                read_only: READ_ONLY_TOOLS.contains(name),
+                requires_approval: APPROVAL_TOOLS.contains(name),
+                enabled_by_flag,
+                enabled_by: (*gate).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Safe availability check for one tool. Never mutates state and never
+/// requires approval: when the tool is disabled by flags it reports that;
+/// otherwise it only confirms catalog presence.
+pub async fn ping_tool(app: &tauri::AppHandle, name: &str) -> Result<Value, String> {
+    let flags = super::read_setup_flags(app);
+    let entry = catalog_entries(&flags)
+        .into_iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| format!("Unknown tool: {name}"))?;
+    if !entry.enabled_by_flag {
+        return Ok(serde_json::json!({
+            "name": name,
+            "available": false,
+            "status": format!("Disabled by the {} setup flag.", entry.enabled_by),
+        }));
+    }
+    Ok(serde_json::json!({
+        "name": name,
+        "available": true,
+        "status": "Enabled in the live catalog (safe ping: no side effects).",
+    }))
+}
+
 fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     serde_json::json!({"type":"function","function":{"name":name,"description":description,"parameters":{
         "type":"object","properties":properties,"required":required,"additionalProperties":false

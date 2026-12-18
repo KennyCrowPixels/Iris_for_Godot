@@ -106,7 +106,7 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
-pub(super) fn telemetry_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+fn telemetry_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = crate::commands::memory_dir(app)?;
     Ok(dir.join("agent_telemetry.json"))
 }
@@ -154,9 +154,11 @@ fn push_sample(store: &mut TelemetryStore, sample: TelemetrySample) {
     store.samples.drain(..overflow);
 }
 
+/// Record a tool execution timing sample.
 /// Record an inference sample from raw Ollama response metrics. `metrics` is
 /// the parsed JSON body of an Ollama `/api/chat` or `/api/generate` response
 /// (the same shape used for streaming frames). Missing fields stay `None`.
+#[allow(dead_code)] // Wired for the agent executor's Ollama call sites.
 pub fn record_inference_from_ollama(
     app: &tauri::AppHandle,
     stage: &str,
@@ -248,6 +250,7 @@ pub fn load(app: &tauri::AppHandle) -> Value {
 
 /// Time a closure and record the wall-clock latency as an inference sample.
 /// Used by the agent executor around Ollama chat calls.
+#[allow(dead_code)] // Wired for the agent executor's Ollama call sites.
 pub fn time_inference<F, R>(
     app: &tauri::AppHandle,
     stage: &str,

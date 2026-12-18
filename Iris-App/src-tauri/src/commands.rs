@@ -1612,6 +1612,24 @@ async fn execute_tool_call(
   latest_user_text: &str,
 ) -> ToolExecutionResult {
   println!("[ToolCall] Dispatching tool: {}", name);
+  // Time the dispatch and record real tool latency for the Agent Stats tab.
+  // A result counts as failed when the content reports a failure (unknown tool,
+  // lookup failed, capture failed, ...); everything else is a successful run.
+  let tool_start = std::time::Instant::now();
+  let result = dispatch_tool_call(app, tab_id, name, args, latest_user_text).await;
+  let content_lower = result.content.to_lowercase();
+  let ok = !(content_lower.contains("failed") || content_lower.contains("unknown tool"));
+  agent_telemetry::record_tool_timing(app, name, tool_start.elapsed().as_millis() as u64, ok);
+  result
+}
+
+async fn dispatch_tool_call(
+  app: &tauri::AppHandle,
+  tab_id: u32,
+  name: &str,
+  args: &serde_json::Value,
+  latest_user_text: &str,
+) -> ToolExecutionResult {
   match name {
     "universal_web_search" => {
       let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2542,6 +2560,22 @@ pub fn get_agent_proficiency(app: tauri::AppHandle) -> Value { agent_executor::s
 /// Metrics that were not reported are absent (the UI renders `—` / `pending`).
 #[tauri::command]
 pub fn get_agent_telemetry(app: tauri::AppHandle) -> Value { agent_telemetry::load(&app) }
+
+/// Live Rust tool catalog for the Tools Center: name, summary, safety flags,
+/// and whether the active setup flags enable each tool.
+#[tauri::command]
+pub fn get_tool_catalog(app: tauri::AppHandle) -> Result<Value, String> {
+  let flags = read_setup_flags(&app);
+  let entries = agent_executor::tool_catalog_entries(&flags);
+  serde_json::to_value(&entries).map_err(|e| e.to_string())
+}
+
+/// Safe availability ping for one tool: never mutates state and never
+/// requires approval.
+#[tauri::command]
+pub async fn ping_tool(app: tauri::AppHandle, name: String) -> Result<Value, String> {
+  agent_executor::ping_tool(&app, &name).await
+}
 
 #[tauri::command]
 pub fn record_research_feedback(app: tauri::AppHandle, task_id: String, helpful: bool, note: Option<String>) -> Result<(), String> {
@@ -9538,6 +9572,10 @@ pub struct ModelConfig {
   /// Direct Ollama tag bound to the vision role; falls back to iris-vision:latest.
   #[serde(default)]
   pub vision_model: Option<String>,
+  /// Direct Ollama tag bound to the fast-helper role; falls back to the
+  /// sidecar fast-helper model. Backwards compatible via `#[serde(default)]`.
+  #[serde(default)]
+  pub fast_helper_model: Option<String>,
   /// When true, the organizer's model also handles coding and native vision in one warm slot
   /// instead of swapping models per role.
   #[serde(default)]
@@ -9570,6 +9608,7 @@ impl Default for ModelConfig {
       coder_model: None,
       summarizer_model: None,
       vision_model: None,
+      fast_helper_model: None,
       unified_single_model: false,
       keep_alive: None,
       ollama_base_url: None,

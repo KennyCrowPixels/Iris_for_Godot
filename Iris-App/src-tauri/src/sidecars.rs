@@ -376,6 +376,17 @@ async fn probe_qdrant_sidecar(
     }
 }
 
+/// Record one probe result in the real telemetry store (best-effort; never
+/// fails the probe itself).
+fn record_probe(app: &tauri::AppHandle, sidecar: &str, item: &SidecarProbeItem) {
+    crate::commands::agent_telemetry::record_sidecar_probe(
+        app,
+        sidecar,
+        item.latency_ms,
+        item.ok,
+    );
+}
+
 /// Probe all enabled sidecars (3s timeout each) and report health.
 #[tauri::command]
 pub async fn probe_sidecar_health(
@@ -384,7 +395,7 @@ pub async fn probe_sidecar_health(
 ) -> Result<SidecarHealthReport, String> {
     let config = match config {
         Some(c) => c,
-        None => get_sidecar_config(app)?,
+        None => get_sidecar_config(app.clone())?,
     };
     let client = build_client()?;
 
@@ -393,11 +404,13 @@ pub async fn probe_sidecar_health(
     } else {
         disabled_item()
     };
+    record_probe(&app, "embedder", &embedder);
     let qdrant = if config.qdrant.enabled {
         probe_qdrant_sidecar(&client, &config.qdrant).await
     } else {
         disabled_item()
     };
+    record_probe(&app, "qdrant", &qdrant);
     let fast_helper = if config.fast_helper.enabled {
         probe_ollama_sidecar(
             &client,
@@ -408,6 +421,7 @@ pub async fn probe_sidecar_health(
     } else {
         disabled_item()
     };
+    record_probe(&app, "fast_helper", &fast_helper);
     let autocomplete_fim = if config.autocomplete_fim.enabled {
         probe_ollama_sidecar(
             &client,
@@ -418,6 +432,7 @@ pub async fn probe_sidecar_health(
     } else {
         disabled_item()
     };
+    record_probe(&app, "autocomplete_fim", &autocomplete_fim);
 
     Ok(SidecarHealthReport {
         embedder,

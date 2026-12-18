@@ -7,6 +7,12 @@ use tokio::sync::{oneshot, Notify, Semaphore};
 #[path = "agent_tools.rs"]
 mod agent_tools;
 
+/// Re-export the live tool catalog for the Tools Center (commands.rs).
+pub(super) use agent_tools::catalog_entries as tool_catalog_entries;
+
+/// Re-export the safe tool availability ping for the Tools Center.
+pub(super) use agent_tools::ping_tool;
+
 #[path = "agent_stream.rs"]
 mod agent_stream;
 
@@ -1435,7 +1441,16 @@ pub(super) async fn run(
                         }
                     } else {
                         record_reasoning(window,event_name,&mut task,&format!("Selected tool: {tool}. Awaiting its actual result before making a claim."));
-                        match run_tool(app, window, event_name, &control, request, &task, &budget, &tool, &arguments).await {
+                        let tool_started = std::time::Instant::now();
+                        let timed = run_tool(app, window, event_name, &control, request, &task, &budget, &tool, &arguments).await;
+                        // Record real tool latency for the Agent Stats telemetry tab.
+                        crate::commands::agent_telemetry::record_tool_timing(
+                            app,
+                            tool.as_str(),
+                            tool_started.elapsed().as_millis() as u64,
+                            timed.as_ref().map(|result| result.ok).unwrap_or(false),
+                        );
+                        match timed {
                             Ok(result) => {
                                 if tool=="project_connections" {
                                     let reachable = result.value.get("bridgeReachable").and_then(Value::as_bool).unwrap_or(false);
