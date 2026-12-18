@@ -82,8 +82,9 @@ impl AgentLoopGuard {
 
     /// Evaluate a tool-call record and return the verdict.
     ///
-    /// This is the main entry point: call it before or after executing the tool, depending on
-    /// whether you want to pre-filter or post-hoc detect.
+    /// This is the main entry point and MUST be called exactly once per tool invocation
+    /// (before or after executing the tool). Calling it twice for the same call double-counts
+    /// the signature and produces false "repeating the exact same tool call" warnings.
     pub fn evaluate(&mut self, record: &ToolCallRecord) -> GuardVerdict {
         let signature = format!("{}:{}", record.tool, record.args_fingerprint);
 
@@ -427,5 +428,79 @@ mod tests {
         assert_eq!(guard.evaluate(&r2), GuardVerdict::Allow);
         // Now r1 again should be Allow (counter was reset).
         assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
+    }
+
+    /// Bug-1 regression: the executor previously evaluated the guard twice per tool call
+    /// (pre-exec + post-exec), so the FIRST call of a turn already looked like a repeat.
+    /// With exactly one evaluation per call the sequence must be:
+    /// 1st call -> Allow, 2nd identical -> WarnAndRedirect, 3rd identical -> TripBreaker.
+    /// (An intervening DIFFERENT tool resets the consecutive counter, so the repeat test
+    /// uses back-to-back identical calls, matching the real double-call loop.)
+    #[test]
+    fn test_first_call_allowed_then_identical_repeat_warns_then_trips() {
+        let mut guard = AgentLoopGuard::new();
+        let connections = ToolCallRecord {
+            tool: "project_connections".into(),
+            args_fingerprint: "{}".into(),
+            target_path: None,
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        // 1st call to project_connections: Allow, no warning.
+        assert_eq!(guard.evaluate(&connections), GuardVerdict::Allow);
+        // A different tool after it: Allow (and it resets the consecutive counter).
+        let listing = ToolCallRecord {
+            tool: "list_project_tools".into(),
+            args_fingerprint: "{\"connection_id\":\"godot\"}".into(),
+            target_path: None,
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        assert_eq!(guard.evaluate(&listing), GuardVerdict::Allow);
+        // Back-to-back identical calls: 2nd identical -> WarnAndRedirect, 3rd -> TripBreaker.
+        assert_eq!(guard.evaluate(&connections), GuardVerdict::Allow);
+        match guard.evaluate(&connections) {
+            GuardVerdict::WarnAndRedirect(_) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd identical call"),
+        }
+        match guard.evaluate(&connections) {
+            GuardVerdict::TripBreaker(_) => {}
+            _ => panic!("Expected TripBreaker on 3rd identical call"),
+        }
+    }
+
+    /// Bug-1 regression (schema-retry): a call that fails schema validation and is corrected
+    /// with valid arguments on the next attempt must NOT be penalized as an identical repeat.
+    /// Different arguments produce a different signature, so the corrected call is Allow.
+    #[test]
+    fn test_schema_correction_with_different_args_is_not_penalized() {
+        let mut guard = AgentLoopGuard::new();
+        let malformed = ToolCallRecord {
+            tool: "call_project_tool".into(),
+            args_fingerprint: "{\"tool_name\":\"create_scene\"}".into(),
+            target_path: None,
+            is_mutation: true,
+            succeeded: false,
+            diff_signature: None,
+        };
+        // First (malformed) attempt: Allow (it is the first time this signature is seen).
+        assert_eq!(guard.evaluate(&malformed), GuardVerdict::Allow);
+        // Corrected attempt with valid arguments: a DIFFERENT signature, so Allow.
+        let corrected = ToolCallRecord {
+            tool: "call_project_tool".into(),
+            args_fingerprint: "{\"tool_name\":\"create_scene\",\"arguments\":{\"scene_path\":\"res://main.tscn\"}}".into(),
+            target_path: None,
+            is_mutation: true,
+            succeeded: true,
+            diff_signature: None,
+        };
+        assert_eq!(guard.evaluate(&corrected), GuardVerdict::Allow);
+        // Repeating the corrected call identically is what must warn.
+        match guard.evaluate(&corrected) {
+            GuardVerdict::WarnAndRedirect(_) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd identical corrected call"),
+        }
     }
 }

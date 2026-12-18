@@ -904,6 +904,21 @@ async fn assess_evidence_need(client: &reqwest::Client, request: &OllamaChatRequ
     Ok(need)
 }
 
+/// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
+/// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
+/// completed result. Used to refuse finalizing the turn right after a failed tool call.
+fn narration_is_unexecuted_filler(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    let starts_with_filler = ["let me ", "i'll ", "i will ", "i am going to ", "i'm going to ", "now let me ", "next, i "]
+        .iter().any(|prefix| lower.trim_start().starts_with(prefix));
+    if !starts_with_filler { return false; }
+    // A filler reply that ALSO reports a concrete completed outcome is a real answer; only pure
+    // promises-to-act count as unexecuted narration.
+    let reports_completion = ["done", "completed", "finished", "created the", "saved the", "wrote the", "here is", "here are"]
+        .iter().any(|marker| lower.contains(marker));
+    !reports_completion
+}
+
 fn action_pause_message(error: &str) -> String {
     let reason=if error.starts_with("Arguments for") {
         "I couldn't form a valid request for the next tool."
@@ -991,12 +1006,30 @@ pub(super) fn message_reasoning_log(app: &tauri::AppHandle, tab_id: u32, reply: 
     let first_ts=task.reasoning_log.first().and_then(|entry|entry["ts"].as_i64());
     let last_ts=task.reasoning_log.last().and_then(|entry|entry["ts"].as_i64());
     let elapsed_ms=match (first_ts,last_ts){(Some(start),Some(end)) if end>=start=>end-start,_=>0};
+    // Build the action trace from the reasoning log: every "Evidence #N: <tool> ..." entry is a
+    // real executed tool call; capture its name and ok/err status (truncated error when failed)
+    // so local-agent runs no longer report an empty actionTrace.
+    let action_trace: Vec<Value> = task.reasoning_log.iter().filter_map(|entry| {
+        let text = entry["text"].as_str()?;
+        let rest = text.strip_prefix("Evidence #")?;
+        let (number, tail) = rest.split_once(':')?;
+        let tail = tail.trim();
+        let (tool, status, detail) = if let Some(tail) = tail.strip_prefix("returned a result for assessment") {
+            (tail.trim().to_string(), "ok".to_string(), String::new())
+        } else if let Some(tail) = tail.strip_prefix("did not return usable evidence") {
+            let detail = tail.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
+            (tail.trim().to_string(), "err".to_string(), detail)
+        } else {
+            return None;
+        };
+        Some(json!({"ts": entry["ts"], "action": format!("{tool} #{number}"), "reason": if detail.is_empty() { "tool executed".into() } else { excerpt(&detail, 200) }, "outcome": status}))
+    }).collect();
     Some(json!({"capturedAt":now_ts(),"prompt":task.goal,"responseModel":task.model,"elapsedMs":elapsed_ms,
         "plannerPath":"local-agent","plannerIntent":"semantic request assessment","plannerStrategy":"Evidence-guided execution",
         "routeSummary":task.reasoning_log.iter().filter_map(|entry|entry["text"].as_str()).find(|text|text.starts_with("Request assessment:")).unwrap_or("Direct conversation or saved task"),
         "selectedProfile":"","profileReason":"","plannerPhase":"","plannerResumeHint":if task.status==TaskStatus::Completed {""} else {"Saved task can be resumed"},
         "checkpointCount":task.steps.iter().filter(|step|step.status==StepStatus::Complete).count(),"suggestedGodotVersion":"",
-        "runtimePhase":task.status,"workLog":task.reasoning_log,"actionTrace":[]}))
+        "runtimePhase":task.status,"workLog":task.reasoning_log,"actionTrace":action_trace}))
 }
 
 pub(super) async fn run(
@@ -1106,6 +1139,8 @@ pub(super) async fn run(
     let mut checklist_checks = 0usize;
     let mut feedback = String::new();
     let mut last_action_error = String::new();
+    // Bug-3 guard: how many times a premature "Let me ..." finish was nudged back into execution.
+    let mut narration_nudges = 0usize;
     let mut direct_answer = false;
     // Set when the turn is inspecting an attached project that actually has an inspectable bridge
     // or repo: the model must call a real data tool before it may state scene/node/file facts.
@@ -1502,6 +1537,14 @@ pub(super) async fn run(
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
                     Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. The connected bridge's tools are listed in the project_connections result: call call_project_tool now with that exact connection_id, a listed tool_name, arguments, and effect:read (or project_files for a repo) and report ONLY what it returns.".into())
+                } else if autopilot && !tools.is_empty() && narration_is_unexecuted_filler(&message) && last_action_error.contains("failed schema validation") && narration_nudges < 2 {
+                    // Bug-3 guard: the model replied with transitional filler ("Let me create that
+                    // scene now!") right after a failed tool call instead of executing the next
+                    // concrete tool call. Do NOT finalize the turn as completed; nudge it back into
+                    // executing. Bounded by narration_nudges so a real loop still halts safely.
+                    narration_nudges += 1;
+                    record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler after a failed tool call ({}); nudging back into execution (nudge {narration_nudges}/2).",excerpt(&message,160)));
+                    Err(format!("Your previous reply only described what you were about to do; no tool call was executed. The last tool call failed: {}. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act.", excerpt(&last_action_error, 400)))
                 } else if !task.open_checklist().is_empty() && checklist_checks < 2 {
                     checklist_checks += 1;
                     let coverage = verify_checklist(&client, &task, &message, &budget, &control).await.unwrap_or_default();
@@ -1551,7 +1594,12 @@ pub(super) async fn run(
                     task.last_message=deliver_best_effort(&client,&task,&research,&budget,&control).await.unwrap_or_else(||research.partial_answer());
                     Ok("Research budget reached; supported findings preserved.".into())
                 } else {
-                    // Build a ToolCallRecord for the guard.
+                    // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE, before
+                    // executing. The previous pre-exec + post-exec double evaluation counted the
+                    // same call twice, so the first call of a turn already tripped the
+                    // "repeating the exact same tool call" warning. The record is moved into
+                    // Option here so the post-execution block can only record the outcome of the
+                    // call that was actually executed (never re-evaluate the same call).
                     let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
                     let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository");
@@ -1563,8 +1611,9 @@ pub(super) async fn run(
                         succeeded: false, // Will be updated after execution.
                         diff_signature: None,
                     };
-                    // Evaluate the guard BEFORE executing.
-                    match loop_guard.evaluate(&record) {
+                    let mut executed_record = Some(record);
+                    // Evaluate the guard BEFORE executing (the single evaluation for this call).
+                    match loop_guard.evaluate(executed_record.as_ref().expect("record not yet moved")) {
                         GuardVerdict::Allow => {}
                         GuardVerdict::WarnAndRedirect(hint) => {
                             record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
@@ -1641,42 +1690,26 @@ pub(super) async fn run(
                                 }
                                 save_observation(app, &task, evidence, &result.value)?;
                                 update_skill(app, &tool, result.ok, false)?;
-                                record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {tool} {}.",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
-                                let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
-                                // Update the guard record with the actual success status.
-                                let mut record = ToolCallRecord {
-                                    tool: tool.clone(),
-                                    args_fingerprint: serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string()),
-                                    target_path: arguments.get("path").and_then(Value::as_str).map(String::from),
-                                    is_mutation: matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository"),
-                                    succeeded: result.ok,
-                                    diff_signature: None,
+                                // Surface the real MCP/tool error (bounded) instead of a generic
+                                // "did not return usable evidence" so the model can fix its arguments.
+                                let error_detail = if result.ok { String::new() } else {
+                                    let detail = result.value.get("error").and_then(Value::as_str).unwrap_or("");
+                                    let detail = if detail.trim().is_empty() { excerpt(&result.value.to_string(), 300) } else { excerpt(detail, 300) };
+                                    format!(" The tool reported an error: {detail}")
                                 };
-                                // If this was a successful mutation, reset stagnation.
-                                if result.ok && record.is_mutation {
-                                    loop_guard.reset_stagnation();
+                                record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {tool} {}.{error_detail}",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
+                                let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
+                                // Record the executed call's outcome on the SAME record that was
+                                // evaluated before execution. Never call evaluate() a second time
+                                // for this call: that double-counted the identical signature and
+                                // fired false "repeating the exact same tool call" warnings on the
+                                // very first call of a turn.
+                                if let Some(record) = executed_record.as_mut() {
+                                    record.succeeded = result.ok;
                                 }
-                                // Re-evaluate with the updated record to catch post-execution issues.
-                                match loop_guard.evaluate(&record) {
-                                    GuardVerdict::WarnAndRedirect(hint) => {
-                                        record_reasoning(window,event_name,&mut task,&format!("Loop guard post-execution warning: {hint}"));
-                                        feedback = hint;
-                                    }
-                                    GuardVerdict::TripBreaker(reason) => {
-                                        task.status = TaskStatus::Blocked;
-                                        task.last_message = format!("Loop guard tripped after tool execution: {reason}. Progress is saved; resume to continue.");
-                                        
-                                        // Trudge Runner: tighten milestone cadence on guard trip
-                                        if let Some(ref mut run_state) = trudge_run {
-                                            run_state.milestone_state.tighten(&reason);
-                                            if let Err(e) = run_state.save(app) {
-                                                eprintln!("Warning: Failed to save tightened Trudge run state: {}", e);
-                                            }
-                                        }
-                                        
-                                        break;
-                                    }
-                                    GuardVerdict::Allow => {}
+                                // If this was a successful mutation, reset stagnation.
+                                if result.ok && is_mutation {
+                                    loop_guard.reset_stagnation();
                                 }
                                 // The harness verifies an approved file edit itself, so a small model does not
                                 // need a separate plan/read/checkpoint cycle before it may finish.
@@ -2284,6 +2317,20 @@ mod tests {
         let off = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         assert!(auto_approve_bypass(&on));
         assert!(!auto_approve_bypass(&off));
+    }
+
+    #[test]
+    fn narration_filler_detection_refuses_premature_completion() {
+        // Transitional filler that promises a future action is NOT a completed answer.
+        assert!(narration_is_unexecuted_filler("Let me create that scene now!"));
+        assert!(narration_is_unexecuted_filler("Let me check what arguments create_scene actually needs before I try again."));
+        assert!(narration_is_unexecuted_filler("I'll inspect the project files first."));
+        // A reply that reports a concrete completed outcome is a real answer.
+        assert!(!narration_is_unexecuted_filler("The scene was created at res://main.tscn."));
+        assert!(!narration_is_unexecuted_filler("Here is the scene tree: Node2D, Sprite2D."));
+        assert!(!narration_is_unexecuted_filler("Done. The file was saved."));
+        // Ordinary prose is never filler.
+        assert!(!narration_is_unexecuted_filler("The capital of France is Paris."));
     }
 
     #[test]
