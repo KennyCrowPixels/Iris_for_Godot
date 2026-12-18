@@ -412,7 +412,7 @@ mod tests {
     fn live_parallel_search_reads_distinct_sources() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let control = RunControl { cancelled: AtomicBool::new(false), notify: Notify::new() };
+            let control = RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: false };
             let budget = ModelBudget::for_capacity(16, 7.0, 8192);
             let mut fanout = Fanout::default();
             let queries = vec!["Nivalis Nights".to_string(), "Nivalis Nights review".to_string(), "Nivalis Nights player reception".to_string()];

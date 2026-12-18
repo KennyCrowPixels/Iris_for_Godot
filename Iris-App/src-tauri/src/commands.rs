@@ -3235,6 +3235,12 @@ pub struct SetupFlags {
   pub always_allow_low_risk: bool,
   #[serde(default, rename = "allowIterationWithoutPrompt")]
   pub allow_iteration_without_prompt: bool,
+  /// Master Autopilot toggle (permission mode "testing" when true).
+  #[serde(default, rename = "autoApproveEnabled")]
+  pub auto_approve_enabled: bool,
+  /// Per-category auto-approve grants: read, write, mcp, execute, subtasks, network.
+  #[serde(default, rename = "autoApproveCategories")]
+  pub auto_approve_categories: std::collections::HashMap<String, bool>,
   #[serde(default, rename = "testingConfidenceThreshold")]
   pub testing_confidence_threshold: f64,
   #[serde(default, rename = "agentProficienciesJson")]
@@ -3282,6 +3288,8 @@ impl Default for SetupFlags {
       permission_mode: "balanced".into(),
       always_allow_low_risk: true,
       allow_iteration_without_prompt: false,
+      auto_approve_enabled: false,
+      auto_approve_categories: default_auto_approve_categories(),
       testing_confidence_threshold: 90.0,
       agent_proficiencies_json: String::new(),
       history_turn_limit: None,
@@ -3289,6 +3297,18 @@ impl Default for SetupFlags {
       chat_font_scale: None,
     }
   }
+}
+
+/// Default per-category auto-approve grants: only Read starts enabled.
+pub(crate) fn default_auto_approve_categories() -> std::collections::HashMap<String, bool> {
+  let mut map = std::collections::HashMap::new();
+  map.insert("read".to_string(), true);
+  map.insert("write".to_string(), false);
+  map.insert("mcp".to_string(), false);
+  map.insert("execute".to_string(), false);
+  map.insert("subtasks".to_string(), false);
+  map.insert("network".to_string(), false);
+  map
 }
 
 #[derive(Deserialize, Debug)]
@@ -3333,6 +3353,10 @@ pub struct SetupFlagsArgs {
   pub always_allow_low_risk: Option<bool>,
   #[serde(default, alias = "allowIterationWithoutPrompt")]
   pub allow_iteration_without_prompt: Option<bool>,
+  #[serde(default, alias = "autoApproveEnabled")]
+  pub auto_approve_enabled: Option<bool>,
+  #[serde(default, alias = "autoApproveCategories")]
+  pub auto_approve_categories: Option<std::collections::HashMap<String, bool>>,
   #[serde(default, alias = "testingConfidenceThreshold")]
   pub testing_confidence_threshold: Option<f64>,
   #[serde(default, alias = "agentProficienciesJson")]
@@ -11647,6 +11671,17 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
   }
   if let Some(value)=args.always_allow_low_risk {flags.always_allow_low_risk=value;}
   if let Some(value)=args.allow_iteration_without_prompt {flags.allow_iteration_without_prompt=value;}
+  if let Some(value)=args.auto_approve_enabled {
+    flags.auto_approve_enabled=value;
+    // Keep the master toggle and the permission mode in sync: Autopilot ON means
+    // permission mode "testing"; turning it OFF falls back to "balanced".
+    flags.permission_mode=if value {"testing".to_string()} else {"balanced".to_string()};
+  }
+  if let Some(categories)=args.auto_approve_categories {
+    for key in ["read","write","mcp","execute","subtasks","network"] {
+      if let Some(value)=categories.get(key) {flags.auto_approve_categories.insert(key.to_string(),*value);}
+    }
+  }
   if let Some(value)=args.testing_confidence_threshold {flags.testing_confidence_threshold=value.clamp(0.0,100.0);}
   if let Some(value)=args.agent_proficiencies_json {
     let parsed:Value=serde_json::from_str(&value).map_err(|error|error.to_string())?;

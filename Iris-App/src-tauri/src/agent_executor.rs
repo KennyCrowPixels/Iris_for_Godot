@@ -32,6 +32,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) struct RunControl {
     cancelled: AtomicBool,
     notify: Notify,
+    /// True when Autopilot is enabled (or the tool's category is auto-approved):
+    /// interactive approval pauses are bypassed deterministically for this run.
+    auto_approve: bool,
 }
 
 impl RunControl {
@@ -75,9 +78,25 @@ pub(super) fn resolve(payload: ResolvePermissionPayload) -> Result<(), String> {
     sender.send(payload.approved).map_err(|_| "The requesting turn has ended".into())
 }
 
+/// The runtime rule injected into the agent system prompt while Autopilot is active.
+pub(super) const AUTOPILOT_PROMPT_RULE: &str = "Autopilot mode is ENABLED for all granted categories. Do NOT stop to ask the user conversational permission (e.g., 'Want me to list your project files?' or 'Should I proceed?') when you can inspect, read, list, or execute the next step directly within your enabled tools. Execute the concrete step first and report verified results.";
+
+/// True when the autopilot prompt rule should be injected: the master toggle is on,
+/// or the permission mode is "testing" (legacy Autopilot signal).
+pub(super) fn autopilot_prompt_active(auto_approve_enabled: bool, permission_mode: &str) -> bool {
+    auto_approve_enabled || permission_mode == "testing"
+}
+
+/// Hard approval layer: when Autopilot is active for this run, bypass the interactive
+/// approval pause deterministically instead of emitting a PermissionRequest event.
+pub(super) fn auto_approve_bypass(control: &RunControl) -> bool {
+    control.auto_approve
+}
+
 pub(super) async fn approve(
     window: &tauri::Window, event_name: &str, control: &RunControl, action: &str, target: &str,
 ) -> Result<(), String> {
+    if auto_approve_bypass(control) { return Ok(()); }
     let req_id = format!("p{}_{}", now_ts(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let (sender, receiver) = oneshot::channel();
     PERMISSIONS.get_or_init(Default::default).lock().map_err(|_| "Permission lock unavailable")?
@@ -484,9 +503,9 @@ fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
     excerpt(&value.to_string(), limit)
 }
 
-fn action_messages(
+fn action_messages_with_autopilot(
     request: &OllamaChatRequest, task: &AgentTask, previous: Option<&AgentTask>, budget: &ModelBudget,
-    tools: &[Value], feedback: &str, previous_response: &str,
+    tools: &[Value], feedback: &str, previous_response: &str, autopilot: bool,
 ) -> Vec<Value> {
     let input_budget = budget.input_char_budget();
     let catalog = tool_contracts(tools);
@@ -495,6 +514,8 @@ fn action_messages(
     } else {
         format!("{ACTION_PROTOCOL}\nCurrent UTC date: {}.\nEnabled tools with required arguments (private): {catalog}", time::OffsetDateTime::now_utc().date())
     };
+    // Behavioral layer: while Autopilot is active, forbid conversational permission asks.
+    if autopilot { protocol.push_str(&format!("\n{AUTOPILOT_PROMPT_RULE}")); }
     if !tools.iter().any(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("universal_web_search")) {
         protocol.push_str("\nLive web search is disabled for this turn. Do not claim a current lookup or fabricate sources.");
     }
@@ -981,7 +1002,12 @@ pub(super) async fn run(
     app: &tauri::AppHandle, tab_id: u32, window: &tauri::Window, event_name: &str, request: &OllamaChatRequest,
     resume_task: bool,
 ) -> Result<String, String> {
-    let control = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new() });
+    let setup_flags = read_setup_flags(app);
+    // Autopilot ("Testing Mode"): the user wants the agent to run to completion on its own, only
+    // pausing for a real external blocker, never to ask "should I continue". With the master
+    // auto-approve toggle on, interactive approval pauses are bypassed deterministically.
+    let autopilot = autopilot_prompt_active(setup_flags.auto_approve_enabled, &setup_flags.permission_mode);
+    let control = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: autopilot });
     {
         let mut runs = RUNS.get_or_init(Default::default).lock().map_err(|_| "Agent lock unavailable")?;
         if runs.contains_key(&tab_id) { return Err("This tab already has an active task; stop it before submitting another.".into()); }
@@ -998,12 +1024,6 @@ pub(super) async fn run(
         task = resumed_task(previous.as_ref(),task.project_id.as_ref(),&request.model)?;
     }
     let mut budget = model_budget(&request.model).await;
-    let setup_flags = read_setup_flags(app);
-    // Autopilot ("Testing Mode"): the user wants the agent to run to completion on its own, only
-    // pausing for a real external blocker, never to ask "should I continue". We keep permission
-    // prompts (handled separately) but raise the self-interruption thresholds and refuse to honor
-    // premature model-emitted pauses up to a bounded number of times.
-    let autopilot = setup_flags.permission_mode == "testing";
     budget.apply_persistence_mode(&setup_flags.permission_mode);
     let max_rejections = if autopilot { 6 } else { 3 };
     let max_bookkeeping = if autopilot { 6 } else { 3 };
@@ -1278,7 +1298,7 @@ pub(super) async fn run(
         emit_progress(window, event_name, &task, &budget);
         let _ = window.emit(event_name, IrisEvent::Status(format!("Agent action {} | {}", task.total_actions, task.current_step().map(|step| step.title.as_str()).unwrap_or("assessing request"))));
         let context_feedback=format!("{}{}",if research.active() {format!("{feedback}\nResearch notebook: {}",research.notebook(budget.research.notebook_chars))} else {feedback.clone()}, if task.checklist.is_empty() {String::new()} else {format!("\n{}",task.render_checklist())});
-        let messages = action_messages(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, &context_feedback, &previous_response);
+        let messages = action_messages_with_autopilot(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, &context_feedback, &previous_response, autopilot);
         let can_stream = task.completion_ready().is_ok() && (!research.active() || research.ready());
         
         // Build the Ollama tools payload once per executor run when tool execution is enabled.
@@ -1944,7 +1964,7 @@ mod tests {
         let client=reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
         let info=client.post(format!("{OLLAMA_BASE}/api/show")).json(&json!({"model":model})).send().await.unwrap().json::<Value>().await.unwrap();
         println!("Installed model: {model}; size: {}",info["details"]["parameter_size"]);
-        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new()};
+        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new(),auto_approve:false};
         let tools=build_default_tools();
         for (prompt,expected) in [
             ("What's the capital of Lebanon?","answer"),
@@ -1962,7 +1982,7 @@ mod tests {
             assert_eq!(need.route,expected);
             let task=AgentTask::new("live_simple".into(),999,None,prompt.into(),model.clone());
             if expected=="answer" {
-                let messages=action_messages(&request,&task,None,&budget,&[],"Answer this stable fact directly. No lookup is needed.","");
+                let messages=action_messages_with_autopilot(&request,&task,None,&budget,&[],"Answer this stable fact directly. No lookup is needed.","",false);
                 let answer=next_action(&client,&model,messages,&budget,&control,None,|_|{}).await.unwrap();
                 assert!(matches!(AgentAction::from_response(&answer),Ok(AgentAction::Finish{..})),"Unexpected control response: {answer}");
                 assert!(answer.to_lowercase().contains("beirut"),"{answer}");
@@ -2004,7 +2024,7 @@ mod tests {
         let model=std::env::var("IRIS_TEST_MODEL").unwrap_or_else(|_|"iris-organizer:latest".into());
         let budget=model_budget(&model).await;
         let client=reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap();
-        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new()};
+        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new(),auto_approve:false};
         for (prompt,project,expected) in [
             ("What is your purpose?","none","answer"),
             ("What version does the repository attached to this project reference?","Godot project with a linked Godot documentation repository and MCP bridge","project"),
@@ -2050,7 +2070,7 @@ mod tests {
         let model = std::env::var("IRIS_TEST_MODEL").unwrap_or_else(|_| "iris-organizer:latest".into());
         let budget = model_budget(&model).await;
         let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().unwrap();
-        let control = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new() };
+        let control = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         let mut flags = SetupFlags::default();
         flags.network_enabled = true;
         flags.desktop_tools_enabled = true;
@@ -2066,7 +2086,7 @@ mod tests {
         ] {
             request.messages.push(OllamaMessage {role:"user".into(),content:prompt.into(),images:None,tool_calls:None});
             let task = AgentTask::new("live_test".into(),999,None,prompt.into(),model.clone());
-            let messages = action_messages(&request,&task,None,&budget,&tools,"","");
+            let messages = action_messages_with_autopilot(&request,&task,None,&budget,&tools,"","",false);
             let started = std::time::Instant::now();
             let mut first_delta = None;
             let mut visible = String::new();
@@ -2104,7 +2124,7 @@ mod tests {
         }
         for context in [2048,4096,8192] {
             let budget=ModelBudget::for_capacity(16,13.0,context);
-            let messages=action_messages(&request,&task,None,&budget,&tools,&"evidence".repeat(2000),&"action".repeat(1000));
+            let messages=action_messages_with_autopilot(&request,&task,None,&budget,&tools,&"evidence".repeat(2000),&"action".repeat(1000),false);
             let size:usize=messages.iter().map(|message|message["content"].as_str().unwrap().chars().count()).sum();
             assert!(size<=budget.input_char_budget(),"{size} > {}",budget.input_char_budget());
             assert_eq!(messages.last().unwrap()["role"], "user");
@@ -2121,7 +2141,7 @@ mod tests {
         ],stream:true,keep_alive:None,tools:None,network_allowed:true,read_only:false };
         let task = AgentTask::new("test".into(),1,None,"What does the key open?".into(),"local".into());
         let budget=ModelBudget::for_capacity(16,13.0,4096);
-        let messages=action_messages(&request,&task,None,&budget,&[],"","");
+        let messages=action_messages_with_autopilot(&request,&task,None,&budget,&[],"","",false);
         assert_eq!(messages.len(),4);
         assert_eq!(messages[1]["role"],"user");
         assert_eq!(messages[2]["role"],"assistant");
@@ -2137,7 +2157,7 @@ mod tests {
         let task=AgentTask::new("test".into(),1,None,request.messages[0].content.clone(),"local".into());
         let budget=ModelBudget::for_capacity(16,13.0,4096);
         let action=r#"{"action":"tool","tool":"perform_arithmetic","arguments":{}}"#;
-        let messages=action_messages(&request,&task,None,&budget,&[],"Arguments missing: operation, x, y",action);
+        let messages=action_messages_with_autopilot(&request,&task,None,&budget,&[],"Arguments missing: operation, x, y",action,false);
         assert_eq!(messages[1]["content"],request.messages[0].content);
         assert_eq!(messages[2]["role"],"assistant");
         assert_eq!(messages[2]["content"],action);
@@ -2150,6 +2170,38 @@ mod tests {
         let unlink:UserTurnPayload=serde_json::from_value(serde_json::json!({"tab_id":1,"input_text":"hi","images":[],"associated_project_id":null})).unwrap();
         assert!(missing.associated_project_id.is_none());
         assert_eq!(unlink.associated_project_id,Some(None));
+    }
+
+    #[test]
+    fn autopilot_prompt_injection_activates_only_when_autopilot_is_enabled() {
+        // The rule activates when the master toggle is on, or via the legacy "testing" mode.
+        assert!(autopilot_prompt_active(true, "balanced"));
+        assert!(autopilot_prompt_active(false, "testing"));
+        assert!(autopilot_prompt_active(true, "testing"));
+        // And it is omitted for ordinary runs.
+        assert!(!autopilot_prompt_active(false, "balanced"));
+        assert!(!autopilot_prompt_active(false, "always_ask"));
+
+        let request = OllamaChatRequest { model:"local".into(), messages:vec![OllamaMessage {role:"user".into(),content:"List the project files".into(),images:None,tool_calls:None}],stream:false,keep_alive:None,tools:None,network_allowed:false,read_only:false };
+        let task = AgentTask::new("autopilot".into(),1,None,"List the project files".into(),"local".into());
+        let budget = ModelBudget::for_capacity(16,13.0,4096);
+        let tools = vec![serde_json::json!({"function":{"name":"project_files","parameters":{"type":"object","properties":{"repo_id":{"type":"string"}},"required":["repo_id"]}}})];
+
+        // Enabled: the runtime rule is injected into the system prompt.
+        let enabled = action_messages_with_autopilot(&request,&task,None,&budget,&tools,"","",true);
+        let system = enabled[0]["content"].as_str().unwrap();
+        assert!(system.contains(AUTOPILOT_PROMPT_RULE));
+        assert!(system.contains("Do NOT stop to ask the user conversational permission"));
+
+        // Disabled: the rule is omitted entirely.
+        let disabled = action_messages_with_autopilot(&request,&task,None,&budget,&tools,"","",false);
+        assert!(!disabled[0]["content"].as_str().unwrap().contains(AUTOPILOT_PROMPT_RULE));
+
+        // Hard approval layer: the bypass follows the run control's autopilot flag.
+        let on = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:true };
+        let off = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
+        assert!(auto_approve_bypass(&on));
+        assert!(!auto_approve_bypass(&off));
     }
 }
 

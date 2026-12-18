@@ -41,6 +41,7 @@ import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import RoutingPanel from "./components/RoutingPanel";
+import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { summarizeExchange } from "./lib/summarize";
@@ -506,6 +507,10 @@ type PermissionSettings = {
   alwaysAllowLowRisk: boolean;
   allowIterationWithoutPrompt: boolean;
   testingConfidenceThreshold: number;
+  /** Master Autopilot toggle, synced with the Rust autoApproveEnabled setup flag. */
+  autoApproveEnabled: boolean;
+  /** Per-category auto-approve grants, synced with the Rust autoApproveCategories flag. */
+  autoApproveCategories: AutoApproveState["categories"];
 };
 
 type InlinePermissionRequest = {
@@ -795,6 +800,8 @@ const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = {
   alwaysAllowLowRisk: true,
   allowIterationWithoutPrompt: false,
   testingConfidenceThreshold: 50,
+  autoApproveEnabled: false,
+  autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories },
 };
 
 const DEFAULT_AGENT_PROFICIENCIES: AgentProficiency[] = [
@@ -3450,11 +3457,24 @@ function App() {
           alwaysAllowLowRisk: next.alwaysAllowLowRisk,
           allowIterationWithoutPrompt: next.allowIterationWithoutPrompt,
           testingConfidenceThreshold: next.testingConfidenceThreshold,
+          autoApproveEnabled: next.autoApproveEnabled,
+          autoApproveCategories: next.autoApproveCategories,
         },
       });
     } catch (e) {
       console.warn("Failed to persist permission settings", e);
     }
+  }
+
+  /** Chat-footer popover handler: keeps the master toggle and permission mode in sync. */
+  function updateAutoApproveState(next: AutoApproveState) {
+    void persistPermissionSettings({
+      ...permissionSettings,
+      autoApproveEnabled: next.enabled,
+      autoApproveCategories: next.categories,
+      // The master toggle and the "testing" permission mode are two views of Autopilot.
+      mode: next.enabled ? "testing" : permissionSettings.mode === "testing" ? "balanced" : permissionSettings.mode,
+    });
   }
 
   async function persistAgentProficiencies(next: AgentProficiency[]) {
@@ -3545,6 +3565,7 @@ function App() {
   const [boundParamsStatus, setBoundParamsStatus] = useState<string | null>(null);
   const [boundParamsDirty, setBoundParamsDirty] = useState(false);
   const [boundParamsSaving, setBoundParamsSaving] = useState(false);
+  const [bridgesSaving, setBridgesSaving] = useState(false);
 
   const MODEFILE_HISTORY_STORAGE_KEY = "iris.modelfiles.history.v1";
   const MODEFILE_CHANGELOG_STORAGE_KEY = "iris.modelfiles.changelog.v1";
@@ -4064,7 +4085,18 @@ function App() {
     interpretV2On: interpretV2Enabled,
   });
 
-  function shouldAskPermissionForAction(risk: ActionRisk, confidence: number): boolean {
+  function shouldAskPermissionForAction(risk: ActionRisk, confidence: number, actionKey?: string): boolean {
+    // Hard approval layer: when Autopilot is on (master toggle or "testing" mode),
+    // bypass interactive approval pauses deterministically for permitted actions.
+    if (permissionSettings.autoApproveEnabled || permissionSettings.mode === "testing") {
+      const category = actionKey ? actionKey.split(".")[0] : "";
+      const categoryKey = category === "filesystem" || category === "desktop" ? "write"
+        : category === "ssh" || category === "mcp" ? "mcp"
+        : category === "project" ? "subtasks"
+        : category === "network" ? "network"
+        : "read";
+      if (permissionSettings.autoApproveCategories[categoryKey as keyof typeof permissionSettings.autoApproveCategories]) return false;
+    }
     if (permissionSettings.alwaysAllowLowRisk && risk === "low") return false;
     if (permissionSettings.mode === "always_ask") return true;
     if (permissionSettings.mode === "testing" && confidence < permissionSettings.testingConfidenceThreshold) return true;
@@ -4080,7 +4112,7 @@ function App() {
     risk: ActionRisk;
     confidence: number;
   }): Promise<boolean> {
-    const ask = shouldAskPermissionForAction(args.risk, args.confidence);
+    const ask = shouldAskPermissionForAction(args.risk, args.confidence, args.actionKey);
     if (!ask) return true;
     return askInlinePermission({
       title: args.title,
@@ -4908,6 +4940,12 @@ function App() {
           if (Number.isFinite(flags?.testingConfidenceThreshold)) {
             setPermissionSettings((prev) => ({ ...prev, testingConfidenceThreshold: clampScore(Number(flags.testingConfidenceThreshold)) }));
           }
+          if (typeof flags?.autoApproveEnabled === "boolean") {
+            setPermissionSettings((prev) => ({ ...prev, autoApproveEnabled: !!flags.autoApproveEnabled }));
+          }
+          if (flags?.autoApproveCategories && typeof flags.autoApproveCategories === "object") {
+            setPermissionSettings((prev) => ({ ...prev, autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...flags.autoApproveCategories } }));
+          }
           if (typeof flags?.agentProficienciesJson === "string" && flags.agentProficienciesJson.trim()) {
             try {
               const parsed = JSON.parse(flags.agentProficienciesJson);
@@ -5364,6 +5402,8 @@ function App() {
           alwaysAllowLowRisk: parsed?.alwaysAllowLowRisk == null ? true : !!parsed.alwaysAllowLowRisk,
           allowIterationWithoutPrompt: !!parsed?.allowIterationWithoutPrompt,
           testingConfidenceThreshold: clampScore(Number(parsed?.testingConfidenceThreshold ?? 50)),
+          autoApproveEnabled: !!parsed?.autoApproveEnabled,
+          autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...(parsed?.autoApproveCategories && typeof parsed.autoApproveCategories === "object" ? parsed.autoApproveCategories : {}) },
         };
         setPermissionSettings(next);
       }
@@ -10619,6 +10659,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function saveBridgeSettings() {
+    setBridgesSaving(true);
+    try {
     // Enrich each MCP entry with parsed connectionType/launchCommand/launchArgs before persisting.
     const enriched: McpConnection[] = (Array.isArray(mcpDraft) ? mcpDraft : []).map((mcp) => {
       const parsed = parseMcpTarget(mcp?.target);
@@ -10652,6 +10694,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     setSshDraft(normalized);
     // Single atomic save prevents the two separate snapshots from clobbering each other.
     await persistRepoStore({ ...repoStore, mcps: enriched, sshs: normalized });
+    } finally {
+      setBridgesSaving(false);
+    }
   }
 
   async function saveToolRegistry() {
@@ -13017,23 +13062,48 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Permissions</label>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "balanced" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "balanced" })}
+                    className={`setup-btn${permissionSettings.mode === "balanced" && !permissionSettings.autoApproveEnabled ? " primary" : ""}`}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "balanced", autoApproveEnabled: false })}
                   >
                     Balanced
                   </button>
                   <button
                     className={`setup-btn${permissionSettings.mode === "always_ask" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "always_ask" })}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "always_ask", autoApproveEnabled: false })}
                   >
                     Ask Often
                   </button>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "testing" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "testing" })}
+                    className={`setup-btn${permissionSettings.mode === "testing" || permissionSettings.autoApproveEnabled ? " primary" : ""}`}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "testing", autoApproveEnabled: true })}
                   >
                     Autopilot
                   </button>
+                </div>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
+                  <label style={{ color: "var(--app-text)", fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={permissionSettings.autoApproveEnabled}
+                      onChange={(e) => void persistPermissionSettings({ ...permissionSettings, autoApproveEnabled: e.target.checked, mode: e.target.checked ? "testing" : permissionSettings.mode === "testing" ? "balanced" : permissionSettings.mode })}
+                      style={{ marginRight: 6 }}
+                    />
+                    Enabled (Autopilot) — bypass approval pauses for granted categories
+                  </label>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 12px", marginBottom: 8, maxWidth: 360 }}>
+                  {(["read", "write", "mcp", "execute", "subtasks", "network"] as const).map((category) => (
+                    <label key={category} style={{ color: "var(--app-text)", fontSize: 12, opacity: permissionSettings.autoApproveEnabled ? 1 : 0.45 }}>
+                      <input
+                        type="checkbox"
+                        disabled={!permissionSettings.autoApproveEnabled}
+                        checked={permissionSettings.autoApproveCategories[category]}
+                        onChange={(e) => void persistPermissionSettings({ ...permissionSettings, autoApproveCategories: { ...permissionSettings.autoApproveCategories, [category]: e.target.checked } })}
+                        style={{ marginRight: 6 }}
+                      />
+                      {category === "mcp" ? "MCP / Bridges" : category === "subtasks" ? "Subtasks" : category.charAt(0).toUpperCase() + category.slice(1)}
+                    </label>
+                  ))}
                 </div>
 
                 <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
@@ -14177,12 +14247,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   Add SSH
                 </button>
                 <button
-                  className={`setup-btn${(mcpDirty || sshDirty) ? " primary" : ""}`}
-                  disabled={!(mcpDirty || sshDirty)}
+                  className={`setup-btn${(mcpDirty || sshDirty) ? " primary" : ""}${bridgesSaving ? " saving" : ""}`}
+                  disabled={!(mcpDirty || sshDirty) || bridgesSaving}
                   onClick={saveBridgeSettings}
                   title="Persist MCP and SSH draft edits"
                 >
-                  {(mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
+                  {bridgesSaving ? "Saving…" : (mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
                 </button>
               </div>
 
@@ -14820,12 +14890,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         Reset to Profile Defaults
                       </button>
                       <button
-                        className="setup-btn primary"
+                        className={`setup-btn primary${boundParamsSaving ? " saving" : ""}`}
                         disabled={!boundParamsDirty || boundParamsSaving}
-                        style={{ cursor: boundParamsSaving ? "progress" : (boundParamsDirty ? "pointer" : "not-allowed") }}
                         onClick={() => void saveBoundModelParams(selectedModel)}
                       >
-                        Save & Hot-Apply
+                        {boundParamsSaving ? "Saving…" : "Save & Hot-Apply"}
                       </button>
                     </div>
                     {boundParamsStatus && (
@@ -15324,6 +15393,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
             <span className="agent-network-state">{networkEnabled && (!task || task.networkAllowed) ? "Network on" : "Offline"}</span>
+            <AutoApprovePopover
+              state={{ enabled: permissionSettings.autoApproveEnabled || permissionSettings.mode === "testing", categories: permissionSettings.autoApproveCategories }}
+              onChange={updateAutoApproveState}
+              onOpenSettings={() => { handleSettings(); setSettingsTab("General"); }}
+            />
             {progress && <>
             <button type="button" className="icon-button" title="Open saved task notes" aria-label="Open saved task notes" onClick={async () => {
               try {

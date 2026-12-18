@@ -1035,7 +1035,8 @@ button {
 
 .send-btn:disabled {
   background: #333;
-  cursor: not-allowed;
+  opacity: 0.45;
+  cursor: default;
 }
 
 .taskbar {
@@ -1070,8 +1071,8 @@ button {
 .menu-btn:disabled,
 .menu-btn.disabled {
   color: #7c7c7c;
-  opacity: 0.65;
-  cursor: not-allowed;
+  opacity: 0.45;
+  cursor: default;
 }
 
 .dropdown {
@@ -1748,7 +1749,7 @@ button {
 :root { letter-spacing: 0; }
 #root { height: calc(100dvh / var(--ui-scale, 1)); }
 button, input, textarea, select { font-family: inherit; letter-spacing: 0; box-shadow: none; }
-button:disabled { cursor: not-allowed; opacity: 0.5; }
+button:disabled { cursor: default; opacity: 0.45; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible {
   outline: 2px solid var(--app-accent, #64d6b3);
   outline-offset: 3px;
@@ -1821,7 +1822,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .send-btn:hover:not(:disabled) { filter: brightness(1.08); }
 .mic-btn { flex: 0 0 44px; width: 44px; height: 44px; padding: 0; display: grid; place-items: center; border: 1px solid var(--app-border); border-radius: 6px; background: var(--app-surface); color: var(--app-text); }
 .mic-btn:hover:not(:disabled) { border-color: var(--app-accent); background: rgba(var(--app-accent-rgb), 0.1); }
-.mic-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.mic-btn:disabled { opacity: 0.45; cursor: default; }
 .mic-btn.listening { background: var(--app-accent); color: var(--app-accent-ink); border-color: var(--app-accent); animation: mic-pulse 1.3s ease-in-out infinite; }
 .mic-btn.speaking { border-color: var(--app-accent); color: var(--app-accent); }
 @keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(var(--app-accent-rgb), 0.45); } 50% { box-shadow: 0 0 0 5px rgba(var(--app-accent-rgb), 0); } }
@@ -1879,6 +1880,21 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .runtime-notice .icon-button { width: 26px; height: 26px; flex-basis: 26px; border: 0; }
 .agent-progress-strip .icon-button { width: 26px; height: 26px; flex-basis: 26px; border: 0; }
 .agent-network-state { color: var(--app-muted); white-space: nowrap; }
+.auto-approve-wrap { position: relative; flex-shrink: 0; }
+.auto-approve-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.auto-approve-pill.on { border-color: var(--app-accent); color: var(--app-accent); background: rgba(var(--app-accent-rgb), 0.1); }
+.auto-approve-pill:hover { border-color: var(--app-accent); }
+.auto-approve-popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 200; width: 300px; padding: 10px 12px; border: 1px solid var(--app-border); border-radius: 8px; background: var(--app-panel-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
+.auto-approve-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 700; color: var(--app-text); }
+.auto-approve-gear { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--app-border); border-radius: 5px; background: transparent; color: var(--app-text); padding: 0; }
+.auto-approve-gear:hover { background: rgba(var(--app-accent-rgb), 0.1); border-color: var(--app-accent); }
+.auto-approve-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-bottom: 8px; }
+.auto-approve-grid label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--app-text); cursor: pointer; }
+.auto-approve-grid label.disabled { opacity: 0.45; cursor: default; }
+.auto-approve-foot { display: flex; align-items: center; gap: 6px; border-top: 1px solid var(--app-border); padding-top: 8px; }
+.auto-approve-foot .mini-btn { padding: 3px 9px; border: 1px solid var(--app-border); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 11px; font-weight: 650; }
+.auto-approve-foot .mini-btn:hover { border-color: var(--app-accent); }
+.auto-approve-master { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
 .agent-activity { border-top: 1px solid var(--app-border); padding: 4px 20px; font-size: 11px; color: var(--app-muted); }
 .agent-activity summary { cursor: pointer; }
 .agent-activity ol { max-height: 120px; overflow: auto; margin: 8px 0; padding-left: 18px; }
@@ -1935,14 +1951,15 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .service-checking { animation: service-spin 1.4s linear infinite; }
 @keyframes service-spin { to { transform: rotate(360deg); } }
 .mcp-spinner { display: inline-block; width: 11px; height: 11px; border: 2px solid rgba(var(--app-accent-rgb), 0.3); border-top-color: var(--app-accent); border-radius: 50%; animation: service-spin 0.7s linear infinite; vertical-align: -1px; margin-right: 5px; }
-.setup-btn:disabled { opacity: 0.75; cursor: progress; }
+.setup-btn:disabled { opacity: 0.45; cursor: default; }
+.setup-btn.saving { opacity: 0.6; cursor: progress; }
 .agent-progress-strip > svg { color: var(--app-accent); flex-shrink: 0; }
 .agent-progress-status { text-transform: capitalize; color: var(--app-accent); font-weight: 650; }
 .agent-progress-strip.paused { background: rgba(var(--app-accent-rgb), 0.1); border-top-color: var(--app-accent); }
 .agent-task-control { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 38px; flex-shrink: 0; padding: 7px 12px; border: 1px solid var(--app-accent); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 12px; font-weight: 650; }
 .agent-task-control.resume { background: var(--app-accent); color: var(--app-accent-ink); }
 .agent-task-control svg { flex-shrink: 0; }
-.agent-task-control:disabled { opacity: 0.55; cursor: not-allowed; }
+.agent-task-control:disabled { opacity: 0.45; cursor: default; }
 .agent-progress-step { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-progress-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .icon-button { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: 0 0 30px; border: 1px solid var(--app-border); border-radius: 5px; background: transparent; padding: 0; color: var(--app-text); }

@@ -73,6 +73,7 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
   const [visionModel, setVisionModel] = useState("");
   const [summarizerModel, setSummarizerModel] = useState("");
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [restartingOllama, setRestartingOllama] = useState(false);
   const [restartStatus, setRestartStatus] = useState<string | null>(null);
@@ -136,7 +137,8 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
   }
 
   async function handleSave() {
-    if (!modelConfig) return;
+    if (!modelConfig || saving) return;
+    setSaving(true);
     try {
       const updated: ModelConfig = {
         ...modelConfig,
@@ -161,6 +163,8 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
       setTimeout(() => setSaveStatus(null), 4000);
     } catch (e: any) {
       setSaveStatus("Failed to save: " + (e?.message || e));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -383,8 +387,8 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
       </div>
 
       <div className="llm-settings-actions">
-        <button className="setup-btn primary" onClick={handleSave}>
-          Save & Hot-Apply (No Restart)
+        <button className={`setup-btn primary${saving ? " saving" : ""}`} disabled={saving} onClick={handleSave}>
+          {saving ? "Saving…" : "Save & Hot-Apply (No Restart)"}
         </button>
       </div>
 
