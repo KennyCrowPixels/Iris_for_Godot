@@ -11,6 +11,7 @@ import { themeTokens } from "./lib/theme";
 import { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutcome, taskIsDue } from "./lib/automation";
 import { VoiceRecognizer, speak, cancelSpeech, isSpeechRecognitionSupported, isSpeechSynthesisSupported } from "./lib/voice";
 import { WhisperRecorder, WHISPER_SAMPLE_RATE, isMicCaptureSupported } from "./lib/whisperRecorder";
+import { normalizeChatFontScale } from "./lib/chatFontScale";
 import "@fontsource-variable/manrope";
 import "./App.css";
 import type { ChatMessage, Artifact } from "./types/models";
@@ -3542,7 +3543,8 @@ function App() {
   const [boundParamsModel, setBoundParamsModel] = useState<string>("");
   const [boundParamsDraft, setBoundParamsDraft] = useState<Record<string, string>>({});
   const [boundParamsStatus, setBoundParamsStatus] = useState<string | null>(null);
-  const boundParamsDirtyRef = useRef(false);
+  const [boundParamsDirty, setBoundParamsDirty] = useState(false);
+  const [boundParamsSaving, setBoundParamsSaving] = useState(false);
 
   const MODEFILE_HISTORY_STORAGE_KEY = "iris.modelfiles.history.v1";
   const MODEFILE_CHANGELOG_STORAGE_KEY = "iris.modelfiles.changelog.v1";
@@ -4958,7 +4960,7 @@ function App() {
             const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
             setChatFontScale(scale);
             chatFontScaleRef.current = scale;
-            document.documentElement.style.setProperty("--chat-font-scale", `${scale}%`);
+            document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(scale)));
           }
           if (flags?.colorMode === "light") {
             setColorMode("light");
@@ -10423,6 +10425,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   /** Persist the draft params for the selected bound model (hot-apply, no restart). */
   async function saveBoundModelParams(model: string) {
+    setBoundParamsSaving(true);
     try {
       const current = await invoke<ModelConfigFE>("get_model_config");
       const params: ModelRuntimeParamsFE = {};
@@ -10445,10 +10448,13 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       };
       await invoke("save_model_config", { config: next });
       setModelConfig(next);
+      setBoundParamsDirty(false);
       setBoundParamsStatus(`Saved ${model} — hot-applied, no restart needed.`);
       setTimeout(() => setBoundParamsStatus(null), 4000);
     } catch (e) {
       setBoundParamsStatus("Failed to save: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBoundParamsSaving(false);
     }
   }
 
@@ -10469,7 +10475,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       draft[field.key] = val !== undefined && val !== null ? String(val) : "";
     }
     setBoundParamsDraft(draft);
-    boundParamsDirtyRef.current = true;
+    setBoundParamsDirty(true);
     
     // Persist the reset params immediately via save_model_config
     try {
@@ -10936,7 +10942,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
         setChatFontScale(scale);
         chatFontScaleRef.current = scale;
-        document.documentElement.style.setProperty("--chat-font-scale", `${scale}%`);
+        document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(scale)));
       }
       setGeneralPrefsStatus("Saved");
     } catch (e: any) {
@@ -12904,7 +12910,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       const next = Number(e.target.value);
                       setChatFontScale(next);
                       chatFontScaleRef.current = next;
-                      document.documentElement.style.setProperty("--chat-font-scale", `${next}%`);
+                      document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(next)));
                     }}
                     onMouseUp={() => void persistGeneralPreference({ chatFontScale })}
                     onTouchEnd={() => void persistGeneralPreference({ chatFontScale })}
@@ -14797,7 +14803,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             onChange={(e) => {
                               const next = { ...boundParamsDraft, [field.key]: e.target.value };
                               setBoundParamsDraft(next);
-                              boundParamsDirtyRef.current = true;
+                              setBoundParamsDirty(true);
                             }}
                             inputMode={field.numeric ? "numeric" : "text"}
                             placeholder={field.key === "numCtx" && profileBlueprint ? String(profileBlueprint.organizerCtx) : field.key === "numPredict" && profileBlueprint ? String(profileBlueprint.numPredict) : ""}
@@ -14815,8 +14821,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       </button>
                       <button
                         className="setup-btn primary"
-                        disabled={!boundParamsDirtyRef.current}
-                        style={{ cursor: boundParamsDirtyRef.current ? "pointer" : "not-allowed" }}
+                        disabled={!boundParamsDirty || boundParamsSaving}
+                        style={{ cursor: boundParamsSaving ? "progress" : (boundParamsDirty ? "pointer" : "not-allowed") }}
                         onClick={() => void saveBoundModelParams(selectedModel)}
                       >
                         Save & Hot-Apply

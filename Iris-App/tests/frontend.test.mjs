@@ -15,6 +15,7 @@ const { patchLastLLMBubble, clearProvisionalReply, reorderTabs } = await loadTyp
 const { persistSnapshot } = await loadTypescript("../src/state/memory.ts");
 const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/voice.ts");
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
+const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -112,6 +113,19 @@ test("new replies never append to an earlier conversation turn", () => {
   assert.equal(after.length,4);
   assert.equal(after[1].text,"first reply");
   assert.equal(after[3].text,"second reply");
+});
+
+test("normalizeChatFontScale handles percentages, multipliers, and invalid inputs safely", () => {
+  assert.equal(normalizeChatFontScale(100), 1.0);
+  assert.equal(normalizeChatFontScale(125), 1.25);
+  assert.equal(normalizeChatFontScale(1), 1.0);
+  assert.equal(normalizeChatFontScale(1.2), 1.2);
+  assert.equal(normalizeChatFontScale(14), 1.0);
+  assert.equal(normalizeChatFontScale(0), 1.0);
+  assert.equal(normalizeChatFontScale(undefined), 1.0);
+  assert.equal(normalizeChatFontScale("110%"), 1.1);
+  assert.ok(normalizeChatFontScale(200) <= 1.75);
+  assert.ok(normalizeChatFontScale(50) >= 0.75);
 });
 
 function streamBytes(text) {
