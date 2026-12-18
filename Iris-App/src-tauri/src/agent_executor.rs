@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent_runtime::{excerpt, AgentAction, AgentTask, ModelBudget, StepStatus, TaskStatus};
 use crate::sidecars::active_fast_helper_model;
+use crate::agent_guards::{AgentLoopGuard, GuardVerdict, ToolCallRecord};
+use crate::ollama_tools::{build_ollama_tools_payload, parse_ollama_tool_calls, is_tools_unsupported_error};
 use serde_json::json;
 use tokio::sync::{oneshot, Notify, Semaphore};
 
@@ -1173,6 +1175,7 @@ pub(super) async fn run(
         }
         save_task(app,&task)?;
     }
+    let mut loop_guard = AgentLoopGuard::new();
     for _ in 0..budget.max_actions {
         if task.status != TaskStatus::Running {break;}
         if task.total_actions.saturating_sub(action_start)>=budget.max_actions {break;}
@@ -1277,12 +1280,44 @@ pub(super) async fn run(
         let context_feedback=format!("{}{}",if research.active() {format!("{feedback}\nResearch notebook: {}",research.notebook(budget.research.notebook_chars))} else {feedback.clone()}, if task.checklist.is_empty() {String::new()} else {format!("\n{}",task.render_checklist())});
         let messages = action_messages(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, &context_feedback, &previous_response);
         let can_stream = task.completion_ready().is_ok() && (!research.active() || research.ready());
-        let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else { next_action(&client, &task.model, messages, &budget, &control, repair_schema.take(), |delta| {
-            if can_stream {
-                displayed.push_str(delta);
-                let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+        
+        // Build the Ollama tools payload once per executor run when tool execution is enabled.
+        let ollama_tools_payload = if !tools.is_empty() {
+            build_ollama_tools_payload(&tools)
+        } else {
+            Vec::new()
+        };
+        
+        let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
+            // Try native tool_calls first, fall back to JSON-text if unsupported.
+            let mut use_native_tools = !ollama_tools_payload.is_empty();
+            let mut raw_result = next_action(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), |delta| {
+                if can_stream {
+                    displayed.push_str(delta);
+                    let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                }
+            }).await;
+            
+            // If native tools were used and we got an unsupported-tools error, retry without tools.
+            if use_native_tools {
+                if let Err(ref err) = raw_result {
+                    if is_tools_unsupported_error(400, err) {
+                        record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
+                        use_native_tools = false;
+                        // Clean retry without tools.
+                        raw_result = next_action(&client, &task.model, messages, &budget, &control, None, |delta| {
+                            if can_stream {
+                                displayed.push_str(delta);
+                                let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                            }
+                        }).await;
+                    }
+                }
             }
-        }).await };
+            
+            raw_result
+        };
+        
         let raw = match generated {
             Ok(raw) => raw,
             Err(err) => {
@@ -1292,7 +1327,28 @@ pub(super) async fn run(
             }
         };
         previous_response = raw.clone();
-        let action = match parse_model_action(&raw, &tools) {
+        
+        // Parse native tool_calls first, fall back to JSON-text.
+        let action = if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+            let tool_calls = parse_ollama_tool_calls(&msg);
+            if !tool_calls.is_empty() {
+                // Convert the first native tool call to AgentAction::Tool.
+                let call = &tool_calls[0];
+                let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+                if !content.trim().is_empty() {
+                    record_reasoning(window,event_name,&mut task,&format!("Native tool call reasoning: {}", excerpt(content, 200)));
+                }
+                Ok(AgentAction::Tool { tool: call.name.clone(), arguments: call.arguments.clone() })
+            } else {
+                // Fall back to JSON-text parsing.
+                parse_model_action(&raw, &tools)
+            }
+        } else {
+            // If we can't parse as JSON, fall back to JSON-text.
+            parse_model_action(&raw, &tools)
+        };
+        
+        let action = match action {
             Ok(action) => action,
             Err(err) => {
                 clear_provisional_answer(window, event_name, &mut displayed);
@@ -1422,6 +1478,32 @@ pub(super) async fn run(
                     task.last_message=deliver_best_effort(&client,&task,&research,&budget,&control).await.unwrap_or_else(||research.partial_answer());
                     Ok("Research budget reached; supported findings preserved.".into())
                 } else {
+                    // Build a ToolCallRecord for the guard.
+                    let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
+                    let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
+                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository");
+                    let record = ToolCallRecord {
+                        tool: tool.clone(),
+                        args_fingerprint,
+                        target_path,
+                        is_mutation,
+                        succeeded: false, // Will be updated after execution.
+                        diff_signature: None,
+                    };
+                    // Evaluate the guard BEFORE executing.
+                    match loop_guard.evaluate(&record) {
+                        GuardVerdict::Allow => {}
+                        GuardVerdict::WarnAndRedirect(hint) => {
+                            record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
+                            feedback = hint;
+                            continue;
+                        }
+                        GuardVerdict::TripBreaker(reason) => {
+                            task.status = TaskStatus::Blocked;
+                            task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                            break;
+                        }
+                    }
                     let signature = format!("{tool}:{}", arguments);
                     let count = repeated_calls.get(&signature).copied().unwrap_or(0);
                     if count >= 2 {
@@ -1479,6 +1561,32 @@ pub(super) async fn run(
                                 update_skill(app, &tool, result.ok, false)?;
                                 record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {tool} {}.",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                                 let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
+                                // Update the guard record with the actual success status.
+                                let mut record = ToolCallRecord {
+                                    tool: tool.clone(),
+                                    args_fingerprint: serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string()),
+                                    target_path: arguments.get("path").and_then(Value::as_str).map(String::from),
+                                    is_mutation: matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository"),
+                                    succeeded: result.ok,
+                                    diff_signature: None,
+                                };
+                                // If this was a successful mutation, reset stagnation.
+                                if result.ok && record.is_mutation {
+                                    loop_guard.reset_stagnation();
+                                }
+                                // Re-evaluate with the updated record to catch post-execution issues.
+                                match loop_guard.evaluate(&record) {
+                                    GuardVerdict::WarnAndRedirect(hint) => {
+                                        record_reasoning(window,event_name,&mut task,&format!("Loop guard post-execution warning: {hint}"));
+                                        feedback = hint;
+                                    }
+                                    GuardVerdict::TripBreaker(reason) => {
+                                        task.status = TaskStatus::Blocked;
+                                        task.last_message = format!("Loop guard tripped after tool execution: {reason}. Progress is saved; resume to continue.");
+                                        break;
+                                    }
+                                    GuardVerdict::Allow => {}
+                                }
                                 // The harness verifies an approved file edit itself, so a small model does not
                                 // need a separate plan/read/checkpoint cycle before it may finish.
                                 let mut readback_note = String::new();

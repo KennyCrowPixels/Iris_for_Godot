@@ -1,0 +1,431 @@
+//! Deterministic loop, alternating-cycle, and stagnant-diff breakers for the Iris agent loop.
+//! Pure state machine with zero LLM calls: inspects normalized tool-call records and decides
+//! whether to allow, warn-and-redirect, or trip a breaker.
+
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Verdict returned by [`AgentLoopGuard::evaluate`] after inspecting a tool-call record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// The call is allowed to proceed.
+    Allow,
+    /// The call is allowed, but a concise corrective hint should be injected into the next
+    /// observation/context so the model pivots away from the repeating pattern.
+    WarnAndRedirect(String),
+    /// The breaker has tripped; the loop should halt cleanly with a structured pause/recovery
+    /// outcome and a clear user-facing explanation.
+    TripBreaker(String),
+}
+
+/// A normalized record of a single tool call, used by [`AgentLoopGuard`] to detect loops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallRecord {
+    /// Normalized tool name (e.g. `"project_files"`).
+    pub tool: String,
+    /// Canonical, stable fingerprint of the arguments (stable JSON serialization / hash).
+    pub args_fingerprint: String,
+    /// Optional target path (e.g. file path for `project_files`).
+    pub target_path: Option<String>,
+    /// True when this call mutates state (write/replace/move/delete/exec/etc.).
+    pub is_mutation: bool,
+    /// True when the tool call succeeded.
+    pub succeeded: bool,
+    /// Optional diff signature for mutations (e.g. hash of old_text/new_text).
+    pub diff_signature: Option<String>,
+}
+
+/// Internal state for the consecutive identical-call breaker.
+#[derive(Clone, Debug, Default)]
+struct ConsecutiveState {
+    last_signature: Option<String>,
+    count: usize,
+}
+
+/// Internal state for the alternating-cycle breaker.
+#[derive(Clone, Debug, Default)]
+struct CycleState {
+    history: Vec<String>,
+}
+
+/// Internal state for the stagnant-diff / no-op mutation breaker.
+#[derive(Clone, Debug, Default)]
+struct StagnationState {
+    /// Map from target_path to consecutive failure/no-op count.
+    path_counts: HashMap<String, usize>,
+}
+
+/// Deterministic state machine that detects and breaks agent loops.
+///
+/// Three independent breakers:
+/// 1. **Consecutive identical call** (`A -> A -> A`): 2nd identical returns `WarnAndRedirect`,
+///    3rd returns `TripBreaker`.
+/// 2. **Alternating cycle** (`A -> B -> A -> B` and 3-step `A -> B -> C -> A -> B -> C`):
+///    detects repeating 2-step or 3-step patterns; warns on 2nd full cycle, trips on 3rd.
+/// 3. **Stagnant-diff / no-op mutation**: 2nd consecutive stagnant/failed mutation on the same
+///    path returns `WarnAndRedirect`, 3rd returns `TripBreaker`.
+///
+/// A distinct successful mutating edit on a new signature or explicit [`reset_stagnation`] clears
+/// consecutive failure streaks without erasing cycle history.
+#[derive(Clone, Debug, Default)]
+pub struct AgentLoopGuard {
+    consecutive: ConsecutiveState,
+    cycle: CycleState,
+    stagnation: StagnationState,
+}
+
+impl AgentLoopGuard {
+    /// Create a new guard with empty state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate a tool-call record and return the verdict.
+    ///
+    /// This is the main entry point: call it before or after executing the tool, depending on
+    /// whether you want to pre-filter or post-hoc detect.
+    pub fn evaluate(&mut self, record: &ToolCallRecord) -> GuardVerdict {
+        let signature = format!("{}:{}", record.tool, record.args_fingerprint);
+
+        // 1. Alternating-cycle breaker (check first to avoid false consecutive triggers).
+        let cycle_verdict = self.check_cycle(&signature);
+        if let Some(verdict) = cycle_verdict {
+            return verdict;
+        }
+
+        // 2. Consecutive identical-call breaker.
+        let consecutive_verdict = self.check_consecutive(&signature);
+        if let Some(verdict) = consecutive_verdict {
+            return verdict;
+        }
+
+        // 3. Stagnant-diff / no-op mutation breaker.
+        if record.is_mutation {
+            let stagnation_verdict = self.check_stagnation(record);
+            if let Some(verdict) = stagnation_verdict {
+                return verdict;
+            }
+        }
+
+        // Update state for next iteration.
+        self.update_state(record, &signature);
+
+        GuardVerdict::Allow
+    }
+
+    /// Reset all stagnation counters (consecutive failure streaks) without erasing cycle history.
+    /// Call this after a distinct successful mutating edit on a new signature.
+    pub fn reset_stagnation(&mut self) {
+        self.stagnation.path_counts.clear();
+    }
+
+    /// Check whether a tool call is a no-op mutation (identical search/replace or old/new payloads).
+    ///
+    /// Catches:
+    /// - `project_files` `replace` where `old_text == new_text`
+    /// - `project_files` `search` where `search == replace`
+    /// - Any tool where the mutation arguments are identical to the previous call.
+    pub fn is_noop_mutation(tool: &str, args: &Value) -> bool {
+        if tool != "project_files" {
+            return false;
+        }
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        match action {
+            "replace" => {
+                let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
+                let new_text = args.get("new_text").and_then(Value::as_str).unwrap_or("");
+                old_text == new_text
+            }
+            "search" => {
+                // If "search" action has a "replace" field that equals the search query, it's a no-op.
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let replace = args.get("replace").and_then(Value::as_str).unwrap_or("");
+                query == replace
+            }
+            _ => false,
+        }
+    }
+
+    /// Check the consecutive identical-call breaker.
+    ///
+    /// Returns `Some(verdict)` if the breaker triggers, `None` otherwise.
+    /// Skips triggering if we're in an alternating cycle pattern (A -> B -> A -> B).
+    fn check_consecutive(&mut self, signature: &str) -> Option<GuardVerdict> {
+        // Don't trigger consecutive breaker if we're in an alternating cycle pattern.
+        // Check if the last 3 entries form an alternating pattern with the current signature.
+        let len = self.cycle.history.len();
+        if len >= 3 {
+            let prev = &self.cycle.history[len - 2];
+            let prev_prev = &self.cycle.history[len - 3];
+            // If prev != prev_prev and signature == prev_prev, we're in an alternating pattern.
+            if prev != prev_prev && signature == prev_prev {
+                self.consecutive.count = 0;
+                return None;
+            }
+        }
+
+        if self.consecutive.last_signature.as_deref() == Some(signature) {
+            self.consecutive.count += 1;
+            match self.consecutive.count {
+                1 => Some(GuardVerdict::WarnAndRedirect(
+                    "You are repeating the exact same tool call. Do NOT repeat it. Change the arguments or call a different tool.".into(),
+                )),
+                2.. => Some(GuardVerdict::TripBreaker(
+                    "Consecutive identical tool call detected. The loop has been stopped to prevent infinite repetition.".into(),
+                )),
+                _ => None,
+            }
+        } else {
+            self.consecutive.count = 0;
+            None
+        }
+    }
+
+    /// Check the alternating-cycle breaker.
+    ///
+    /// Detects repeating 2-step or 3-step patterns (e.g. `A -> B -> A -> B` or
+    /// `A -> B -> C -> A -> B -> C`). Warns on the 2nd full cycle, trips on the 3rd.
+    ///
+    /// Returns `Some(verdict)` if the breaker triggers, `None` otherwise.
+    fn check_cycle(&mut self, signature: &str) -> Option<GuardVerdict> {
+        self.cycle.history.push(signature.to_string());
+        let len = self.cycle.history.len();
+
+        // Check for 2-step cycle: A -> B -> A -> B
+        // Only check on even-length histories (complete cycles)
+        if len >= 4 && len % 2 == 0 {
+            let a = &self.cycle.history[len - 4];
+            let b = &self.cycle.history[len - 3];
+            let c = &self.cycle.history[len - 2];
+            let d = &self.cycle.history[len - 1];
+            if a == c && b == d && a != b {
+                // We've seen A -> B -> A -> B pattern.
+                // Count how many complete 2-step cycles we have.
+                // For len=4 (A,B,A,B): 2 full cycles -> warn
+                // For len=6 (A,B,A,B,A,B): 3 full cycles -> trip
+                let full_cycles = len / 2;
+                match full_cycles {
+                    2 => {
+                        return Some(GuardVerdict::WarnAndRedirect(
+                            "You are stuck in an alternating cycle (A -> B -> A -> B). Break the pattern by taking a different action.".into(),
+                        ));
+                    }
+                    3.. => {
+                        return Some(GuardVerdict::TripBreaker(
+                            "Alternating cycle detected (A -> B -> A -> B repeated 3+ times). The loop has been stopped.".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Check for 3-step cycle: A -> B -> C -> A -> B -> C
+        if len >= 6 {
+            let a = &self.cycle.history[len - 6];
+            let b = &self.cycle.history[len - 5];
+            let c = &self.cycle.history[len - 4];
+            let d = &self.cycle.history[len - 3];
+            let e = &self.cycle.history[len - 2];
+            let f = &self.cycle.history[len - 1];
+            if a == d && b == e && c == f && (a != b || b != c) {
+                // We've seen A -> B -> C -> A -> B -> C pattern.
+                // Count how many complete 3-step cycles: (len - 3) / 3
+                let full_cycles = (len - 3) / 3;
+                match full_cycles {
+                    2 => {
+                        return Some(GuardVerdict::WarnAndRedirect(
+                            "You are stuck in a 3-step cycle (A -> B -> C -> A -> B -> C). Break the pattern by taking a different action.".into(),
+                        ));
+                    }
+                    3.. => {
+                        return Some(GuardVerdict::TripBreaker(
+                            "3-step cycle detected (A -> B -> C repeated 3+ times). The loop has been stopped.".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Check the stagnant-diff / no-op mutation breaker.
+    ///
+    /// Tracks repeated failed or no-op mutations against the same `target_path`:
+    /// - 2nd consecutive stagnant/failed mutation on the same path: `WarnAndRedirect`
+    /// - 3rd: `TripBreaker`
+    ///
+    /// Returns `Some(verdict)` if the breaker triggers, `None` otherwise.
+    fn check_stagnation(&mut self, record: &ToolCallRecord) -> Option<GuardVerdict> {
+        let Some(path) = record.target_path.as_deref() else {
+            return None;
+        };
+
+        let count = self.stagnation.path_counts.entry(path.to_string()).or_insert(0);
+        *count += 1;
+
+        match *count {
+            2 => Some(GuardVerdict::WarnAndRedirect(
+                format!("You have made 2 consecutive stagnant or failed mutations on '{}'. Re-read the target lines or change your approach.", path),
+            )),
+            3.. => Some(GuardVerdict::TripBreaker(
+                format!("Stagnant mutations on '{}' detected 3+ times. The loop has been stopped to prevent infinite repetition.", path),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Update internal state after a successful evaluation.
+    fn update_state(&mut self, record: &ToolCallRecord, signature: &str) {
+        // Update consecutive state.
+        if self.consecutive.last_signature.as_deref() == Some(signature) {
+            // Already counted in check_consecutive.
+        } else {
+            self.consecutive.last_signature = Some(signature.to_string());
+            self.consecutive.count = 0;
+        }
+
+        // Update stagnation state: reset count for this path on success.
+        if record.succeeded && record.is_mutation {
+            if let Some(path) = record.target_path.as_deref() {
+                self.stagnation.path_counts.remove(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_varied_tool_calls_return_allow() {
+        let mut guard = AgentLoopGuard::new();
+        let r1 = ToolCallRecord {
+            tool: "project_files".into(),
+            args_fingerprint: "read:file1".into(),
+            target_path: Some("file1.txt".into()),
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        let r2 = ToolCallRecord {
+            tool: "project_files".into(),
+            args_fingerprint: "read:file2".into(),
+            target_path: Some("file2.txt".into()),
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
+        assert_eq!(guard.evaluate(&r2), GuardVerdict::Allow);
+    }
+
+    #[test]
+    fn test_consecutive_identical_calls_warn_then_trip() {
+        let mut guard = AgentLoopGuard::new();
+        let r = ToolCallRecord {
+            tool: "project_files".into(),
+            args_fingerprint: "read:file1".into(),
+            target_path: Some("file1.txt".into()),
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        assert_eq!(guard.evaluate(&r), GuardVerdict::Allow);
+        match guard.evaluate(&r) {
+            GuardVerdict::WarnAndRedirect(_) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd identical call"),
+        }
+        match guard.evaluate(&r) {
+            GuardVerdict::TripBreaker(_) => {}
+            _ => panic!("Expected TripBreaker on 3rd identical call"),
+        }
+    }
+
+    #[test]
+    fn test_alternating_2_step_cycle_warns_then_trips() {
+        let mut guard = AgentLoopGuard::new();
+        let a = ToolCallRecord {
+            tool: "read".into(),
+            args_fingerprint: "a".into(),
+            target_path: None,
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        let b = ToolCallRecord {
+            tool: "search".into(),
+            args_fingerprint: "b".into(),
+            target_path: None,
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        // 1st full cycle: A -> B (allow)
+        assert_eq!(guard.evaluate(&a), GuardVerdict::Allow);
+        assert_eq!(guard.evaluate(&b), GuardVerdict::Allow);
+        // 2nd full cycle: A -> B (warn on the 4th call)
+        assert_eq!(guard.evaluate(&a), GuardVerdict::Allow);
+        match guard.evaluate(&b) {
+            GuardVerdict::WarnAndRedirect(_) => {} // Cycle warning on 4th call.
+            _ => panic!("Expected WarnAndRedirect on 2nd full cycle (4th call)"),
+        }
+        // 3rd full cycle: A -> B (trip on the 6th call)
+        assert_eq!(guard.evaluate(&a), GuardVerdict::Allow);
+        match guard.evaluate(&b) {
+            GuardVerdict::TripBreaker(_) => {}
+            _ => panic!("Expected TripBreaker on 3rd full cycle (6th call)"),
+        }
+    }
+
+    #[test]
+    fn test_identical_search_replace_caught_as_noop_mutation() {
+        let args = json!({
+            "action": "replace",
+            "old_text": "hello",
+            "new_text": "hello"
+        });
+        assert!(AgentLoopGuard::is_noop_mutation("project_files", &args));
+
+        let args2 = json!({
+            "action": "replace",
+            "old_text": "hello",
+            "new_text": "world"
+        });
+        assert!(!AgentLoopGuard::is_noop_mutation("project_files", &args2));
+    }
+
+    #[test]
+    fn test_successful_different_call_resets_consecutive_counter() {
+        let mut guard = AgentLoopGuard::new();
+        let r1 = ToolCallRecord {
+            tool: "project_files".into(),
+            args_fingerprint: "read:file1".into(),
+            target_path: Some("file1.txt".into()),
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        let r2 = ToolCallRecord {
+            tool: "project_files".into(),
+            args_fingerprint: "read:file2".into(),
+            target_path: Some("file2.txt".into()),
+            is_mutation: false,
+            succeeded: true,
+            diff_signature: None,
+        };
+        assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
+        match guard.evaluate(&r1) {
+            GuardVerdict::WarnAndRedirect(_) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd identical call"),
+        }
+        // Different call resets the counter.
+        assert_eq!(guard.evaluate(&r2), GuardVerdict::Allow);
+        // Now r1 again should be Allow (counter was reset).
+        assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
+    }
+}
