@@ -927,7 +927,7 @@ pub(super) async fn compile_agent_context_with_flags(
       // 4th layer: enabled linked repos' curated "repo" Dataweb notes.
       let repo_ids = enabled_repo_ids_for_project(app_handle, project_id.map(|s| s.as_str()));
 
-      match qdrant_memory::recall_memories_with_repos(
+      match qdrant_memory::recall_memories(
         app_handle,
         &payload.input_text,
         include_general,

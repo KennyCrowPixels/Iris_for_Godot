@@ -6,25 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::time::Duration;
-use tauri::Manager;
 
 /// Dedicated collection name for Dataweb (distinct from `iris_codebase`).
 const DATAWEB_COLLECTION: &str = "iris_dataweb";
 
-/// Deterministic point ID using FNV-1a hash for idempotent upserts.
+/// Deterministic point ID using a stable hash for idempotent upserts.
 /// The optional `repo_id` keeps "repo" layer points isolated per repository.
-pub fn deterministic_point_id(
-    layer: &str,
-    project_id: Option<&str>,
-    tab_id: Option<u64>,
-    content: &str,
-) -> u64 {
-    deterministic_point_id_for_repo(layer, project_id, tab_id, None, content)
-}
-
-/// Deterministic point ID with an explicit repo scope for the 4th "repo" layer.
 pub fn deterministic_point_id_for_repo(
     layer: &str,
     project_id: Option<&str>,
@@ -50,17 +38,9 @@ pub fn deterministic_point_id_for_repo(
 }
 
 /// Build Qdrant filter for enabled layers (4-layer: general, project, repo, chat).
+/// The repo layer is scoped to the given enabled repo ids (keyword payload index `repo_id`);
+/// an empty `repo_ids` slice yields the legacy 3-clause filter.
 pub fn build_layer_filter(
-    include_general: bool,
-    project_id: Option<&str>,
-    tab_id: Option<u64>,
-) -> Value {
-    build_layer_filter_with_repos(include_general, project_id, tab_id, &[])
-}
-
-/// Build Qdrant filter for enabled layers, including the 4th "repo" layer scoped
-/// to the given enabled repo ids (keyword payload index `repo_id`).
-pub fn build_layer_filter_with_repos(
     include_general: bool,
     project_id: Option<&str>,
     tab_id: Option<u64>,
@@ -368,20 +348,9 @@ pub struct QdrantMemoryHit {
 
 /// Recall memories from Qdrant across enabled layers (General, Project, Repo, Chat).
 /// Hits are ordered by layer priority [Chat] > [Project] > [Repo] > [General] and
-/// capped cleanly at `limit` so agent context stays lean.
+/// capped cleanly at `limit` so agent context stays lean. An empty `repo_ids`
+/// slice skips the repo layer entirely.
 pub async fn recall_memories(
-    app: &tauri::AppHandle,
-    query: &str,
-    include_general: bool,
-    project_id: Option<&str>,
-    tab_id: Option<u64>,
-    limit: usize,
-) -> Result<Vec<QdrantMemoryHit>, String> {
-    recall_memories_with_repos(app, query, include_general, project_id, tab_id, &[], limit).await
-}
-
-/// Recall memories with an explicit set of enabled repo ids for the "repo" layer.
-pub async fn recall_memories_with_repos(
     app: &tauri::AppHandle,
     query: &str,
     include_general: bool,
@@ -400,7 +369,7 @@ pub async fn recall_memories_with_repos(
     let query_embedding = embed_text(&sidecars.embedder, query).await?;
 
     // Build filter (4 layers)
-    let filter = build_layer_filter_with_repos(include_general, project_id, tab_id, repo_ids);
+    let filter = build_layer_filter(include_general, project_id, tab_id, repo_ids);
 
     // Search
     let client = reqwest::Client::builder()
@@ -841,28 +810,28 @@ mod tests {
 
     #[test]
     fn test_deterministic_point_id_stable() {
-        let id1 = deterministic_point_id("general", None, None, "test content");
-        let id2 = deterministic_point_id("general", None, None, "test content");
+        let id1 = deterministic_point_id_for_repo("general", None, None, None, "test content");
+        let id2 = deterministic_point_id_for_repo("general", None, None, None, "test content");
         assert_eq!(id1, id2);
     }
 
     #[test]
     fn test_deterministic_point_id_differs_by_layer() {
-        let id1 = deterministic_point_id("general", None, None, "test");
-        let id2 = deterministic_point_id("project", None, None, "test");
+        let id1 = deterministic_point_id_for_repo("general", None, None, None, "test");
+        let id2 = deterministic_point_id_for_repo("project", None, None, None, "test");
         assert_ne!(id1, id2);
     }
 
     #[test]
     fn test_deterministic_point_id_differs_by_content() {
-        let id1 = deterministic_point_id("general", None, None, "content A");
-        let id2 = deterministic_point_id("general", None, None, "content B");
+        let id1 = deterministic_point_id_for_repo("general", None, None, None, "content A");
+        let id2 = deterministic_point_id_for_repo("general", None, None, None, "content B");
         assert_ne!(id1, id2);
     }
 
     #[test]
     fn test_build_layer_filter_general_only() {
-        let filter = build_layer_filter(true, None, None);
+        let filter = build_layer_filter(true, None, None, &[]);
         assert!(filter.get("should").is_some());
         let should = filter["should"].as_array().unwrap();
         assert_eq!(should.len(), 1);
@@ -872,7 +841,7 @@ mod tests {
 
     #[test]
     fn test_build_layer_filter_general_project() {
-        let filter = build_layer_filter(true, Some("proj123"), None);
+        let filter = build_layer_filter(true, Some("proj123"), None, &[]);
         let should = filter["should"].as_array().unwrap();
         assert_eq!(should.len(), 2);
         // First clause: general
@@ -883,7 +852,7 @@ mod tests {
 
     #[test]
     fn test_build_layer_filter_general_project_chat() {
-        let filter = build_layer_filter(true, Some("proj123"), Some(42));
+        let filter = build_layer_filter(true, Some("proj123"), Some(42), &[]);
         let should = filter["should"].as_array().unwrap();
         assert_eq!(should.len(), 3);
         // Third clause: chat with all
@@ -893,7 +862,7 @@ mod tests {
     #[test]
     fn test_build_layer_filter_with_repo_layer() {
         let repo_ids = vec!["repo-a".to_string(), "repo-b".to_string()];
-        let filter = build_layer_filter_with_repos(true, Some("proj123"), Some(42), &repo_ids);
+        let filter = build_layer_filter(true, Some("proj123"), Some(42), &repo_ids);
         let should = filter["should"].as_array().unwrap();
         assert_eq!(should.len(), 4, "general + project + repo + chat clauses");
         // Repo clause: layer=repo AND repo_id any-match
@@ -904,7 +873,7 @@ mod tests {
         // Chat clause still present after repo
         assert_eq!(should[3]["all"][0]["match"]["value"], "chat");
         // Empty repo list produces the legacy 3-clause filter.
-        let legacy = build_layer_filter_with_repos(true, Some("proj123"), Some(42), &[]);
+        let legacy = build_layer_filter(true, Some("proj123"), Some(42), &[]);
         assert_eq!(legacy["should"].as_array().unwrap().len(), 3);
     }
 

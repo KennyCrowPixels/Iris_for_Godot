@@ -3353,6 +3353,8 @@ function App() {
   const [repoTreeExpanded, setRepoTreeExpanded] = useState<Record<string, boolean>>({});
   const [repoAutoSelectingId, setRepoAutoSelectingId] = useState<string | null>(null);
   const [repoAutoStatus, setRepoAutoStatus] = useState<Record<string, string>>({});
+  const [repoActionStatus, setRepoActionStatus] = useState<Record<string, string>>({});
+  const [repoActionBusy, setRepoActionBusy] = useState<Record<string, boolean>>({});
   const [codebaseIndexStatus, setCodebaseIndexStatus] = useState<Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }>>({});
   const [codebaseIndexBusy, setCodebaseIndexBusy] = useState<Record<string, boolean>>({});
   const [codebaseIndexError, setCodebaseIndexError] = useState<Record<string, string>>({});
@@ -13194,13 +13196,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       setUserPersonaPrompt(String(user || ""));
                       setUserPersonaSavedPrompt(String(user || ""));
                       setUserPersonaDirty(false);
+                      setUserPersonaActive(String(user || "").trim().length > 0);
                     } catch (e: any) {
-                      alert("Failed to reload user persona prompt: " + (e?.message || e));
+                      setGeneralPrefsStatus("Failed to reload user persona prompt: " + (e?.message || e));
                     }
                   }}
                 >
                   Reload
                 </button>
+                {userPersonaActive && (
+                  <span style={{ fontSize: 11, color: "#6fbf73" }}>Active in live agent turns</span>
+                )}
               </div>
             </div>
           )}
@@ -13344,6 +13350,73 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <div style={{ fontSize: 12, color: "#8fb2ff", marginBottom: 8 }}>{repoAutoStatus[repo.id]}</div>
                     )}
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                      <button
+                        className="setup-btn"
+                        onClick={async () => {
+                          try {
+                            await invoke("open_repo_dataweb", { repoId: repo.id });
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Open Dataweb failed: ${String(err)}` }));
+                          }
+                        }}
+                      >
+                        Open Repo Dataweb
+                      </button>
+                      <button
+                        className={`setup-btn${repo.datawebEnabled !== false ? " primary" : ""}`}
+                        onClick={async () => {
+                          const next = repo.datawebEnabled === false;
+                          const updated: RepoProjectStore = {
+                            ...repoStore,
+                            repos: repoStore.repos.map((r) => r.id === repo.id ? { ...r, datawebEnabled: next } : r),
+                          };
+                          await persistRepoStore(updated);
+                        }}
+                      >
+                        Dataweb {repo.datawebEnabled !== false ? "ON" : "OFF"}
+                      </button>
+                      <button
+                        className="setup-btn"
+                        disabled={!!repoActionBusy[repo.id]}
+                        onClick={async () => {
+                          setRepoActionBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setRepoActionStatus((prev) => ({ ...prev, [repo.id]: "Updating from remote..." }));
+                          try {
+                            const result = await invoke<string>("update_repo_from_remote", { repoPath: repo.path });
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: result }));
+                            await handleRefreshRepo(repo.id);
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Update failed: ${String(err)}` }));
+                          } finally {
+                            setRepoActionBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        Update from Remote
+                      </button>
+                      <button
+                        className="setup-btn"
+                        disabled={!!repoActionBusy[repo.id]}
+                        onClick={async () => {
+                          setRepoActionBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setRepoActionStatus((prev) => ({ ...prev, [repo.id]: "Installing dependencies..." }));
+                          try {
+                            const result = await invoke<string>("install_repo_dependencies");
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: result }));
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Install failed: ${String(err)}` }));
+                          } finally {
+                            setRepoActionBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        Install Dependencies
+                      </button>
+                      {!!repoActionStatus[repo.id] && (
+                        <div style={{ width: "100%", fontSize: 12, color: repoActionStatus[repo.id].startsWith("Update failed") || repoActionStatus[repo.id].startsWith("Install failed") || repoActionStatus[repo.id].startsWith("Open Dataweb failed") ? "#e08a8a" : "#6fbf73" }}>
+                          {repoActionStatus[repo.id]}
+                        </div>
+                      )}
                       <span style={{ fontSize: 11, color: codebaseIndexStatus[repo.id]?.connected ? "#6fbf73" : "#c98a4b", border: "1px solid var(--app-border)", borderRadius: 999, padding: "2px 8px" }}>
                         {codebaseIndexStatus[repo.id] ? `${codebaseIndexStatus[repo.id].repoChunks} chunks` : "index: unknown"}
                       </span>

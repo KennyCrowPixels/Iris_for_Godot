@@ -1800,7 +1800,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .chat-history:focus-visible { outline: 1px solid var(--app-border); outline-offset: -1px; }
 .chat-jump-latest { position: absolute; right: 24px; bottom: 16px; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid var(--app-border); background: var(--app-accent); color: var(--app-accent-ink); box-shadow: var(--app-shadow); z-index: 2; }
 .bubble-meta button { display: inline-grid; place-items: center; width: 26px; height: 24px; padding: 0; user-select: none; }
-.bubble { font-size: 14px; line-height: 1.75; border-radius: 8px; overflow-wrap: anywhere; max-width: 100%; color: var(--app-text); }
+.bubble { font-size: calc(14px * var(--chat-font-scale, 100%) / 100%); line-height: 1.75; border-radius: 8px; overflow-wrap: anywhere; max-width: 100%; color: var(--app-text); }
 .bubble.user { background: var(--app-user-bubble); border: 1px solid var(--app-border); box-shadow: inset 0 1px rgba(255,255,255,0.025); }
 .bubble.llm { background: var(--app-surface); border: 1px solid var(--app-border); box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
 .bubble strong, .bubble.llm strong, .chat-root.light-theme .bubble strong { color: var(--app-text); font-weight: 700; }
