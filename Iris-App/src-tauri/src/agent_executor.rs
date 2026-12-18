@@ -1016,10 +1016,11 @@ pub(super) fn message_reasoning_log(app: &tauri::AppHandle, tab_id: u32, reply: 
         let (number, tail) = rest.split_once(':')?;
         let tail = tail.trim();
         // Parse "tool_name returned a result..." or "tool_name did not return usable evidence..."
-        let (tool, status, detail) = if let Some((name, remainder)) = tail.split_once(" returned a result") {
+        let (tool, status, detail) = if let Some((name, _remainder)) = tail.split_once(" returned a result") {
             (name.trim().to_string(), "ok".to_string(), String::new())
         } else if let Some((name, remainder)) = tail.split_once(" did not return usable evidence") {
-            let detail = remainder.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
+            // The recorder appends ". The tool reported an error: <detail>" after the status phrase.
+            let detail = remainder.split_once("The tool reported an error: ").map(|(_, detail)| detail).unwrap_or("").trim().to_string();
             (name.trim().to_string(), "err".to_string(), detail)
         } else {
             return None;
@@ -1740,7 +1741,7 @@ pub(super) async fn run(
                                     let repo = arguments.get("repo_id").and_then(Value::as_str).unwrap_or("project").to_string();
                                     let path = arguments.get("path").and_then(Value::as_str).unwrap_or("").to_string();
                                     let read_args = json!({"action":"read","repo_id":repo,"path":path,"start_line":1,"end_line":300});
-                                    if let Ok(readback) = agent_tools::execute(app, window, event_name, &control, &task, "project_files", &read_args, request.read_only).await {
+                                    if let Ok(readback) = agent_tools::execute(app, window, event_name, &control, &task, "project_files", &read_args, request.read_only, true).await {
                                         let content = readback.value.get("content").and_then(Value::as_str).unwrap_or("").to_string();
                                         let expected = arguments.get("new_text").or_else(|| arguments.get("content")).and_then(Value::as_str).unwrap_or("");
                                         let confirmed = readback.ok && expected.lines().map(str::trim).filter(|line| !line.is_empty()).all(|line| content.contains(line));
@@ -2043,7 +2044,7 @@ mod tests {
         task.review("Sources inspected; another source is needed.").unwrap();
         assert!(!task_review_required(&task,&budget));
         assert!(matches!(pending,AgentAction::Tool{tool,..} if tool=="read_web_page"));
-        assert!(task.completion_ready().is_err());
+        assert!(task.completion_ready(false).is_err());
     }
 
     #[test]
@@ -2056,15 +2057,15 @@ mod tests {
         let mut resumed=resumed_task(Some(&task),None,"model").unwrap();
         assert!(task_review_required(&resumed,&budget));
         resumed.review("Read evidence; checkpoint remains.").unwrap();
-        assert!(resumed.completion_ready().is_err());
+        assert!(resumed.completion_ready(false).is_err());
         resumed.checkpoint(1,"Result verified",&[1]).unwrap();
         resumed.observe("read",true,true,false,"Final readback");
         assert!(task_review_required(&resumed,&budget));
         resumed.review("Completed result matches the acceptance criterion.").unwrap();
-        assert!(resumed.completion_ready().is_ok());
+        assert!(resumed.completion_ready(false).is_ok());
         resumed.observe("write",true,false,true,"Changed the result again");
         resumed.review("A new write still needs readback.").unwrap();
-        assert!(resumed.completion_ready().is_err());
+        assert!(resumed.completion_ready(false).is_err());
     }
 
     #[test]
@@ -2419,7 +2420,7 @@ mod tests {
     #[test]
     fn tier1_fast_path_skips_planning_and_review_gates() {
         // Tier 1: single concrete tool request skips mandatory multi-step plan/review.
-        let classification = trudge_runner::classify_prompt("create a new scene called test");
+        let classification = trudge_runner::classify_prompt("read the project files and list the scenes");
         assert_eq!(classification.tier, trudge_runner::PromptTier::Tier1);
         let tier1_fast = classification.tier == trudge_runner::PromptTier::Tier1;
         assert!(tier1_fast);
@@ -2435,7 +2436,7 @@ mod tests {
     #[test]
     fn tier2_tier3_retain_full_planning_gates() {
         // Tier 2/3: multi-step tasks retain full planning and review.
-        let classification = trudge_runner::classify_prompt("first create a scene, then add a script, then test it");
+        let classification = trudge_runner::classify_prompt("first list the scenes, then read the scripts");
         assert_eq!(classification.tier, trudge_runner::PromptTier::Tier2);
         let tier1_fast = classification.tier == trudge_runner::PromptTier::Tier1;
         assert!(!tier1_fast);
@@ -2463,7 +2464,8 @@ mod tests {
             let (tool, status, detail) = if let Some((name, _)) = tail.split_once(" returned a result") {
                 (name.trim().to_string(), "ok".to_string(), String::new())
             } else if let Some((name, remainder)) = tail.split_once(" did not return usable evidence") {
-                let detail = remainder.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
+                // The recorder appends ". The tool reported an error: <detail>" after the status phrase.
+                let detail = remainder.split_once("The tool reported an error: ").map(|(_, detail)| detail).unwrap_or("").trim().to_string();
                 (name.trim().to_string(), "err".to_string(), detail)
             } else {
                 return None;

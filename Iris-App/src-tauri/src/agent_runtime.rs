@@ -561,7 +561,7 @@ mod tests {
         let mut state = task();
         state.plan(vec![step()], None).unwrap();
         assert!(state.plan(vec![step()], None).is_err());
-        assert!(state.finish("Done").is_err());
+        assert!(state.finish("Done", false).is_err());
     }
 
     #[test]
@@ -574,9 +574,9 @@ mod tests {
         assert!(state.checkpoint(1, "Done", &[evidence]).is_err());
         state.checkpoint(2, "Enumerated all pages", &[evidence]).unwrap();
         state.checkpoint(1, "Verified six scenes", &[evidence]).unwrap();
-        assert!(state.finish("Six scenes").is_err());
+        assert!(state.finish("Six scenes", false).is_err());
         state.review("Goal met; inventory covered all pages").unwrap();
-        state.finish("Six scenes").unwrap();
+        state.finish("Six scenes", false).unwrap();
     }
 
     #[test]
@@ -604,7 +604,7 @@ mod tests {
     fn failed_mutation_also_requires_readback() {
         let mut state = task();
         state.observe("write", false, false, true, "transport lost; outcome unknown");
-        assert!(state.finish("Everything worked").is_err());
+        assert!(state.finish("Everything worked", false).is_err());
     }
 
     #[test]
@@ -630,14 +630,14 @@ mod tests {
 
     #[test]
     fn simple_answers_do_not_require_a_plan() {
-        task().finish("Hello").unwrap();
+        task().finish("Hello", false).unwrap();
     }
 
     #[test]
     fn reasoning_only_plans_finish_with_the_answer_without_external_checkpoints() {
         let mut state = task();
         state.plan(vec![PlanItem { title:"Draft a scene".into(), acceptance:"A playable opening".into(), requires_evidence:false }],None).unwrap();
-        state.finish("The observatory lights up. What do you do?").unwrap();
+        state.finish("The observatory lights up. What do you do?", false).unwrap();
         assert_eq!(state.status,TaskStatus::Completed);
         assert_eq!(state.steps[0].status,StepStatus::Complete);
     }
@@ -647,7 +647,7 @@ mod tests {
         for response in ["I'm Iris, your local AI assistant.", "The tavern door opens. What do you do?", r#"{"character":"wizard"}"#] {
             let AgentAction::Finish { message } = AgentAction::from_response(response).unwrap() else { panic!("Expected a conversational reply"); };
             let mut state = task();
-            state.finish(&message).unwrap();
+            state.finish(&message, false).unwrap();
             assert_eq!(state.status, TaskStatus::Completed);
             assert_eq!(state.last_message, response);
             assert!(state.steps.is_empty());

@@ -855,10 +855,10 @@ mod tests {
             ("call_project_tool",json!({"effect":"read"})),
             ("ssh_action",json!({"action":"list"})),
             ("desktop_action",json!({"action":"list"})),
-        ] { assert!(!requires_plan(tool,&args),"{tool}"); }
-        assert!(requires_plan("project_files",&json!({"action":"write"})));
-        assert!(requires_plan("call_project_tool",&json!({"effect":"write"})));
-        assert!(requires_plan("ssh_action",&json!({"action":"exec"})));
+        ] { assert!(!requires_plan(tool,&args,false),"{tool}"); }
+        assert!(requires_plan("project_files",&json!({"action":"write"}),false));
+        assert!(requires_plan("call_project_tool",&json!({"effect":"write"}),false));
+        assert!(requires_plan("ssh_action",&json!({"action":"exec"}),false));
     }
 
     #[test]
@@ -895,7 +895,7 @@ mod tests {
         assert!(validator.is_valid(&serde_json::json!({"query":"player jump","limit":5,"repo_id":"repo-a"})));
         assert!(!validator.is_valid(&serde_json::json!({})), "missing query must be rejected");
         assert!(!validator.is_valid(&serde_json::json!({"query":"x","invented":true})), "unknown extra fields must be rejected");
-        assert!(!requires_plan("codebase_search",&serde_json::json!({"query":"player jump"})));
+        assert!(!requires_plan("codebase_search",&serde_json::json!({"query":"player jump"}),false));
     }
 
     #[test]
