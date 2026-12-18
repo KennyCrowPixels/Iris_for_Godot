@@ -65,7 +65,7 @@ fn resolve_base_url(app: &tauri::AppHandle, base_url: Option<String>) -> String 
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| crate::commands::ollama_base_url(app));
-    raw.trim_end_matches('/').to_string()
+    normalize_base_url(&raw)
 }
 
 /// List models installed on the user's Ollama instance.

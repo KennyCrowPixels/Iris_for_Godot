@@ -140,6 +140,7 @@ fn main() {
                     commands::record_research_feedback,
                     commands::clear_research_learning,
                     commands::get_agent_proficiency,
+                    commands::get_agent_telemetry,
                     commands::controller_server::get_controller_status,
                     commands::controller_server::start_controller_server,
                     commands::controller_server::stop_controller_server,

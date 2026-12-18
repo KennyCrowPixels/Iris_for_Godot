@@ -720,6 +720,7 @@ async fn chat_once(
         "options": {"num_ctx": budget.context_tokens, "num_predict": budget.output_tokens, "temperature": temperature, "repeat_penalty": 1.1}
     });
     if let Some(schema) = schema { request["format"] = schema; }
+    let wall_start = std::time::Instant::now();
     let mut response = tokio::select! {
         _ = control.cancelled() => return Err("Cancelled".into()),
         response = client.post(format!("{OLLAMA_BASE}/api/chat")).json(&request).send() => response.map_err(|err| format!("Model request failed: {err}"))?,

@@ -33,6 +33,9 @@ use crate::qdrant_memory;
 #[path = "agent_executor.rs"]
 mod agent_executor;
 
+#[path = "agent_telemetry.rs"]
+pub mod agent_telemetry;
+
 #[path = "controller_server.rs"]
 pub mod controller_server;
 
@@ -2534,6 +2537,12 @@ pub fn get_agent_task(app: tauri::AppHandle, tab_id: u32) -> Result<Option<crate
 #[tauri::command]
 pub fn get_agent_proficiency(app: tauri::AppHandle) -> Value { agent_executor::skill_report(&app) }
 
+/// Real telemetry summary for the Agent Stats tab: recent inference samples
+/// (tok/s, prefill/generation counts), tool timings and sidecar probe latency.
+/// Metrics that were not reported are absent (the UI renders `—` / `pending`).
+#[tauri::command]
+pub fn get_agent_telemetry(app: tauri::AppHandle) -> Value { agent_telemetry::load(&app) }
+
 #[tauri::command]
 pub fn record_research_feedback(app: tauri::AppHandle, task_id: String, helpful: bool, note: Option<String>) -> Result<(), String> {
   agent_executor::research_feedback(&app,&task_id,helpful,note.as_deref().unwrap_or(""))
@@ -3466,7 +3475,7 @@ fn auto_select_thinking_profile(
 
 // ========== helpers ==========
 
-fn memory_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(super) fn memory_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     // Use Tauri 2.0's built-in path resolver
     let base = app
         .path()
@@ -4061,7 +4070,7 @@ fn atomic_write_text(path: &PathBuf, content: &str) -> Result<(), String> {
 }
 
 
-fn atomic_write_json(path: &PathBuf, json: &str) -> Result<(), String> {
+pub(super) fn atomic_write_json(path: &PathBuf, json: &str) -> Result<(), String> {
     atomic_write_text(path, json)
 }
 
