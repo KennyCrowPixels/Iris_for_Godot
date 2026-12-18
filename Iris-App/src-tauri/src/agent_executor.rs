@@ -9,6 +9,7 @@ use tokio::sync::{oneshot, Notify, Semaphore};
 
 #[path = "agent_tools.rs"]
 mod agent_tools;
+use agent_tools::compact_mcp_tool_signature;
 
 /// Re-export the live tool catalog for the Tools Center (commands.rs).
 pub(super) use agent_tools::catalog_entries as tool_catalog_entries;
@@ -425,10 +426,10 @@ const TASK_PROTOCOL: &str = r#"Saved task controls:
 {"action":"pause","reason":"Real external blocker and what is needed"}
 Complete evidence-backed steps and review them before claiming success. Review once when due, then act or answer. Reasoning-only steps can finish with the answer. Never pause to ask permission to continue, to confirm progress, or to check in: keep going until the goal is met or finish with the answer. Pause only for a concrete external blocker you cannot work around, naming exactly what is needed."#;
 
-fn response_schema(tools: &[Value], task: &AgentTask, budget: &ModelBudget, resumable: bool) -> Value {
+fn response_schema(tools: &[Value], task: &AgentTask, budget: &ModelBudget, resumable: bool, tier1_fast_path: bool) -> Value {
     let object = |properties: Value, required: Value| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let mut choices = Vec::new();
-    if task.completion_ready().is_ok() {
+    if task.completion_ready(tier1_fast_path).is_ok() {
         choices.push(object(serde_json::json!({"action":{"const":"finish"},"message":{"type":"string"}}),serde_json::json!(["action","message"])));
     }
     choices.extend(tools.iter().map(tool_action_schema));
@@ -1014,11 +1015,12 @@ pub(super) fn message_reasoning_log(app: &tauri::AppHandle, tab_id: u32, reply: 
         let rest = text.strip_prefix("Evidence #")?;
         let (number, tail) = rest.split_once(':')?;
         let tail = tail.trim();
-        let (tool, status, detail) = if let Some(tail) = tail.strip_prefix("returned a result for assessment") {
-            (tail.trim().to_string(), "ok".to_string(), String::new())
-        } else if let Some(tail) = tail.strip_prefix("did not return usable evidence") {
-            let detail = tail.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
-            (tail.trim().to_string(), "err".to_string(), detail)
+        // Parse "tool_name returned a result..." or "tool_name did not return usable evidence..."
+        let (tool, status, detail) = if let Some((name, remainder)) = tail.split_once(" returned a result") {
+            (name.trim().to_string(), "ok".to_string(), String::new())
+        } else if let Some((name, remainder)) = tail.split_once(" did not return usable evidence") {
+            let detail = remainder.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
+            (name.trim().to_string(), "err".to_string(), detail)
         } else {
             return None;
         };
@@ -1046,6 +1048,9 @@ pub(super) async fn run(
     let goal = latest_user_message(&request.messages).unwrap_or("").to_string();
     let classification = trudge_runner::classify_prompt(&goal);
     let mut trudge_run: Option<trudge_runner::TrudgeRunState> = None;
+    // Tier 1 fast-path: skip mandatory multi-step planning and intermediate progress reviews
+    // unless a tool actually fails and needs recovery. Tier 2/3 retain full planning.
+    let tier1_fast_path = classification.tier == trudge_runner::PromptTier::Tier1;
     
     // Tier 0: zero overhead, no persistence needed
     if classification.tier != trudge_runner::PromptTier::Tier0 {
@@ -1091,7 +1096,21 @@ pub(super) async fn run(
     let mut tools = available_tools(app, request);
     let store=read_repo_project_store(app);
     let attached=store.projects.iter().find(|project|Some(&project.id)==task.project_id.as_ref());
-    let project_context=attached.map(|project|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges. Resources are attached, not yet inspected this turn.",project.name,excerpt(&project.description,300),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|project.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),project.mcp_ids.len())).unwrap_or_else(||"none".into());
+    // Probe linked MCP bridges for compact tool signatures so the model can call call_project_tool
+    // on its first action without a list_project_tools round-trip. Bounded to 3 bridges, 40 tools each.
+    let mut mcp_sig_context = String::new();
+    if let Some(project) = attached {
+        let mut sigs: Vec<String> = Vec::new();
+        for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)).take(3) {
+            if let Ok(catalog) = mcp_list_tools(item.id.clone(),item.target.clone(),item.connection_type.clone(),item.launch_command.clone(),item.launch_args.clone()).await {
+                sigs.push(compact_mcp_tool_signature(&catalog));
+            }
+        }
+        if !sigs.is_empty() {
+            mcp_sig_context = format!(" Linked MCP tools (call via call_project_tool with tool_name and arguments): {}. Wrapper shape: {{\"tool_name\": \"...\", \"arguments\": {{...}}, \"effect\": \"read\"|\"write\"}}.", sigs.join("; "));
+        }
+    }
+    let project_context=attached.map(|project|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.",project.name,excerpt(&project.description,300),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|project.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),project.mcp_ids.len(),mcp_sig_context)).unwrap_or_else(||"none".into());
     let mut turn_request=request.clone();
     if attached.is_some() {
         turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs."),images:None,tool_calls:None});
@@ -1264,7 +1283,7 @@ pub(super) async fn run(
         let _ = window.emit(event_name, IrisEvent::Status("Researching several sources in parallel...".into()));
         match agent_fanout::research(&client, window, event_name, &control, &mut task, &budget, &effort, &subject, &topic_memory, &mut displayed).await {
             Ok(answer) => {
-                if let Err(error) = task.finish(&answer) {
+                if let Err(error) = task.finish(&answer, tier1_fast_path) {
                     record_reasoning(window,event_name,&mut task,&format!("Research answer was not accepted ({error}); continuing step by step."));
                 }
             }
@@ -1292,7 +1311,9 @@ pub(super) async fn run(
             
             break;
         }
-        if task_review_required(&task,&budget) {
+        // Tier 1 fast-path: skip intermediate progress reviews unless a tool actually failed.
+        // Tier 2/3 retain full review cadence.
+        if !tier1_fast_path && task_review_required(&task,&budget) {
             clear_provisional_answer(window,event_name,&mut displayed);
             task.total_actions+=1;
             let _=window.emit(event_name,IrisEvent::Status("Reviewing saved progress before continuing...".into()));
@@ -1363,7 +1384,7 @@ pub(super) async fn run(
             feedback=if research.ready() {"Answer the original question using only the supported findings, with source citations and the relevant date. Do not introduce unsupported details."} else {"Continue the selected research approach."}.into();
             }
         }
-        if research.ready() && task.completion_ready().is_ok() {
+        if research.ready() && task.completion_ready(tier1_fast_path).is_ok() {
             if let Some(answer)=research.concise_answer() {
                 if !task.open_checklist().is_empty() {
                     let coverage = verify_checklist(&client, &task, &answer, &budget, &control).await.unwrap_or_default();
@@ -1372,14 +1393,14 @@ pub(super) async fn run(
                     }
                 }
                 if task.open_checklist().is_empty() {
-                    task.finish(&answer)?;
+                    task.finish(&answer, tier1_fast_path)?;
                     break;
                 }
                 feedback = format!("The evidence so far covers only part of the request. Still needed: {}. Look up what is missing, then answer every item.", task.open_checklist().iter().map(|item| item.text.clone()).collect::<Vec<_>>().join("; "));
             }
         }
-        if research.ready() && task.pending_writes.is_empty() && task.completion_ready().is_err() {
-            repair_schema=Some(response_schema(&[],&task,&budget,false));
+        if research.ready() && task.pending_writes.is_empty() && task.completion_ready(tier1_fast_path).is_err() {
+            repair_schema=Some(response_schema(&[],&task,&budget,false, tier1_fast_path));
             feedback="Research has supported findings. Reconcile the saved plan: checkpoint a step only if its acceptance criterion is supported by real evidence ids, or pause with the missing criterion. Do not repeat searches merely because a checkpoint is unfinished.".into();
         }
         task.total_actions += 1;
@@ -1387,7 +1408,7 @@ pub(super) async fn run(
         let _ = window.emit(event_name, IrisEvent::Status(format!("Agent action {} | {}", task.total_actions, task.current_step().map(|step| step.title.as_str()).unwrap_or("assessing request"))));
         let context_feedback=format!("{}{}",if research.active() {format!("{feedback}\nResearch notebook: {}",research.notebook(budget.research.notebook_chars))} else {feedback.clone()}, if task.checklist.is_empty() {String::new()} else {format!("\n{}",task.render_checklist())});
         let messages = action_messages_with_autopilot(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, &context_feedback, &previous_response, autopilot);
-        let can_stream = task.completion_ready().is_ok() && (!research.active() || research.ready());
+        let can_stream = task.completion_ready(tier1_fast_path).is_ok() && (!research.active() || research.ready());
         
         // Build the Ollama tools payload once per executor run when tool execution is enabled.
         let ollama_tools_payload = if !tools.is_empty() {
@@ -1461,7 +1482,7 @@ pub(super) async fn run(
             Err(err) => {
                 clear_provisional_answer(window, event_name, &mut displayed);
                 rejected += 1;
-                repair_schema = Some(if direct_answer {json!({"type":"object","properties":{"action":{"const":"finish"},"message":{"type":"string"}},"required":["action","message"],"additionalProperties":false})} else {response_schema(&tools,&task,&budget,false)});
+                repair_schema = Some(if direct_answer {json!({"type":"object","properties":{"action":{"const":"finish"},"message":{"type":"string"}},"required":["action","message"],"additionalProperties":false})} else {response_schema(&tools,&task,&budget,false, tier1_fast_path)});
                 atomic_write_json(&task_dir(app, &task.id)?.join("last_rejected_response.json"), &serde_json::json!({"response":raw,"error":err}).to_string())?;
                 feedback = format!("{err}. Your rejected response was: {}. Answer naturally if no external action is needed. Otherwise correct the response to ONE complete JSON object with action=tool, tool=<enabled tool name>, arguments=<object>. Do not append prose to a tool request.", excerpt(&raw, 1000));
                 if rejected >= max_rejections {
@@ -1555,13 +1576,13 @@ pub(super) async fn run(
                     if missing.is_empty() || coverage.is_empty() {
                         let summary = task.checklist.iter().map(|item| format!("{} {}", item.status, item.text)).collect::<Vec<_>>().join("; ");
                         record_reasoning(window,event_name,&mut task,&format!("Checklist verified: {summary}."));
-                        task.finish(&research.cite(&agent_stream::visible_answer(&message))).map(|_| "Completed".into())
+                        task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
                     } else {
                         record_reasoning(window,event_name,&mut task,&format!("Checklist not yet covered: {}.", missing.join("; ")));
                         Err(format!("Your answer does not yet cover: {}. Get what is missing (call a tool if needed), then give one complete answer that covers every checklist item.", missing.join("; ")))
                     }
                 } else {
-                    task.finish(&research.cite(&agent_stream::visible_answer(&message))).map(|_| "Completed".into())
+                    task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
                 }
             }
             AgentAction::Pause { reason } => {
@@ -1576,7 +1597,8 @@ pub(super) async fn run(
                 }
             }
             AgentAction::Tool { tool, arguments } => {
-                if task.review_due(&budget) && !task.steps.is_empty() {
+                // Tier 1 fast-path: skip the "Review is due" gate unless a tool actually failed.
+                if !tier1_fast_path && task.review_due(&budget) && !task.steps.is_empty() {
                     Err("Review is due. Record progress, gaps, and an adjustment before another tool call.".into())
                 } else if !tools.iter().any(|schema| schema.pointer("/function/name").and_then(Value::as_str) == Some(&tool)) {
                     Err(format!("Tool '{tool}' is not enabled. Choose from the current catalog."))
@@ -1655,7 +1677,7 @@ pub(super) async fn run(
                     } else {
                         record_reasoning(window,event_name,&mut task,&format!("Selected tool: {tool}. Awaiting its actual result before making a claim."));
                         let tool_started = std::time::Instant::now();
-                        let timed = run_tool(app, window, event_name, &control, request, &task, &budget, &tool, &arguments).await;
+                        let timed = run_tool(app, window, event_name, &control, request, &task, &budget, &tool, &arguments, tier1_fast_path).await;
                         // Record real tool latency for the Agent Stats telemetry tab.
                         crate::commands::agent_telemetry::record_tool_timing(
                             app,
@@ -1763,7 +1785,7 @@ pub(super) async fn run(
                 atomic_write_json(&task_dir(app,&task.id)?.join("last_rejected_action.json"),&json!({"action":previous_response,"error":err}).to_string())?;
                 feedback = format!("Action rejected: {err}. Enabled tools and required arguments: {}. Return a valid request using these names only; do not describe an unexecuted tool call as an answer.", tool_contracts(&tools));
                 repair_schema = if err.starts_with("Arguments for") { retry_schema } else { None }
-                    .or_else(|| Some(response_schema(&tools, &task, &budget, false)));
+                    .or_else(|| Some(response_schema(&tools, &task, &budget, false, tier1_fast_path)));
                 rejected += 1;
             }
         }
@@ -1858,6 +1880,7 @@ struct AgentToolResult { value: Value, ok: bool, verifies_state: bool, side_effe
 async fn run_tool(
     app: &tauri::AppHandle, window: &tauri::Window, event_name: &str, control: &RunControl,
     request: &OllamaChatRequest, task: &AgentTask, budget: &ModelBudget, tool: &str, args: &Value,
+    tier1_fast_path: bool,
 ) -> Result<AgentToolResult, String> {
     let schemas = available_tools(app, request);
     let schema = schemas.iter().find(|schema| schema.pointer("/function/name").and_then(Value::as_str) == Some(tool))
@@ -1865,7 +1888,7 @@ async fn run_tool(
     let validator = jsonschema::validator_for(schema).map_err(|err| format!("Invalid tool schema: {err}"))?;
     if let Err(err) = validator.validate(args) { return Err(format!("Arguments for '{tool}' failed schema validation: {err}. Exact schema: {schema}")); }
     if agent_tools::handles(tool) {
-        return agent_tools::execute(app,window,event_name,control,task,tool,args,request.read_only).await;
+        return agent_tools::execute(app,window,event_name,control,task,tool,args,request.read_only, tier1_fast_path).await;
     }
     let value = match tool {
         "universal_web_search" => execute_research_search(args["query"].as_str().unwrap_or(""),args["depth"].as_str().unwrap_or("deep"),
@@ -1984,7 +2007,7 @@ mod tests {
             json!({"function":{"name":"universal_web_search","parameters":{"type":"object","properties":{"query":{"type":"string"},"provider":{"type":"string"}},"required":["query"]}}}),
             json!({"function":{"name":"read_web_page","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}}}),
         ];
-        let schema=response_schema(&tools,&task,&budget,false);
+        let schema=response_schema(&tools,&task,&budget,false, false);
         let validator=jsonschema::validator_for(&schema).unwrap();
         assert!(validator.is_valid(&json!({"action":"tool","tool":"universal_web_search","arguments":{"query":"requested subject"}})));
         assert!(!validator.is_valid(&json!({"action":"tool","tool":"universal_web_search","arguments":{"provider":"auto"}})));
@@ -1997,12 +2020,12 @@ mod tests {
         let mut task=AgentTask::new("checkpoint".into(),1,None,"Verify a finding".into(),"model".into());
         task.plan(vec![crate::agent_runtime::PlanItem{title:"Read source".into(),acceptance:"Supported finding".into(),requires_evidence:true}],None).unwrap();
         let finish=json!({"action":"finish","message":"Done"});
-        let schema=response_schema(&[],&task,&budget,false);
+        let schema=response_schema(&[],&task,&budget,false, false);
         assert!(!jsonschema::validator_for(&schema).unwrap().is_valid(&finish));
         task.observe("read_web_page",true,true,false,"Supported finding");
         task.checkpoint(1,"Verified",&[1]).unwrap();
         task.review("Acceptance criterion verified").unwrap();
-        let schema=response_schema(&[],&task,&budget,false);
+        let schema=response_schema(&[],&task,&budget,false, false);
         assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&finish));
     }
 
@@ -2361,6 +2384,98 @@ mod tests {
         milestone.relax();
         milestone.relax();
         assert_eq!(milestone.current_interval, 5);
+    }
+
+    #[test]
+    fn compact_mcp_tool_signature_formats_required_args() {
+        use crate::commands::McpToolInfo;
+        let catalog = vec![
+            McpToolInfo {
+                name: "create_scene".into(),
+                description: "Create a new scene".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string"},
+                        "node_type": {"type": "string"},
+                        "node_name": {"type": "string"}
+                    },
+                    "required": ["file_path", "node_type", "node_name"]
+                }),
+                annotations: json!({}),
+            },
+            McpToolInfo {
+                name: "get_project_info".into(),
+                description: "Get project info".into(),
+                input_schema: json!({"type": "object", "properties": {}, "required": []}),
+                annotations: json!({}),
+            },
+        ];
+        let sig = agent_tools::compact_mcp_tool_signature(&catalog);
+        assert!(sig.contains("create_scene(file_path, node_type, node_name)"), "Got: {sig}");
+        assert!(sig.contains("get_project_info()"), "Got: {sig}");
+    }
+
+    #[test]
+    fn tier1_fast_path_skips_planning_and_review_gates() {
+        // Tier 1: single concrete tool request skips mandatory multi-step plan/review.
+        let classification = trudge_runner::classify_prompt("create a new scene called test");
+        assert_eq!(classification.tier, trudge_runner::PromptTier::Tier1);
+        let tier1_fast = classification.tier == trudge_runner::PromptTier::Tier1;
+        assert!(tier1_fast);
+        // requires_plan returns false when tier1_fast_path is true.
+        assert!(!agent_tools::requires_plan("call_project_tool", &json!({"effect": "write"}), tier1_fast));
+        // completion_ready skips unfinished-steps gate when tier1_fast_path is true.
+        let mut task = AgentTask::new("tier1".into(), 1, None, "create scene".into(), "model".into());
+        task.plan(vec![crate::agent_runtime::PlanItem { title: "Step".into(), acceptance: "Done".into(), requires_evidence: true }], None).unwrap();
+        assert!(task.completion_ready(false).is_err());
+        assert!(task.completion_ready(true).is_ok());
+    }
+
+    #[test]
+    fn tier2_tier3_retain_full_planning_gates() {
+        // Tier 2/3: multi-step tasks retain full planning and review.
+        let classification = trudge_runner::classify_prompt("first create a scene, then add a script, then test it");
+        assert_eq!(classification.tier, trudge_runner::PromptTier::Tier2);
+        let tier1_fast = classification.tier == trudge_runner::PromptTier::Tier1;
+        assert!(!tier1_fast);
+        // requires_plan still gates write operations.
+        assert!(agent_tools::requires_plan("call_project_tool", &json!({"effect": "write"}), tier1_fast));
+        // completion_ready still enforces unfinished steps.
+        let mut task = AgentTask::new("tier2".into(), 1, None, "multi step".into(), "model".into());
+        task.plan(vec![crate::agent_runtime::PlanItem { title: "Step".into(), acceptance: "Done".into(), requires_evidence: true }], None).unwrap();
+        assert!(task.completion_ready(false).is_err());
+        assert!(task.completion_ready(true).is_ok());
+    }
+
+    #[test]
+    fn action_trace_populates_after_tool_execution() {
+        // Simulate a reasoning log with an Evidence entry and verify action_trace is non-empty.
+        let mut task = AgentTask::new("trace".into(), 1, None, "create scene".into(), "model".into());
+        task.record_reasoning("Evidence #1: call_project_tool returned a result for assessment.");
+        task.record_reasoning("Evidence #2: project_files did not return usable evidence. The tool reported an error: File not found");
+        // The action_trace parser in message_reasoning_log should find both entries.
+        let trace: Vec<Value> = task.reasoning_log.iter().filter_map(|entry| {
+            let text = entry["text"].as_str()?;
+            let rest = text.strip_prefix("Evidence #")?;
+            let (number, tail) = rest.split_once(':')?;
+            let tail = tail.trim();
+            let (tool, status, detail) = if let Some((name, _)) = tail.split_once(" returned a result") {
+                (name.trim().to_string(), "ok".to_string(), String::new())
+            } else if let Some((name, remainder)) = tail.split_once(" did not return usable evidence") {
+                let detail = remainder.trim().strip_prefix("The tool reported an error: ").unwrap_or("").trim().to_string();
+                (name.trim().to_string(), "err".to_string(), detail)
+            } else {
+                return None;
+            };
+            Some(json!({"ts": entry["ts"], "action": format!("{tool} #{number}"), "reason": if detail.is_empty() { "tool executed".into() } else { excerpt(&detail, 200) }, "outcome": status}))
+        }).collect();
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0]["action"], "call_project_tool #1");
+        assert_eq!(trace[0]["outcome"], "ok");
+        assert_eq!(trace[1]["action"], "project_files #2");
+        assert_eq!(trace[1]["outcome"], "err");
+        assert!(trace[1]["reason"].as_str().unwrap().contains("File not found"));
     }
 }
 

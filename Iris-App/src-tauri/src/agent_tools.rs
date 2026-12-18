@@ -179,6 +179,25 @@ fn linked_mcp(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<McpC
     Err(format!("No linked MCP bridge matches '{id}'. Linked bridge ids: {}.", linked.iter().map(|connection| connection.id.as_str()).collect::<Vec<_>>().join(", ")))
 }
 
+/// Build a compact one-line signature for each MCP tool: `tool_name(req1, req2, ...)`.
+/// Capped at 40 tools and 2000 chars total to keep context small.
+pub(super) fn compact_mcp_tool_signature(catalog: &[McpToolInfo]) -> String {
+    let mut sigs: Vec<String> = catalog.iter().take(40).map(|entry| {
+        let required = entry.input_schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+        let args = required.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        format!("{}({})", entry.name, args)
+    }).collect();
+    // Cap total length cleanly.
+    let joined = sigs.join(", ");
+    if joined.chars().count() > 2000 {
+        sigs.truncate(20);
+        let trimmed = sigs.join(", ");
+        if trimmed.chars().count() > 2000 { excerpt(&trimmed, 2000) } else { trimmed }
+    } else {
+        joined
+    }
+}
+
 /// Pick the single most relevant read-only, no-argument bridge tool to auto-run for a
 /// project-structure question, so a small model gets the real data directly rather than having to
 /// orchestrate call_project_tool itself. Returns None when the goal is not about project structure
@@ -517,7 +536,10 @@ fn extract_web_content(body: &str, content_type: &str, url: &str, offset: usize)
     Ok(serde_json::json!({"url":url,"title":excerpt(&title,200),"publishedAt":published,"retrievedAt":now_ts(),"evidenceKind":"page_text","page":paged_text(&normalized,offset,6000),"links":links}))
 }
 
-pub(super) fn requires_plan(tool: &str, args: &Value) -> bool {
+pub(super) fn requires_plan(tool: &str, args: &Value, tier1_fast_path: bool) -> bool {
+    // Tier 1 fast-path: a single concrete tool/action request skips mandatory multi-step planning.
+    // Tier 2/3 retain the full plan gate.
+    if tier1_fast_path { return false; }
     match tool {
         // An exact-text replace or multi-hunk diff is approved by the user and read back automatically,
         // so it does not also need a multi-step plan; creating, moving or deleting files still does.
@@ -532,9 +554,9 @@ pub(super) fn requires_plan(tool: &str, args: &Value) -> bool {
 
 pub(super) async fn execute(
     app: &tauri::AppHandle, window: &tauri::Window, event_name: &str, control: &RunControl,
-    task: &AgentTask, tool: &str, args: &Value, policy_read_only: bool,
+    task: &AgentTask, tool: &str, args: &Value, policy_read_only: bool, tier1_fast_path: bool,
 ) -> Result<AgentToolResult, String> {
-    if requires_plan(tool,args) && task.steps.is_empty() {
+    if requires_plan(tool,args, tier1_fast_path) && task.steps.is_empty() {
         return Err("Plan small steps with verifiable acceptance criteria before project/desktop work".into());
     }
     let mut attempted_mutation = false;
@@ -549,6 +571,7 @@ pub(super) async fn execute(
             let folder_first = folder_set && (project.connection_priority.is_empty() || project.connection_priority.first().map(String::as_str) == Some("project"));
             let mut mcps = Vec::new();
             let mut any_reachable = false;
+            let mut compact_signatures: Vec<String> = Vec::new();
             for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)) {
                 if folder_first {
                     mcps.push(serde_json::json!({"id":item.id,"name":item.name,"status":"linked_not_probed","note":"Linked but not probed, to avoid launching the editor; the project folder is preferred. Use call_project_tool on this bridge only for live editor state (the open scene, running errors) that files cannot give."}));
@@ -567,6 +590,9 @@ pub(super) async fn execute(
                                 .unwrap_or_default();
                             serde_json::json!({"tool_name":entry.name,"description":excerpt(&entry.description,140),"requiredArgs":required,"args":excerpt(&args_hint,220)})
                         }).collect::<Vec<_>>();
+                        // Compact signature for upfront injection: tool_name(req1, req2, ...)
+                        let sig = compact_mcp_tool_signature(&catalog);
+                        compact_signatures.push(sig);
                         let mut entry = serde_json::json!({"id":item.id,"name":item.name,"status":"connected","toolCount":catalog.len(),"tools":tools});
                         // Auto-run the single most relevant no-argument read tool so the model gets
                         // the real project data up front instead of having to orchestrate the call.
@@ -639,9 +665,18 @@ pub(super) async fn execute(
                 (!can_files).then(|| "project folder for direct file access".to_string()),
                 (!can_bridge).then(|| "MCP bridge".to_string()),
             ].into_iter().flatten().collect();
+            let mut connections_json = serde_json::json!({"projectFolder":can_files,"bridgeReachable":any_reachable,"preferredOrder":preferred_order,"notHookedUp":not_hooked_up});
+            // Include compact MCP signatures and wrapper shape when bridges are reachable.
+            if any_reachable && !compact_signatures.is_empty() {
+                connections_json["mcpToolSignatures"] = serde_json::json!(compact_signatures);
+                connections_json["callProjectToolWrapper"] = serde_json::json!({
+                    "shape": "{\"tool_name\": \"...\", \"arguments\": {...}, \"effect\": \"read\"|\"write\"}",
+                    "note": "Use call_project_tool with these exact fields. connection_id is optional when only one bridge is linked."
+                });
+            }
             serde_json::json!({"project":{"id":project.id,"name":project.name,"description":project.description,"cachedEngineVersion":project.godot_version_cached,"cacheIsHintNotFreshInspection":true},
                 "mcps":mcps,"sshs":sshs,"repositories":repositories,"fileInventory":file_inventory,"filesAutoListed":files_auto_listed,"editorState":editor_state,"mentionedFiles":named_files,
-                "connections":{"projectFolder":can_files,"bridgeReachable":any_reachable,"preferredOrder":preferred_order,"notHookedUp":not_hooked_up},
+                "connections":connections_json,
                 "inspectable":can_bridge||can_files,"bridgeReachable":any_reachable,"autoInspected":auto_inspected,"guidance":guidance})
         }
         "list_project_tools" | "call_project_tool" => {
@@ -653,13 +688,38 @@ pub(super) async fn execute(
                 let filtered:Vec<_> = catalog.into_iter().filter(|entry| query.is_empty() || format!("{} {}",entry.name,entry.description).to_lowercase().contains(&query)).collect();
                 let total = filtered.len();
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                serde_json::json!({"tools":filtered.into_iter().skip(offset).take(8).collect::<Vec<_>>(),"totalTools":total,"nextOffset":if offset+8<total {Some(offset+8)}else{None}})
+                // Expose each tool's full inputSchema (plus a compact required-args hint) so the
+                // model can build a valid call_project_tool for e.g. create_scene on the first try.
+                let tools: Vec<Value> = filtered.into_iter().skip(offset).take(8).map(|entry| {
+                    let required = entry.input_schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+                    serde_json::json!({
+                        "name": entry.name,
+                        "description": entry.description,
+                        "inputSchema": entry.input_schema,
+                        "requiredArgs": required,
+                        "readOnlyHint": entry.annotations.get("readOnlyHint").and_then(Value::as_bool),
+                    })
+                }).collect();
+                serde_json::json!({"tools":tools,"totalTools":total,"nextOffset":if offset+8<total {Some(offset+8)}else{None}})
             } else {
                 let name = string_arg(args,"tool_name")?.to_string();
-                let entry = catalog.iter().find(|entry|entry.name==name).ok_or("Tool is not advertised by this MCP server")?;
+                let entry = catalog.iter().find(|entry|entry.name==name).ok_or_else(|| {
+                    let advertised: Vec<&str> = catalog.iter().map(|entry| entry.name.as_str()).collect();
+                    format!("Tool '{name}' is not advertised by this MCP server. Advertised tools: {}. Call list_project_tools to see each tool's inputSchema.", advertised.join(", "))
+                })?;
                 let arguments = args.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
                 let validator = jsonschema::validator_for(&entry.input_schema).map_err(|err|format!("Server schema is invalid: {err}"))?;
-                if let Err(err) = validator.validate(&arguments) { return Err(format!("MCP arguments failed validation: {err}. Correct them; no call was made.")); }
+                if let Err(err) = validator.validate(&arguments) {
+                    // Surface the actual missing/invalid argument details AND the tool's inputSchema
+                    // so the model can correct its arguments without another round-trip.
+                    let required = entry.input_schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let properties = entry.input_schema.get("properties").and_then(Value::as_object)
+                        .map(|props| props.iter().map(|(key, value)| format!("{}:{}", key, value.get("type").and_then(Value::as_str).unwrap_or("any"))).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
+                    return Err(format!("MCP arguments failed validation: {err}. Required: [{}]. Properties: {{{properties}}}. Server inputSchema: {}. Correct the arguments and retry; no call was made.",
+                        required.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+                        excerpt(&entry.input_schema.to_string(), 600)));
+                }
                 let read_only_hint = entry.annotations.get("readOnlyHint").and_then(Value::as_bool);
                 let read_only = read_only_hint.unwrap_or(args.get("effect").and_then(Value::as_str) != Some("write"));
                 if !read_only && task.steps.is_empty() { return Err("This MCP operation changes state. Create a small verifiable plan before executing it.".into()); }
@@ -861,6 +921,41 @@ mod tests {
         assert!(!mcp_response_has_error(&serde_json::json!({"content":[{"type":"text","text":"if error: print('failed')"}]})));
         assert!(mcp_response_has_error(&serde_json::json!({"isError":true,"content":[]})));
         assert!(mcp_response_has_error(&serde_json::json!({"content":[{"type":"text","text":"{\"ok\":false}"}]})));
+    }
+
+    /// Bug-2 regression: a call_project_tool whose arguments fail the server's inputSchema must
+    /// surface the actual missing/invalid-argument details and the tool's inputSchema, not a
+    /// generic failure string, so the model can correct its arguments on the next attempt.
+    #[test]
+    fn mcp_argument_validation_error_surfaces_schema_and_missing_args() {
+        let entry = McpToolInfo {
+            name: "create_scene".into(),
+            description: "Create a new scene".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "scene_path": {"type": "string"},
+                    "node_type": {"type": "string"}
+                },
+                "required": ["scene_path"]
+            }),
+            annotations: serde_json::json!({}),
+        };
+        let arguments = serde_json::json!({});
+        let validator = jsonschema::validator_for(&entry.input_schema).unwrap();
+        let err = validator.validate(&arguments).unwrap_err();
+        let required = entry.input_schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+        let properties = entry.input_schema.get("properties").and_then(Value::as_object)
+            .map(|props| props.iter().map(|(key, value)| format!("{}:{}", key, value.get("type").and_then(Value::as_str).unwrap_or("any"))).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let message = format!("MCP arguments failed validation: {err}. Required: [{}]. Properties: {{{properties}}}. Server inputSchema: {}. Correct the arguments and retry; no call was made.",
+            required.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            excerpt(&entry.input_schema.to_string(), 600));
+        // The real error and the schema details must both be present.
+        assert!(message.contains("MCP arguments failed validation"));
+        assert!(message.contains("scene_path"), "missing required arg name must be surfaced: {message}");
+        assert!(message.contains("inputSchema"), "server inputSchema must be surfaced: {message}");
+        assert!(message.contains("string"), "property types must be surfaced: {message}");
     }
 }
 

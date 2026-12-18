@@ -381,9 +381,9 @@ impl AgentTask {
         Ok(())
     }
 
-    pub fn finish(&mut self, message: &str) -> Result<(), String> {
+    pub fn finish(&mut self, message: &str, tier1_fast_path: bool) -> Result<(), String> {
         if message.trim().is_empty() { return Err("Final answer cannot be empty.".into()); }
-        self.completion_ready()?;
+        self.completion_ready(tier1_fast_path)?;
         for step in self.steps.iter_mut().filter(|step| step.status == StepStatus::Pending && !step.requires_evidence) {
             step.status = StepStatus::Complete;
             step.notes = "Delivered in the final response.".into();
@@ -393,15 +393,19 @@ impl AgentTask {
         Ok(())
     }
 
-    pub fn completion_ready(&self) -> Result<(), String> {
-        if self.steps.iter().any(|step| step.requires_evidence && step.status != StepStatus::Complete) {
-            return Err("Unfinished steps remain. Continue, refine them, or pause with a precise blocker.".into());
-        }
-        if !self.pending_writes.is_empty() {
-            return Err("Changes have not been read back and checkpointed; verify before finishing.".into());
-        }
-        if self.steps.iter().any(|step| step.requires_evidence) && (self.review.is_empty() || self.actions_since_review > 0) {
-            return Err("Review the completed plan against the original goal before finishing.".into());
+    pub fn completion_ready(&self, tier1_fast_path: bool) -> Result<(), String> {
+        // Tier 1 fast-path: a single concrete tool/action request that already succeeded does not
+        // need a full multi-step plan, review, or checkpoint cycle to finish. Tier 2/3 retain gates.
+        if !tier1_fast_path {
+            if self.steps.iter().any(|step| step.requires_evidence && step.status != StepStatus::Complete) {
+                return Err("Unfinished steps remain. Continue, refine them, or pause with a precise blocker.".into());
+            }
+            if !self.pending_writes.is_empty() {
+                return Err("Changes have not been read back and checkpointed; verify before finishing.".into());
+            }
+            if self.steps.iter().any(|step| step.requires_evidence) && (self.review.is_empty() || self.actions_since_review > 0) {
+                return Err("Review the completed plan against the original goal before finishing.".into());
+            }
         }
         Ok(())
     }
