@@ -1933,7 +1933,7 @@ mod tests {
         let mut tools = build_default_tools();
         tools.extend(agent_tools::catalog(&flags));
         let mut request = OllamaChatRequest { model:model.clone(),messages:vec![OllamaMessage {
-            role:"system".into(),content:load_core_persona_prompt().unwrap_or_default(),images:None,tool_calls:None,
+            role:"system".into(),content:format!("{}\n{}",load_core_persona_prompt().unwrap_or_default(),load_user_persona_prompt().unwrap_or_default()),images:None,tool_calls:None,
         }],stream:true,keep_alive:None,tools:Some(tools.clone()),network_allowed:true,read_only:false };
         for prompt in [
             "who are you and what is your pupose?",

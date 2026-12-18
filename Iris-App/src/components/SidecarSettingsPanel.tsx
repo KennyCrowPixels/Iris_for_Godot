@@ -398,11 +398,11 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
           </div>
         </div>
         
-        {/* 3-Layer Dataweb Memory Status */}
+        {/* 4-Layer Dataweb Memory Status */}
         {config.qdrant.enabled && (
           <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--app-border)" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-              <span style={{ fontSize: 11, color: "var(--app-text)", fontWeight: 600 }}>3-Layer Dataweb Memory (iris_dataweb)</span>
+              <span style={{ fontSize: 11, color: "var(--app-text)", fontWeight: 600 }}>4-Layer Dataweb Memory (iris_dataweb)</span>
               {datawebStatus && (
                 <span style={{
                   fontSize: 10,
@@ -418,7 +418,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
             </div>
             {datawebStatus && datawebStatus.connected && (
               <div style={{ fontSize: 11, color: "var(--app-text-secondary)", marginBottom: 8 }}>
-                General: {datawebStatus.generalCount} · Project: {datawebStatus.projectCount} · Chat: {datawebStatus.chatCount}
+                General: {datawebStatus.generalCount} · Project: {datawebStatus.projectCount} · Repo: {datawebStatus.repoCount ?? 0} · Chat: {datawebStatus.chatCount}
               </div>
             )}
             <button

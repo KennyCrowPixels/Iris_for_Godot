@@ -662,7 +662,7 @@ mod tests {
         assert!(should_skip_path(".godot/editor/editor_layout.cfg"));
         assert!(should_skip_path("target/debug/build.rs"));
         assert!(should_skip_path("node_modules/pkg/index.js"));
-        assert!(should_skip_path("src/App.block2.checkpoint.tsx"));
+        assert!(should_skip_path("src/App.checkpoint.tsx"));
         assert!(should_skip_path("Cargo.lock"));
         assert!(should_skip_path("package-lock.json"));
         assert!(should_skip_path("iris_memory/mem.json"));

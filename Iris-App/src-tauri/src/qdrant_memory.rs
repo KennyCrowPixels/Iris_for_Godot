@@ -1,6 +1,6 @@
-//! Qdrant-backed 3-layer Dataweb memory engine for Iris.
+//! Qdrant-backed 4-layer Dataweb memory engine for Iris.
 //!
-//! This module provides semantic recall across General, Project, and Chat layers using
+//! This module provides semantic recall across General, Project, Repo, and Chat layers using
 //! local Qdrant + Ollama `bge-m3` embeddings, with seamless offline fallback to the
 //! existing local `dataweb.rs` associative memory.
 
@@ -14,10 +14,22 @@ use tauri::Manager;
 const DATAWEB_COLLECTION: &str = "iris_dataweb";
 
 /// Deterministic point ID using FNV-1a hash for idempotent upserts.
+/// The optional `repo_id` keeps "repo" layer points isolated per repository.
 pub fn deterministic_point_id(
     layer: &str,
     project_id: Option<&str>,
     tab_id: Option<u64>,
+    content: &str,
+) -> u64 {
+    deterministic_point_id_for_repo(layer, project_id, tab_id, None, content)
+}
+
+/// Deterministic point ID with an explicit repo scope for the 4th "repo" layer.
+pub fn deterministic_point_id_for_repo(
+    layer: &str,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    repo_id: Option<&str>,
     content: &str,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -30,15 +42,29 @@ pub fn deterministic_point_id(
     if let Some(tid) = tab_id {
         tid.hash(&mut hasher);
     }
+    if let Some(rid) = repo_id {
+        rid.hash(&mut hasher);
+    }
     content.hash(&mut hasher);
     hasher.finish()
 }
 
-/// Build Qdrant filter for enabled layers.
+/// Build Qdrant filter for enabled layers (4-layer: general, project, repo, chat).
 pub fn build_layer_filter(
     include_general: bool,
     project_id: Option<&str>,
     tab_id: Option<u64>,
+) -> Value {
+    build_layer_filter_with_repos(include_general, project_id, tab_id, &[])
+}
+
+/// Build Qdrant filter for enabled layers, including the 4th "repo" layer scoped
+/// to the given enabled repo ids (keyword payload index `repo_id`).
+pub fn build_layer_filter_with_repos(
+    include_general: bool,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    repo_ids: &[String],
 ) -> Value {
     let mut should_clauses = Vec::new();
 
@@ -54,6 +80,15 @@ pub fn build_layer_filter(
             "all": [
                 { "key": "layer", "match": { "value": "project" } },
                 { "key": "project_id", "match": { "value": pid } }
+            ]
+        }));
+    }
+
+    if !repo_ids.is_empty() {
+        should_clauses.push(json!({
+            "all": [
+                { "key": "layer", "match": { "value": "repo" } },
+                { "key": "repo_id", "match": { "any": repo_ids } }
             ]
         }));
     }
@@ -231,6 +266,21 @@ pub async fn upsert_memory(
     importance: f32,
     source_key: &str,
 ) -> Result<(), String> {
+    upsert_memory_for_repo(app, layer, project_id, tab_id, None, content, category, importance, source_key).await
+}
+
+/// Upsert a memory entry to Qdrant with an optional repo scope (4th "repo" layer).
+pub async fn upsert_memory_for_repo(
+    app: &tauri::AppHandle,
+    layer: &str,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    repo_id: Option<&str>,
+    content: &str,
+    category: &str,
+    importance: f32,
+    source_key: &str,
+) -> Result<(), String> {
     let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
     
     if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
@@ -244,7 +294,7 @@ pub async fn upsert_memory(
     ensure_dataweb_collection(&sidecars.qdrant, embedding.len() as u32).await?;
 
     // Build point
-    let point_id = deterministic_point_id(layer, project_id, tab_id, content);
+    let point_id = deterministic_point_id_for_repo(layer, project_id, tab_id, repo_id, content);
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -254,6 +304,7 @@ pub async fn upsert_memory(
         "layer": layer,
         "project_id": project_id,
         "tab_id": tab_id,
+        "repo_id": repo_id,
         "content": content,
         "category": category,
         "importance": importance,
@@ -311,15 +362,32 @@ pub struct QdrantMemoryHit {
     pub score: f32,
     pub project_id: Option<String>,
     pub tab_id: Option<u64>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
 }
 
-/// Recall memories from Qdrant across enabled layers.
+/// Recall memories from Qdrant across enabled layers (General, Project, Repo, Chat).
+/// Hits are ordered by layer priority [Chat] > [Project] > [Repo] > [General] and
+/// capped cleanly at `limit` so agent context stays lean.
 pub async fn recall_memories(
     app: &tauri::AppHandle,
     query: &str,
     include_general: bool,
     project_id: Option<&str>,
     tab_id: Option<u64>,
+    limit: usize,
+) -> Result<Vec<QdrantMemoryHit>, String> {
+    recall_memories_with_repos(app, query, include_general, project_id, tab_id, &[], limit).await
+}
+
+/// Recall memories with an explicit set of enabled repo ids for the "repo" layer.
+pub async fn recall_memories_with_repos(
+    app: &tauri::AppHandle,
+    query: &str,
+    include_general: bool,
+    project_id: Option<&str>,
+    tab_id: Option<u64>,
+    repo_ids: &[String],
     limit: usize,
 ) -> Result<Vec<QdrantMemoryHit>, String> {
     let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
@@ -331,8 +399,8 @@ pub async fn recall_memories(
     // Embed the query
     let query_embedding = embed_text(&sidecars.embedder, query).await?;
 
-    // Build filter
-    let filter = build_layer_filter(include_general, project_id, tab_id);
+    // Build filter (4 layers)
+    let filter = build_layer_filter_with_repos(include_general, project_id, tab_id, repo_ids);
 
     // Search
     let client = reqwest::Client::builder()
@@ -408,6 +476,11 @@ pub async fn recall_memories(
 
             let tid = payload.get("tab_id").and_then(Value::as_u64);
 
+            let rid = payload
+                .get("repo_id")
+                .and_then(Value::as_str)
+                .map(String::from);
+
             hits.push(QdrantMemoryHit {
                 layer,
                 content,
@@ -415,11 +488,26 @@ pub async fn recall_memories(
                 score,
                 project_id: proj_id,
                 tab_id: tid,
+                repo_id: rid,
             });
         }
     }
 
+    // Layer priority: [Chat] > [Project] > [Repo] > [General]; cap cleanly at limit.
+    hits.sort_by(|a, b| layer_priority(&a.layer).cmp(&layer_priority(&b.layer)).then(b.score.total_cmp(&a.score)));
+    hits.truncate(limit);
+
     Ok(hits)
+}
+
+/// Lower number = higher recall priority.
+fn layer_priority(layer: &str) -> u8 {
+    match layer {
+        "chat" => 0,
+        "project" => 1,
+        "repo" => 2,
+        _ => 3,
+    }
 }
 
 /// Status of the Dataweb Qdrant connection.
@@ -431,6 +519,7 @@ pub struct DatawebQdrantStatus {
     pub collection: String,
     pub general_count: u64,
     pub project_count: u64,
+    pub repo_count: u64,
     pub chat_count: u64,
     pub total_count: u64,
     pub detail: String,
@@ -448,6 +537,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
                 collection: DATAWEB_COLLECTION.to_string(),
                 general_count: 0,
                 project_count: 0,
+                repo_count: 0,
                 chat_count: 0,
                 total_count: 0,
                 detail: "Failed to load sidecar config".to_string(),
@@ -462,6 +552,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
             collection: DATAWEB_COLLECTION.to_string(),
             general_count: 0,
             project_count: 0,
+            repo_count: 0,
             chat_count: 0,
             total_count: 0,
             detail: "Qdrant sidecar disabled".to_string(),
@@ -501,6 +592,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
             collection: DATAWEB_COLLECTION.to_string(),
             general_count: 0,
             project_count: 0,
+            repo_count: 0,
             chat_count: 0,
             total_count: 0,
             detail: "Qdrant unreachable".to_string(),
@@ -524,6 +616,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
             collection: DATAWEB_COLLECTION.to_string(),
             general_count: 0,
             project_count: 0,
+            repo_count: 0,
             chat_count: 0,
             total_count: 0,
             detail: "Connected — collection will be created on first sync or memory write".to_string(),
@@ -555,6 +648,17 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
         }
     };
     
+    let repo_count = {
+        let count_body = json!({"filter": {"must": [{"key": "layer", "match": {"value": "repo"}}]}, "exact": true});
+        match client.post(&base_url).headers(headers.clone()).json(&count_body).send().await {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) => v.get("count").and_then(Value::as_u64).unwrap_or(0),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        }
+    };
+
     let chat_count = {
         let count_body = json!({"filter": {"must": [{"key": "layer", "match": {"value": "chat"}}]}, "exact": true});
         match client.post(&base_url).headers(headers.clone()).json(&count_body).send().await {
@@ -565,7 +669,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
             Err(_) => 0,
         }
     };
-    let total_count = general_count + project_count + chat_count;
+    let total_count = general_count + project_count + repo_count + chat_count;
 
     DatawebQdrantStatus {
         enabled: true,
@@ -573,6 +677,7 @@ pub async fn get_dataweb_qdrant_status(app: tauri::AppHandle) -> DatawebQdrantSt
         collection: DATAWEB_COLLECTION.to_string(),
         general_count,
         project_count,
+        repo_count,
         chat_count,
         total_count,
         detail: format!("Connected to {}", DATAWEB_COLLECTION),
@@ -637,7 +742,29 @@ pub async fn sync_local_datawebs_to_qdrant(
         }
     }
 
-    // 3. Sync web_*.json associative stores -> map to general/project/chat based on scope
+    // 3. Sync repo_*.txt -> layer "repo" with repo_id (4th layer)
+    if let Ok(entries) = std::fs::read_dir(&dataweb_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("repo_") && name.ends_with(".txt") {
+                    // Extract repo_id from filename: repo_{id}.txt
+                    let repo_id = name.trim_start_matches("repo_").trim_end_matches(".txt");
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        let paragraphs = split_into_paragraphs(&content);
+                        for para in paragraphs {
+                            match upsert_memory_for_repo(&app, "repo", None, None, Some(repo_id), &para, "dataweb_sync", 0.5, name).await {
+                                Ok(_) => synced_count += 1,
+                                Err(_) => skipped_count += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Sync web_*.json associative stores -> map to general/project/repo/chat based on scope
     if let Ok(entries) = std::fs::read_dir(&dataweb_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -645,7 +772,7 @@ pub async fn sync_local_datawebs_to_qdrant(
                 if name.starts_with("web_") && name.ends_with(".json") {
                     // Parse scope from filename: web_{scope}.json
                     let scope = name.trim_start_matches("web_").trim_end_matches(".json");
-                    let (layer, project_id, tab_id) = map_scope_to_layer(scope);
+                    let (layer, project_id, tab_id, repo_id) = map_scope_to_layer(scope);
 
                     if let Ok(json_str) = std::fs::read_to_string(&path) {
                         if let Ok(web) = serde_json::from_str::<crate::dataweb::DataWeb>(&json_str) {
@@ -655,7 +782,7 @@ pub async fn sync_local_datawebs_to_qdrant(
                                     skipped_count += 1;
                                     continue;
                                 }
-                                match upsert_memory(&app, &layer, project_id.as_deref(), tab_id, content, "dataweb_sync", 0.5, name).await {
+                                match upsert_memory_for_repo(&app, &layer, project_id.as_deref(), tab_id, repo_id.as_deref(), content, "dataweb_sync", 0.5, name).await {
                                     Ok(_) => synced_count += 1,
                                     Err(_) => skipped_count += 1,
                                 }
@@ -687,21 +814,24 @@ fn split_into_paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Map a scope string to (layer, project_id, tab_id).
-/// Scopes like "universal" -> general, "project_X" -> project with id X, "tab_N" -> chat with tab_id N.
-fn map_scope_to_layer(scope: &str) -> (String, Option<String>, Option<u64>) {
+/// Map a scope string to (layer, project_id, tab_id, repo_id).
+/// Scopes like "universal" -> general, "project_X" -> project with id X,
+/// "repo_X" -> repo with id X, "tab_N" -> chat with tab_id N.
+fn map_scope_to_layer(scope: &str) -> (String, Option<String>, Option<u64>, Option<String>) {
     if scope == "universal" {
-        ("general".to_string(), None, None)
+        ("general".to_string(), None, None, None)
     } else if let Some(pid) = scope.strip_prefix("project_") {
-        ("project".to_string(), Some(pid.to_string()), None)
+        ("project".to_string(), Some(pid.to_string()), None, None)
+    } else if let Some(rid) = scope.strip_prefix("repo_") {
+        ("repo".to_string(), None, None, Some(rid.to_string()))
     } else if let Some(tid_str) = scope.strip_prefix("tab_") {
         if let Ok(tid) = tid_str.parse::<u64>() {
-            ("chat".to_string(), None, Some(tid))
+            ("chat".to_string(), None, Some(tid), None)
         } else {
-            ("general".to_string(), None, None)
+            ("general".to_string(), None, None, None)
         }
     } else {
-        ("general".to_string(), None, None)
+        ("general".to_string(), None, None, None)
     }
 }
 
@@ -758,6 +888,47 @@ mod tests {
         assert_eq!(should.len(), 3);
         // Third clause: chat with all
         assert!(should[2].get("all").is_some());
+    }
+
+    #[test]
+    fn test_build_layer_filter_with_repo_layer() {
+        let repo_ids = vec!["repo-a".to_string(), "repo-b".to_string()];
+        let filter = build_layer_filter_with_repos(true, Some("proj123"), Some(42), &repo_ids);
+        let should = filter["should"].as_array().unwrap();
+        assert_eq!(should.len(), 4, "general + project + repo + chat clauses");
+        // Repo clause: layer=repo AND repo_id any-match
+        assert!(should[2].get("all").is_some());
+        assert_eq!(should[2]["all"][0]["match"]["value"], "repo");
+        assert_eq!(should[2]["all"][1]["key"], "repo_id");
+        assert_eq!(should[2]["all"][1]["match"]["any"].as_array().unwrap().len(), 2);
+        // Chat clause still present after repo
+        assert_eq!(should[3]["all"][0]["match"]["value"], "chat");
+        // Empty repo list produces the legacy 3-clause filter.
+        let legacy = build_layer_filter_with_repos(true, Some("proj123"), Some(42), &[]);
+        assert_eq!(legacy["should"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_repo_layer_point_ids_are_isolated() {
+        // Same content in two different repos must hash to different point ids.
+        let a = deterministic_point_id_for_repo("repo", None, None, Some("repo-a"), "shared note");
+        let b = deterministic_point_id_for_repo("repo", None, None, Some("repo-b"), "shared note");
+        assert_ne!(a, b, "repo layer points must be isolated per repo_id");
+        // Same repo + same content is idempotent.
+        let a2 = deterministic_point_id_for_repo("repo", None, None, Some("repo-a"), "shared note");
+        assert_eq!(a, a2);
+        // Repo layer never collides with general/project/chat layers.
+        let general = deterministic_point_id_for_repo("general", None, None, None, "shared note");
+        assert_ne!(a, general);
+    }
+
+    #[test]
+    fn test_map_scope_to_layer_repo_scope() {
+        let (layer, project_id, tab_id, repo_id) = map_scope_to_layer("repo_godot-docs");
+        assert_eq!(layer, "repo");
+        assert!(project_id.is_none());
+        assert!(tab_id.is_none());
+        assert_eq!(repo_id.as_deref(), Some("godot-docs"));
     }
 
     #[test]

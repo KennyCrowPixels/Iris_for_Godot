@@ -834,6 +834,8 @@ type RepoFolder = {
   enabled: boolean;
   entries: RepoEntry[];
   selectedEntryIds: string[];
+  /** Per-repo Dataweb toggle (4th "repo" layer). Defaults to ON. */
+  datawebEnabled?: boolean;
 };
 
 type McpConnection = {
@@ -3326,6 +3328,15 @@ function App() {
   const [userPersonaPrompt, setUserPersonaPrompt] = useState("");
   const [userPersonaSavedPrompt, setUserPersonaSavedPrompt] = useState("");
   const [userPersonaDirty, setUserPersonaDirty] = useState(false);
+  const [userPersonaActive, setUserPersonaActive] = useState(false);
+  // Sprint 3A general preferences (persisted via SetupFlags)
+  const [historyTurnLimit, setHistoryTurnLimit] = useState<number>(24);
+  const [completionSoundEnabled, setCompletionSoundEnabled] = useState<boolean>(true);
+  const [chatFontScale, setChatFontScale] = useState<number>(100);
+  const [generalPrefsStatus, setGeneralPrefsStatus] = useState<string>("");
+  const [resetUiConfirm, setResetUiConfirm] = useState(false);
+  const completionSoundRef = useRef<boolean>(true);
+  const chatFontScaleRef = useRef<number>(100);
   const [repoStore, setRepoStore] = useState<RepoProjectStore>({ repos: [], mcps: [], sshs: [], projects: [], tools: [] });
   const [projectDescriptionDrafts, setProjectDescriptionDrafts] = useState<Record<string, string>>({});
   const [projectManipulationRootDrafts, setProjectManipulationRootDrafts] = useState<Record<string, string>>({});
@@ -4925,6 +4936,19 @@ function App() {
           }
           if (typeof flags?.universalDatawebEnabled === "boolean") {
             setUniversalDatawebEnabled(flags.universalDatawebEnabled);
+          }
+          if (typeof flags?.historyTurnLimit === "number") {
+            setHistoryTurnLimit(Math.min(100, Math.max(6, Math.round(flags.historyTurnLimit))));
+          }
+          if (typeof flags?.completionSoundEnabled === "boolean") {
+            setCompletionSoundEnabled(flags.completionSoundEnabled);
+            completionSoundRef.current = flags.completionSoundEnabled;
+          }
+          if (typeof flags?.chatFontScale === "number") {
+            const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
+            setChatFontScale(scale);
+            chatFontScaleRef.current = scale;
+            document.documentElement.style.setProperty("--chat-font-scale", `${scale}%`);
           }
           if (flags?.colorMode === "light") {
             setColorMode("light");
@@ -9777,6 +9801,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     });
   }
 
+  /** Subtle Web Audio chime when a generation finishes (no external audio file). */
+  function playCompletionChime() {
+    if (!completionSoundRef.current) return;
+    try {
+      const Ctor = window.AudioContext || (window as any).webkitAudioContext;
+      if (!Ctor) return;
+      const ctx = new Ctor();
+      const now = ctx.currentTime;
+      [880, 1174.66].forEach((freq, index) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = now + index * 0.12;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.28);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.3);
+      });
+      setTimeout(() => { void ctx.close().catch(() => {}); }, 800);
+    } catch {
+      // Audio is best-effort; never block a finished turn on it.
+    }
+  }
+
   function maybeFinalizeRustStream(tabId: number) {
     const queued = rustDeltaQueueByTabRef.current[tabId] || "";
     const done = !!rustStreamDoneByTabRef.current[tabId];
@@ -9786,6 +9837,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     stopRustDeltaDrain(tabId);
     setIsGenerating(false);
     setRustEngineStatus("");
+    playCompletionChime();
     maybeSpeakReply(tabId);
   }
 
@@ -10847,9 +10899,71 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       await invoke("save_user_persona_prompt", { content: userPersonaPrompt });
       setUserPersonaSavedPrompt(userPersonaPrompt);
       setUserPersonaDirty(false);
+      setUserPersonaActive(userPersonaPrompt.trim().length > 0);
     } catch (e: any) {
       alert("Failed to save user persona prompt: " + (e?.message || String(e)));
     }
+  }
+
+  /** Persist a General preference (history depth / chime / font scale) via SetupFlags. */
+  async function persistGeneralPreference(args: { historyTurnLimit?: number; completionSoundEnabled?: boolean; chatFontScale?: number }) {
+    try {
+      const flags: any = await invoke("set_setup_flags", { args });
+      if (typeof flags?.historyTurnLimit === "number") setHistoryTurnLimit(flags.historyTurnLimit);
+      if (typeof flags?.completionSoundEnabled === "boolean") {
+        setCompletionSoundEnabled(flags.completionSoundEnabled);
+        completionSoundRef.current = flags.completionSoundEnabled;
+      }
+      if (typeof flags?.chatFontScale === "number") {
+        const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
+        setChatFontScale(scale);
+        chatFontScaleRef.current = scale;
+        document.documentElement.style.setProperty("--chat-font-scale", `${scale}%`);
+      }
+      setGeneralPrefsStatus("Saved");
+    } catch (e: any) {
+      setGeneralPrefsStatus("Failed to save: " + (e?.message || String(e)));
+    }
+  }
+
+  /** Download current non-secret preferences as JSON. */
+  async function exportSettingsJson() {
+    try {
+      const flags: any = await invoke("get_setup_flags");
+      const exportPayload = {
+        assistantName: flags?.assistantName ?? assistantLabel,
+        themePreset: flags?.themePreset ?? themePreset,
+        themeColor: flags?.themeColor ?? appBgColor,
+        colorMode: flags?.colorMode ?? colorMode,
+        historyTurnLimit: flags?.historyTurnLimit ?? historyTurnLimit,
+        completionSoundEnabled: flags?.completionSoundEnabled ?? completionSoundEnabled,
+        chatFontScale: flags?.chatFontScale ?? chatFontScale,
+        universalDatawebEnabled: flags?.universalDatawebEnabled ?? universalDatawebEnabled,
+        permissionMode: flags?.permissionMode ?? permissionSettings.mode,
+        exportedAt: new Date().toISOString(),
+      };
+      const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "iris-settings.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setGeneralPrefsStatus("Settings exported");
+    } catch (e: any) {
+      setGeneralPrefsStatus("Export failed: " + (e?.message || String(e)));
+    }
+  }
+
+  /** Inline (no window.confirm) reset of UI-only defaults. */
+  async function resetUiDefaults() {
+    setResetUiConfirm(false);
+    setUiScale(1);
+    try { localStorage.removeItem("iris.ui.scale"); } catch {}
+    await persistGeneralPreference({ historyTurnLimit: 24, completionSoundEnabled: true, chatFontScale: 100 });
+    setGeneralPrefsStatus("UI defaults restored");
   }
 
   async function persistTabProjectAssociation(tabId: number, projectId: string | null) {
@@ -12717,6 +12831,103 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
                   Scales all text and the whole interface. The panels expand to use the extra room.
                 </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Recent History Depth</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="range"
+                    min={6}
+                    max={100}
+                    step={1}
+                    value={historyTurnLimit}
+                    onChange={(e) => setHistoryTurnLimit(Number(e.target.value))}
+                    onMouseUp={() => void persistGeneralPreference({ historyTurnLimit })}
+                    onTouchEnd={() => void persistGeneralPreference({ historyTurnLimit })}
+                    onKeyUp={() => void persistGeneralPreference({ historyTurnLimit })}
+                    style={{ width: 220 }}
+                  />
+                  <input
+                    type="number"
+                    min={6}
+                    max={100}
+                    step={1}
+                    value={historyTurnLimit}
+                    onChange={(e) => setHistoryTurnLimit(Math.min(100, Math.max(6, Number(e.target.value) || 24)))}
+                    onBlur={() => void persistGeneralPreference({ historyTurnLimit })}
+                    style={{ width: 72, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)" }}
+                  />
+                  <span style={{ color: "var(--app-text)", fontSize: 12 }}>turns (6–100, default 24)</span>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  How many recent conversation turns Iris packs into live context before relying on summaries and Dataweb recall.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Chat Font Size</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="range"
+                    min={85}
+                    max={135}
+                    step={5}
+                    value={chatFontScale}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setChatFontScale(next);
+                      chatFontScaleRef.current = next;
+                      document.documentElement.style.setProperty("--chat-font-scale", `${next}%`);
+                    }}
+                    onMouseUp={() => void persistGeneralPreference({ chatFontScale })}
+                    onTouchEnd={() => void persistGeneralPreference({ chatFontScale })}
+                    style={{ width: 220 }}
+                  />
+                  <span style={{ color: "var(--app-text)", fontSize: 12 }}>{chatFontScale}% (85%–135%)</span>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Scales chat message text only, via a CSS variable on the chat transcript.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Completion Chime</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    className={`setup-btn${completionSoundEnabled ? " primary" : ""}`}
+                    onClick={() => void persistGeneralPreference({ completionSoundEnabled: !completionSoundEnabled })}
+                  >
+                    Completion Chime: {completionSoundEnabled ? "ON" : "OFF"}
+                  </button>
+                  <button className="setup-btn" onClick={() => playCompletionChime()}>
+                    Test Sound
+                  </button>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Plays a subtle Web Audio chime when an Iris turn finishes — helpful when the window or tab is in the background.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Settings Backup</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button className="setup-btn" onClick={() => void exportSettingsJson()}>Export Settings JSON</button>
+                  {!resetUiConfirm ? (
+                    <button className="setup-btn" onClick={() => setResetUiConfirm(true)}>Reset UI Defaults</button>
+                  ) : (
+                    <>
+                      <span style={{ fontSize: 12, color: "#d8b26c" }}>Restore default UI scale and preferences?</span>
+                      <button className="setup-btn primary" onClick={() => void resetUiDefaults()}>Yes, reset</button>
+                      <button className="setup-btn" onClick={() => setResetUiConfirm(false)}>Cancel</button>
+                    </>
+                  )}
+                </div>
+                {!!generalPrefsStatus && (
+                  <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: generalPrefsStatus.startsWith("Failed") || generalPrefsStatus.startsWith("Export failed") ? "#e08a8a" : "#6fbf73" }}>
+                    {generalPrefsStatus}
+                  </p>
+                )}
               </div>
 
               <div style={{ marginBottom: 14 }}>

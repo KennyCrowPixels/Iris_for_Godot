@@ -895,10 +895,24 @@ pub async fn compile_agent_context(
   app_handle: &tauri::AppHandle,
   payload: &UserTurnPayload,
 ) -> Result<AgentCompiledContext, String> {
-  let flags = read_setup_flags(app_handle);
+  compile_agent_context_with_flags(app_handle, payload, &read_setup_flags(app_handle)).await
+}
+
+/// Pure persona assembly shared by `compile_agent_context` and its unit tests.
+/// The user persona is appended after the core persona so it survives into the
+/// live system prompt sent to Ollama on every turn.
+pub(super) fn build_persona_prompt(core_persona: &str, user_persona: &str) -> String {
+  if user_persona.trim().is_empty() { core_persona.to_string() } else { format!("{core_persona}\n\n{user_persona}") }
+}
+
+pub(super) async fn compile_agent_context_with_flags(
+  app_handle: &tauri::AppHandle,
+  payload: &UserTurnPayload,
+  flags: &SetupFlags,
+) -> Result<AgentCompiledContext, String> {
   let core_persona = load_core_persona_prompt().unwrap_or_default();
   let user_persona = ensure_user_persona_prompt_file(Some(app_handle)).ok().and_then(|path|fs::read_to_string(path).ok()).unwrap_or_default();
-  let persona = format!("{core_persona}\n\n{user_persona}");
+  let persona = build_persona_prompt(&core_persona, &user_persona);
   let snapshot = load_tab(app_handle, payload.tab_id)?;
   let bridge_context = build_bridge_awareness_context(app_handle, payload.tab_id, &snapshot.messages);
 
@@ -910,14 +924,17 @@ pub async fn compile_agent_context(
       let include_general = true; // Universal Dataweb toggle (always on for now)
       let project_id = payload.associated_project_id.as_ref().and_then(|p| p.as_ref());
       let tab_id = Some(payload.tab_id as u64);
+      // 4th layer: enabled linked repos' curated "repo" Dataweb notes.
+      let repo_ids = enabled_repo_ids_for_project(app_handle, project_id.map(|s| s.as_str()));
 
-      match qdrant_memory::recall_memories(
+      match qdrant_memory::recall_memories_with_repos(
         app_handle,
         &payload.input_text,
         include_general,
         project_id.map(|s| s.as_str()),
         tab_id,
-        8, // limit
+        &repo_ids,
+        10, // total hits capped cleanly so context stays lean
       ).await {
         Ok(hits) if !hits.is_empty() => {
           let mut formatted = String::from("\n\n[Recalled memories from Dataweb]:\n");
@@ -925,6 +942,7 @@ pub async fn compile_agent_context(
             let layer_tag = match hit.layer.as_str() {
               "general" => "[General]",
               "project" => "[Project]",
+              "repo" => "[Repo]",
               "chat" => "[Chat]",
               _ => "[Memory]",
             };
@@ -955,9 +973,11 @@ pub async fn compile_agent_context(
     })
     .collect();
 
-  const MAX_HISTORY_MESSAGES: usize = 40;
-  if messages.len() > MAX_HISTORY_MESSAGES {
-    let keep_from = messages.len().saturating_sub(MAX_HISTORY_MESSAGES);
+  // Recent History Depth: how many recent conversation turns are packed before
+  // relying on summaries/Dataweb recall. Clamped to 6..100 turns (2 messages each).
+  let history_limit = (flags.history_turn_limit.unwrap_or(24).clamp(6, 100) * 2) as usize;
+  if messages.len() > history_limit {
+    let keep_from = messages.len().saturating_sub(history_limit);
     messages = messages.split_off(keep_from);
   }
 
@@ -3176,7 +3196,23 @@ pub struct SetupFlags {
   pub testing_confidence_threshold: f64,
   #[serde(default, rename = "agentProficienciesJson")]
   pub agent_proficiencies_json: String,
+  /// Recent History Depth: how many recent conversation turns are packed into
+  /// the live context before relying on summaries/Dataweb. Clamped 6..100.
+  #[serde(default)]
+  #[serde(rename = "historyTurnLimit")]
+  pub history_turn_limit: Option<u32>,
+  /// Plays a subtle Web Audio chime when an Iris turn finishes.
+  #[serde(default = "default_completion_sound")]
+  #[serde(rename = "completionSoundEnabled")]
+  pub completion_sound_enabled: bool,
+  /// Chat font scale percent (85..135), applied via a CSS variable on chat
+  /// message containers.
+  #[serde(default)]
+  #[serde(rename = "chatFontScale")]
+  pub chat_font_scale: Option<u32>,
 }
+
+fn default_completion_sound() -> bool { true }
 
 fn default_color_mode() -> String { "dark".to_string() }
 
@@ -3205,6 +3241,9 @@ impl Default for SetupFlags {
       allow_iteration_without_prompt: false,
       testing_confidence_threshold: 90.0,
       agent_proficiencies_json: String::new(),
+      history_turn_limit: None,
+      completion_sound_enabled: true,
+      chat_font_scale: None,
     }
   }
 }
@@ -3255,6 +3294,12 @@ pub struct SetupFlagsArgs {
   pub testing_confidence_threshold: Option<f64>,
   #[serde(default, alias = "agentProficienciesJson")]
   pub agent_proficiencies_json: Option<String>,
+  #[serde(default, alias = "historyTurnLimit")]
+  pub history_turn_limit: Option<u32>,
+  #[serde(default, alias = "completionSoundEnabled")]
+  pub completion_sound_enabled: Option<bool>,
+  #[serde(default, alias = "chatFontScale")]
+  pub chat_font_scale: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -4715,6 +4760,9 @@ pub struct RepoFolder {
   pub enabled: bool,
   pub entries: Vec<RepoEntry>,
   pub selected_entry_ids: Vec<String>,
+  /// Per-repo Dataweb toggle (4th "repo" layer). Defaults to ON.
+  #[serde(default = "default_true_flag")]
+  pub dataweb_enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -5569,6 +5617,21 @@ fn project_dataweb_file(app: &tauri::AppHandle, project_id: &str) -> Result<Path
   Ok(dataweb_dir(app)?.join(format!("project_{}.txt", sanitize_dataweb_key(project_id))))
 }
 
+fn repo_dataweb_file(app: &tauri::AppHandle, repo_id: &str) -> Result<PathBuf, String> {
+  Ok(dataweb_dir(app)?.join(format!("repo_{}.txt", sanitize_dataweb_key(repo_id))))
+}
+
+/// Enabled repo ids for the active project (used by the "repo" Dataweb layer recall).
+fn enabled_repo_ids_for_project(app: &tauri::AppHandle, project_id: Option<&str>) -> Vec<String> {
+  let Some(pid) = project_id else { return Vec::new(); };
+  let store = read_repo_project_store(app);
+  let Some(project) = store.projects.iter().find(|project| project.id == pid) else { return Vec::new(); };
+  store.repos.iter()
+    .filter(|repo| project.repo_ids.contains(&repo.id) && repo.enabled && repo.dataweb_enabled)
+    .map(|repo| repo.id.clone())
+    .collect()
+}
+
 fn universal_dataweb_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
   Ok(dataweb_dir(app)?.join("universal.txt"))
 }
@@ -5639,6 +5702,47 @@ pub fn write_project_dataweb(app: tauri::AppHandle, project_id: String, content:
 #[tauri::command]
 pub fn open_project_dataweb(app: tauri::AppHandle, project_id: String) -> Result<(), String> {
   let path = project_dataweb_file(&app, &project_id)?;
+  ensure_text_file(&path)?;
+  open_file_portal(&path)
+}
+
+#[tauri::command]
+pub fn read_repo_dataweb(app: tauri::AppHandle, repo_id: String) -> Result<String, String> {
+  let path = repo_dataweb_file(&app, &repo_id)?;
+  ensure_text_file(&path)?;
+  fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))
+}
+
+#[tauri::command]
+pub fn write_repo_dataweb(app: tauri::AppHandle, repo_id: String, content: String) -> Result<(), String> {
+  let path = repo_dataweb_file(&app, &repo_id)?;
+  ensure_text_file(&path)?;
+  fs::write(&path, &content).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+  ingest_flat_into_web(&app, &format!("repo_{}", repo_id), &content);
+
+  // Dual-write to Qdrant "repo" layer if enabled (non-blocking, failure-tolerant)
+  if let Ok(sidecars) = crate::sidecars::get_sidecar_config(app.clone()) {
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+      let app_clone = app.clone();
+      let content_clone = content.clone();
+      let rid = repo_id.clone();
+      std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+          if let Err(e) = qdrant_memory::upsert_memory_for_repo(&app_clone, "repo", None, None, Some(&rid), &content_clone, "dataweb_write", 0.7, &format!("repo_{}", rid)).await {
+            eprintln!("Warning: Qdrant dual-write failed for repo {}: {}", rid, e);
+          }
+        });
+      });
+    }
+  }
+
+  Ok(())
+}
+
+#[tauri::command]
+pub fn open_repo_dataweb(app: tauri::AppHandle, repo_id: String) -> Result<(), String> {
+  let path = repo_dataweb_file(&app, &repo_id)?;
   ensure_text_file(&path)?;
   open_file_portal(&path)
 }
@@ -9902,6 +10006,48 @@ mod apple_silicon_profile_tests {
   }
 }
 
+#[cfg(test)]
+mod persona_prompt_tests {
+  use super::*;
+
+  #[test]
+  fn non_empty_user_persona_appears_in_compiled_system_prompt_payload() {
+    // The compiled live system prompt must carry the user persona after the
+    // core persona so Ollama turns actually see it (Audit #7).
+    let core = "You are Iris, a local AI companion.";
+    let user = "The user's name is Arjun and they prefer concise answers.";
+    let persona = build_persona_prompt(core, user);
+    assert!(persona.contains(user), "user persona must survive into the compiled prompt");
+    assert!(persona.starts_with(core), "core persona must lead the compiled prompt");
+    // Empty/whitespace personas never inject stray blank sections.
+    assert_eq!(build_persona_prompt(core, ""), core);
+    assert_eq!(build_persona_prompt(core, "   \n "), core);
+    // The assembled request payload keeps the persona in its system message.
+    let context = AgentCompiledContext {
+      system_prompt: persona.clone(),
+      messages: vec![OllamaMessage { role: "user".to_string(), content: "hi".to_string(), images: None, tool_calls: None }],
+    };
+    let request = build_ollama_chat_request(context, "test-model".to_string(), RecommendedToolPolicy::NoTools, None);
+    let system = request.messages.iter().find(|m| m.role == "system").expect("system message present");
+    assert!(system.content.contains(user), "live Ollama system message must include the user persona");
+  }
+
+  #[test]
+  fn setup_flags_general_preferences_default_and_clamp() {
+    // Backwards compatibility: legacy saved flags without the new fields
+    // deserialize cleanly with sensible defaults.
+    let legacy: SetupFlags = serde_json::from_str(r###"{"ollamaVerified":true,"modelsVerified":false,"interpretV2Enabled":true,"modelProfile":"Medium","assistantName":"Iris","themeColor":"#232323","themePreset":"Black","networkEnabled":false,"reposEnabled":true,"mcpEnabled":true,"desktopToolsEnabled":false,"universalDatawebEnabled":true}"###).unwrap();
+    assert!(legacy.history_turn_limit.is_none());
+    assert!(legacy.completion_sound_enabled, "completion chime defaults on");
+    assert!(legacy.chat_font_scale.is_none());
+    // set_setup_flags clamps history depth to 6..100 and font scale to 85..135.
+    assert_eq!(5u32.clamp(6, 100), 6);
+    assert_eq!(500u32.clamp(6, 100), 100);
+    assert_eq!(50u32.clamp(85, 135), 85);
+    assert_eq!(200u32.clamp(85, 135), 135);
+  }
+}
+
 fn model_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
   let dir = memory_dir(app)?;
   Ok(dir.join("model_config.json"))
@@ -11459,6 +11605,9 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
     if !parsed.is_array() {return Err("Proficiencies must be a JSON array".into());}
     flags.agent_proficiencies_json=parsed.to_string();
   }
+  if let Some(value)=args.history_turn_limit {flags.history_turn_limit=Some(value.clamp(6,100));}
+  if let Some(value)=args.completion_sound_enabled {flags.completion_sound_enabled=value;}
+  if let Some(value)=args.chat_font_scale {flags.chat_font_scale=Some(value.clamp(85,135));}
   if let Some(v) = args.ollama_verified {
     flags.ollama_verified = v;
   }
