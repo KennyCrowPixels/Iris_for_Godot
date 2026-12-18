@@ -13,6 +13,7 @@ mod sidecars;
 mod qdrant_memory;
 mod qdrant_codebase;
 mod trudge_runner;
+mod irisweb_graph;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -173,6 +174,12 @@ fn main() {
                     trudge_runner::trudge_cancel_run,
                     trudge_runner::trudge_list_adaptation_notes,
                     trudge_runner::trudge_clear_adaptation_note,
+                    irisweb_graph::irisweb_get_stats,
+                    irisweb_graph::irisweb_list_nodes,
+                    irisweb_graph::irisweb_upsert_node,
+                    irisweb_graph::irisweb_apply_correction,
+                    irisweb_graph::irisweb_export_snapshot,
+                    irisweb_graph::irisweb_import_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
