@@ -12,6 +12,7 @@ mod ollama_discovery;
 mod sidecars;
 mod qdrant_memory;
 mod qdrant_codebase;
+mod trudge_runner;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -166,6 +167,12 @@ fn main() {
                     qdrant_codebase::index_repo_codebase,
                     qdrant_codebase::clear_repo_codebase_index,
                     qdrant_codebase::get_codebase_index_status,
+                    trudge_runner::trudge_get_active_run,
+                    trudge_runner::trudge_classify_prompt,
+                    trudge_runner::trudge_resume_run,
+                    trudge_runner::trudge_cancel_run,
+                    trudge_runner::trudge_list_adaptation_notes,
+                    trudge_runner::trudge_clear_adaptation_note,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

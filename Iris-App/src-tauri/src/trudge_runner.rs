@@ -1,0 +1,750 @@
+// Trudge Runner: Durable execution engine for Tier 0-3 prompt classification
+// Sprint 3C-2a: Core module & Tauri command wiring (Backend Only)
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+// ============================================================================
+// Tier 0-3 Prompt Classifier
+// ============================================================================
+
+/// Tier 0: Direct chat (0 plan steps)
+/// Tier 1: Quick lookup/single tool (1–3 steps)
+/// Tier 2: Focused multi-step (lightweight checklist + 1 final review)
+/// Tier 3: Clean-Desk Trudge (disk-persisted Skeleton Outline JSON, verbatim Pinned Bookmarks, ~50% context shelving/clean-room restart threshold)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptTier {
+    Tier0,
+    Tier1,
+    Tier2,
+    Tier3,
+}
+
+impl PromptTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PromptTier::Tier0 => "tier0",
+            PromptTier::Tier1 => "tier1",
+            PromptTier::Tier2 => "tier2",
+            PromptTier::Tier3 => "tier3",
+        }
+    }
+}
+
+/// Classification result from analyzing a prompt
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierClassification {
+    pub tier: PromptTier,
+    pub estimated_steps: usize,
+    pub confidence: f32,
+    pub rationale: String,
+}
+
+/// Classify a prompt into Tier 0-3 based on complexity indicators
+pub fn classify_prompt(prompt: &str) -> TierClassification {
+    let lower = prompt.to_lowercase();
+    let mut estimated_steps = 0;
+    let mut confidence = 0.5;
+    let mut rationale = String::new();
+
+    // Check for explicit step counts
+    if let Some(idx) = lower.find("step") {
+        let after = &lower[idx..];
+        if let Some(num_end) = after.find(|c: char| !c.is_ascii_digit()) {
+            if let Ok(n) = after[4..num_end].parse::<usize>() {
+                estimated_steps = n;
+            }
+        }
+    }
+
+    // Check for multi-step indicators
+    let multi_step_keywords = ["first", "then", "next", "finally", "after that", "second", "third"];
+    let has_multi_step = multi_step_keywords.iter().any(|kw| lower.contains(kw));
+
+    // Check for single tool/lookup indicators
+    let single_tool_keywords = ["lookup", "find", "search", "check", "get", "read", "list"];
+    let has_single_tool = single_tool_keywords.iter().any(|kw| lower.contains(kw));
+
+    // Check for complex task indicators
+    let complex_keywords = [
+        "implement", "build", "create", "refactor", "integrate", "migrate", "deploy",
+        "architecture", "design", "system", "module", "component",
+    ];
+    let has_complex = complex_keywords.iter().any(|kw| lower.contains(kw));
+
+    // Determine tier based on complexity
+    let tier = if has_complex && has_multi_step {
+        // Complex multi-step task -> Tier 3
+        PromptTier::Tier3
+    } else if has_multi_step {
+        // Multi-step but not complex -> Tier 2
+        PromptTier::Tier2
+    } else if has_single_tool || estimated_steps > 0 {
+        // Single tool or explicit steps -> Tier 1
+        PromptTier::Tier1
+    } else {
+        // Direct conversation -> Tier 0
+        PromptTier::Tier0
+    };
+
+    // Adjust confidence based on clarity
+    if has_complex && has_multi_step {
+        confidence = 0.85;
+        rationale = "Complex multi-step task detected".to_string();
+    } else if has_single_tool && !has_multi_step {
+        confidence = 0.9;
+        rationale = "Single tool operation detected".to_string();
+    } else if estimated_steps == 0 {
+        confidence = 0.95;
+        rationale = "Direct conversation, no planning needed".to_string();
+    } else {
+        confidence = 0.7;
+        rationale = "Moderate complexity, standard execution".to_string();
+    }
+
+    TierClassification {
+        tier,
+        estimated_steps,
+        confidence,
+        rationale,
+    }
+}
+
+// ============================================================================
+// Open-Loop Resume: Build Resume Packet
+// ============================================================================
+
+/// Skeleton step status
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+/// A single step in the Skeleton Outline
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkeletonStep {
+    pub id: String,
+    pub description: String,
+    pub status: StepStatus,
+    pub order: usize,
+}
+
+/// Verbatim bookmark (exact file paths, symbol names, commands)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub content: String,
+    pub timestamp: String,
+    pub source: String,
+}
+
+/// Resume packet for Open-Loop Resume
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumePacket {
+    pub active_steps: Vec<SkeletonStep>,
+    pub bookmarks: Vec<Bookmark>,
+    pub recent_corrections: Vec<String>,
+    pub context_usage_percent: f32,
+    pub should_shelve: bool,
+}
+
+/// Build a resume packet with active unfinished steps, verbatim bookmarks, and recent corrections FIRST
+pub fn build_resume_packet(
+    steps: &[SkeletonStep],
+    bookmarks: &[Bookmark],
+    corrections: &[String],
+    context_usage: f32,
+) -> ResumePacket {
+    // Filter active unfinished steps (Pending or InProgress)
+    let active_steps: Vec<SkeletonStep> = steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Pending || s.status == StepStatus::InProgress)
+        .cloned()
+        .collect();
+
+    // Recent corrections come FIRST in the packet
+    let recent_corrections: Vec<String> = corrections.iter().rev().take(5).cloned().collect();
+
+    // Determine if we should shelve context (~50% threshold for Tier 3)
+    let should_shelve = context_usage >= 50.0;
+
+    ResumePacket {
+        active_steps,
+        bookmarks: bookmarks.to_vec(),
+        recent_corrections,
+        context_usage_percent: context_usage,
+        should_shelve,
+    }
+}
+
+// ============================================================================
+// Machine Exit Gates
+// ============================================================================
+
+/// Result of an exit gate check
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitGateResult {
+    pub command: String,
+    pub check_name: String,
+    pub exit_code: i32,
+    pub error_lines: Vec<String>,
+    pub passed: bool,
+}
+
+/// Check if a step can transition to Completed based on exit gates
+pub fn check_exit_gates(
+    gate_results: &[ExitGateResult],
+) -> Result<(), Vec<String>> {
+    let mut failures = Vec::new();
+
+    for gate in gate_results {
+        if !gate.passed {
+            let error_msg = format!(
+                "Exit gate '{}' failed for command '{}' (exit code {}): {}",
+                gate.check_name,
+                gate.command,
+                gate.exit_code,
+                gate.error_lines.join("; ")
+            );
+            failures.push(error_msg);
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+/// Create an exit gate result from command output
+pub fn create_exit_gate_result(
+    command: &str,
+    check_name: &str,
+    exit_code: i32,
+    output: &str,
+) -> ExitGateResult {
+    let error_lines: Vec<String> = output
+        .lines()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("error") || lower.contains("fail") || lower.contains("panic")
+        })
+        .take(10)
+        .map(|s| s.to_string())
+        .collect();
+
+    ExitGateResult {
+        command: command.to_string(),
+        check_name: check_name.to_string(),
+        exit_code,
+        error_lines,
+        passed: exit_code == 0,
+    }
+}
+
+// ============================================================================
+// Dynamic Milestone Reviews
+// ============================================================================
+
+/// Milestone review state
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MilestoneState {
+    pub initial_interval: usize, // Steps between reviews
+    pub current_interval: usize,
+    pub consecutive_clean_passes: usize,
+    pub last_failed_gate: Option<String>,
+}
+
+impl MilestoneState {
+    pub fn new() -> Self {
+        Self {
+            initial_interval: 5,
+            current_interval: 5,
+            consecutive_clean_passes: 0,
+            last_failed_gate: None,
+        }
+    }
+
+    /// Tighten interval on failed exit gates / guard trips
+    pub fn tighten(&mut self, failed_gate: &str) {
+        self.consecutive_clean_passes = 0;
+        self.last_failed_gate = Some(failed_gate.to_string());
+        // Tighten by 1 step, minimum 1
+        self.current_interval = self.current_interval.saturating_sub(1).max(1);
+    }
+
+    /// Relax interval after consecutive clean passes
+    pub fn relax(&mut self) {
+        self.consecutive_clean_passes += 1;
+        // Relax after 3 consecutive clean passes, max interval 10
+        if self.consecutive_clean_passes >= 3 {
+            self.current_interval = (self.current_interval + 1).min(10);
+            self.consecutive_clean_passes = 0;
+        }
+    }
+
+    /// Check if a milestone review is due
+    pub fn is_review_due(&self, step_count: usize) -> bool {
+        step_count > 0 && step_count % self.current_interval == 0
+    }
+}
+
+// ============================================================================
+// Workflow Adaptation Notes
+// ============================================================================
+
+/// Provenance of an adaptation note
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteProvenance {
+    User,
+    Iris,
+    ExternalAgent,
+}
+
+/// A workflow adaptation note (bounded 1-2 sentences)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptationNote {
+    pub id: String,
+    pub content: String,
+    pub confidence: f32,
+    pub provenance: NoteProvenance,
+    pub scope: NoteScope,
+    pub created_at: String,
+}
+
+/// Scope of an adaptation note
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteScope {
+    Project,
+    Universal,
+}
+
+/// Adaptation notes store with deduplication and caps
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptationNotesStore {
+    pub notes: Vec<AdaptationNote>,
+    pub max_project_notes: usize,
+    pub max_universal_notes: usize,
+}
+
+impl AdaptationNotesStore {
+    pub fn new() -> Self {
+        Self {
+            notes: Vec::new(),
+            max_project_notes: 20,
+            max_universal_notes: 10,
+        }
+    }
+
+    /// Add a note with deduplication and capping
+    pub fn add_note(&mut self, note: AdaptationNote) -> Result<(), String> {
+        // Check for duplicates (same content, same scope)
+        let is_duplicate = self.notes.iter().any(|existing| {
+            existing.content == note.content && existing.scope == note.scope
+        });
+
+        if is_duplicate {
+            return Err("Duplicate note detected".to_string());
+        }
+
+        // Enforce caps per scope
+        let scope_count = self
+            .notes
+            .iter()
+            .filter(|n| n.scope == note.scope)
+            .count();
+
+        let max_for_scope = match note.scope {
+            NoteScope::Project => self.max_project_notes,
+            NoteScope::Universal => self.max_universal_notes,
+        };
+
+        if scope_count >= max_for_scope {
+            // Remove oldest note of this scope
+            if let Some(idx) = self
+                .notes
+                .iter()
+                .position(|n| n.scope == note.scope)
+            {
+                self.notes.remove(idx);
+            }
+        }
+
+        self.notes.push(note);
+        Ok(())
+    }
+
+    /// List notes by scope
+    pub fn list_notes(&self, scope: Option<NoteScope>) -> Vec<AdaptationNote> {
+        match scope {
+            Some(s) => self.notes.iter().filter(|n| n.scope == s).cloned().collect(),
+            None => self.notes.clone(),
+        }
+    }
+
+    /// Clear a specific note by ID
+    pub fn clear_note(&mut self, note_id: &str) -> Result<(), String> {
+        if let Some(idx) = self.notes.iter().position(|n| n.id == note_id) {
+            self.notes.remove(idx);
+            Ok(())
+        } else {
+            Err(format!("Note not found: {}", note_id))
+        }
+    }
+}
+
+// ============================================================================
+// Trudge Run State (disk-persisted)
+// ============================================================================
+
+/// Active Trudge run state
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrudgeRunState {
+    pub run_id: String,
+    pub prompt: String,
+    pub tier: PromptTier,
+    pub steps: Vec<SkeletonStep>,
+    pub bookmarks: Vec<Bookmark>,
+    pub corrections: Vec<String>,
+    pub milestone_state: MilestoneState,
+    pub adaptation_notes: AdaptationNotesStore,
+    pub context_usage_percent: f32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl TrudgeRunState {
+    pub fn new(run_id: String, prompt: String) -> Self {
+        let classification = classify_prompt(&prompt);
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+
+        Self {
+            run_id,
+            prompt,
+            tier: classification.tier,
+            steps: Vec::new(),
+            bookmarks: Vec::new(),
+            corrections: Vec::new(),
+            milestone_state: MilestoneState::new(),
+            adaptation_notes: AdaptationNotesStore::new(),
+            context_usage_percent: 0.0,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    /// Save state to disk
+    pub fn save(&self, app: &AppHandle) -> Result<(), String> {
+        let dir = trudge_state_dir(app)?;
+        let path = dir.join(format!("{}.json", self.run_id));
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Load state from disk
+    pub fn load(app: &AppHandle, run_id: &str) -> Result<Self, String> {
+        let dir = trudge_state_dir(app)?;
+        let path = dir.join(format!("{}.json", run_id));
+        if !path.exists() {
+            return Err(format!("Run not found: {}", run_id));
+        }
+        let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let state: TrudgeRunState = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+        Ok(state)
+    }
+
+    /// List all active runs
+    pub fn list_active(app: &AppHandle) -> Result<Vec<Self>, String> {
+        let dir = trudge_state_dir(app)?;
+        let mut runs = Vec::new();
+
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(path) = entry.path().to_str() {
+                    if path.ends_with(".json") {
+                        if let Some(file_name) = entry.file_name().to_str() {
+                            let run_id = file_name.trim_end_matches(".json");
+                            if let Ok(state) = Self::load(app, run_id) {
+                                runs.push(state);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(runs)
+    }
+
+    /// Cancel a run
+    pub fn cancel(app: &AppHandle, run_id: &str) -> Result<(), String> {
+        let dir = trudge_state_dir(app)?;
+        let path = dir.join(format!("{}.json", run_id));
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Get the directory for storing Trudge state
+fn trudge_state_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("trudge_runs");
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    Ok(base)
+}
+
+// ============================================================================
+// Tauri Commands
+// ============================================================================
+
+#[tauri::command]
+pub fn trudge_get_active_run(app: AppHandle) -> Result<Vec<TrudgeRunState>, String> {
+    TrudgeRunState::list_active(&app)
+}
+
+#[tauri::command]
+pub fn trudge_classify_prompt(prompt: String) -> Result<TierClassification, String> {
+    Ok(classify_prompt(&prompt))
+}
+
+#[tauri::command]
+pub fn trudge_resume_run(app: AppHandle, run_id: String) -> Result<ResumePacket, String> {
+    let state = TrudgeRunState::load(&app, &run_id)?;
+    let packet = build_resume_packet(
+        &state.steps,
+        &state.bookmarks,
+        &state.corrections,
+        state.context_usage_percent,
+    );
+    Ok(packet)
+}
+
+#[tauri::command]
+pub fn trudge_cancel_run(app: AppHandle, run_id: String) -> Result<(), String> {
+    TrudgeRunState::cancel(&app, &run_id)
+}
+
+#[tauri::command]
+pub fn trudge_list_adaptation_notes(
+    app: AppHandle,
+    scope: Option<String>,
+) -> Result<Vec<AdaptationNote>, String> {
+    let runs = TrudgeRunState::list_active(&app)?;
+    let mut all_notes = Vec::new();
+
+    for run in runs {
+        let note_scope = scope.as_deref().map(|s| match s {
+            "project" => NoteScope::Project,
+            "universal" => NoteScope::Universal,
+            _ => NoteScope::Project,
+        });
+        let notes = run.adaptation_notes.list_notes(note_scope);
+        all_notes.extend(notes);
+    }
+
+    Ok(all_notes)
+}
+
+#[tauri::command]
+pub fn trudge_clear_adaptation_note(app: AppHandle, note_id: String) -> Result<(), String> {
+    let mut runs = TrudgeRunState::list_active(&app)?;
+
+    for run in &mut runs {
+        if run.adaptation_notes.clear_note(&note_id).is_ok() {
+            return run.save(&app);
+        }
+    }
+
+    Err(format!("Note not found: {}", note_id))
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tier_classification_tier0() {
+        let result = classify_prompt("What is the weather?");
+        assert_eq!(result.tier, PromptTier::Tier0);
+        assert_eq!(result.estimated_steps, 0);
+    }
+
+    #[test]
+    fn test_tier_classification_tier1() {
+        let result = classify_prompt("Find the file named config.json");
+        assert_eq!(result.tier, PromptTier::Tier1);
+        assert!(result.confidence > 0.8);
+    }
+
+    #[test]
+    fn test_tier_classification_tier2() {
+        let result = classify_prompt("First read the file, then update it, and finally save it");
+        assert_eq!(result.tier, PromptTier::Tier2);
+    }
+
+    #[test]
+    fn test_tier_classification_tier3() {
+        let result = classify_prompt(
+            "Implement a complete authentication system with login, logout, password reset, and session management across multiple modules",
+        );
+        assert_eq!(result.tier, PromptTier::Tier3);
+    }
+
+    #[test]
+    fn test_resume_packet_ordering() {
+        let steps = vec![
+            SkeletonStep {
+                id: "1".to_string(),
+                description: "Step 1".to_string(),
+                status: StepStatus::Completed,
+                order: 1,
+            },
+            SkeletonStep {
+                id: "2".to_string(),
+                description: "Step 2".to_string(),
+                status: StepStatus::InProgress,
+                order: 2,
+            },
+            SkeletonStep {
+                id: "3".to_string(),
+                description: "Step 3".to_string(),
+                status: StepStatus::Pending,
+                order: 3,
+            },
+        ];
+
+        let bookmarks = vec![Bookmark {
+            content: "test bookmark".to_string(),
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+            source: "test".to_string(),
+        }];
+
+        let corrections = vec![
+            "correction 1".to_string(),
+            "correction 2".to_string(),
+        ];
+
+        let packet = build_resume_packet(&steps, &bookmarks, &corrections, 30.0);
+
+        // Should have 2 active steps (InProgress and Pending)
+        assert_eq!(packet.active_steps.len(), 2);
+        // Corrections should be reversed (most recent first)
+        assert_eq!(packet.recent_corrections[0], "correction 2");
+        // Should not shelve at 30% context
+        assert!(!packet.should_shelve);
+    }
+
+    #[test]
+    fn test_exit_gate_enforcement() {
+        let gates = vec![
+            ExitGateResult {
+                command: "cargo test".to_string(),
+                check_name: "unit_tests".to_string(),
+                exit_code: 0,
+                error_lines: vec![],
+                passed: true,
+            },
+        ];
+
+        assert!(check_exit_gates(&gates).is_ok());
+
+        let failed_gates = vec![ExitGateResult {
+            command: "cargo test".to_string(),
+            check_name: "unit_tests".to_string(),
+            exit_code: 1,
+            error_lines: vec!["test failed".to_string()],
+            passed: false,
+        }];
+
+        assert!(check_exit_gates(&failed_gates).is_err());
+    }
+
+    #[test]
+    fn test_milestone_tighten_and_relax() {
+        let mut state = MilestoneState::new();
+        assert_eq!(state.current_interval, 5);
+
+        // Tighten on failure
+        state.tighten("test_gate");
+        assert_eq!(state.current_interval, 4);
+        assert_eq!(state.consecutive_clean_passes, 0);
+
+        // Relax after 3 clean passes
+        state.relax();
+        state.relax();
+        state.relax();
+        assert_eq!(state.current_interval, 5);
+        assert_eq!(state.consecutive_clean_passes, 0);
+    }
+
+    #[test]
+    fn test_adaptation_note_dedup_and_cap() {
+        let mut store = AdaptationNotesStore::new();
+
+        let note1 = AdaptationNote {
+            id: "1".to_string(),
+            content: "Use async/await".to_string(),
+            confidence: 0.9,
+            provenance: NoteProvenance::User,
+            scope: NoteScope::Project,
+            created_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+
+        // Add first note
+        assert!(store.add_note(note1.clone()).is_ok());
+        assert_eq!(store.notes.len(), 1);
+
+        // Try to add duplicate
+        assert!(store.add_note(note1).is_err());
+        assert_eq!(store.notes.len(), 1);
+
+        // Add notes up to cap
+        for i in 2..=21 {
+            let note = AdaptationNote {
+                id: i.to_string(),
+                content: format!("Note {}", i),
+                confidence: 0.8,
+                provenance: NoteProvenance::Iris,
+                scope: NoteScope::Project,
+                created_at: "2024-01-01T00:00:00Z".to_string(),
+            };
+            store.add_note(note).ok();
+        }
+
+        // Should be capped at 20
+        assert_eq!(store.notes.len(), 20);
+    }
+
+    #[test]
+    fn test_create_exit_gate_result() {
+        let output = "Error: test failed\nInfo: some info\nError: another error";
+        let result = create_exit_gate_result("cargo test", "unit_tests", 1, output);
+
+        assert!(!result.passed);
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.error_lines.len(), 2);
+    }
+}
