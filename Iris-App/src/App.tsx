@@ -5060,6 +5060,14 @@ function App() {
               : [],
             modelNotes: (cfg?.modelNotes ?? cfg?.model_notes ?? {}) as Record<string, string>,
             statusVerbs: (cfg?.statusVerbs ?? cfg?.status_verbs ?? {}) as Record<string, string>,
+            organizerModel: cfg?.organizerModel ?? cfg?.organizer_model,
+            coderModel: cfg?.coderModel ?? cfg?.coder_model,
+            visionModel: cfg?.visionModel ?? cfg?.vision_model,
+            summarizerModel: cfg?.summarizerModel ?? cfg?.summarizer_model,
+            unifiedSingleModel: cfg?.unifiedSingleModel ?? cfg?.unified_single_model,
+            keepAlive: cfg?.keepAlive ?? cfg?.keep_alive,
+            ollamaBaseUrl: cfg?.ollamaBaseUrl ?? cfg?.ollama_base_url,
+            modelParams: cfg?.modelParams ?? cfg?.model_params,
           });
         } catch {}
 
@@ -14808,6 +14816,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <button
                         className="setup-btn primary"
                         disabled={!boundParamsDirtyRef.current}
+                        style={{ cursor: boundParamsDirtyRef.current ? "pointer" : "not-allowed" }}
                         onClick={() => void saveBoundModelParams(selectedModel)}
                       >
                         Save & Hot-Apply
@@ -15304,7 +15313,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <div className={`agent-progress-strip${resumable ? " paused" : ""}`}>
             <Activity size={15} aria-hidden="true" />
             <span className="agent-progress-status" role="status" aria-live="polite">{status}</span>
-            <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{running ? agentStatusByTab[activeTab] || "Preparing" : progress?.currentStep || progress?.model || "Local agent"}</span>
+            <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{running ? agentStatusByTab[activeTab] || "Preparing" : progress?.currentStep || progress?.model || directBindings?.organizerModel || modelConfig.organizerModel || "Local agent"}</span>
             {running && <span className="agent-progress-count">{elapsed}s</span>}
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
