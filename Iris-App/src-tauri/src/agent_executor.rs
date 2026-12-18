@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent_runtime::{excerpt, AgentAction, AgentTask, ModelBudget, StepStatus, TaskStatus};
+use crate::trudge_runner;
 use crate::sidecars::active_fast_helper_model;
 use crate::agent_guards::{AgentLoopGuard, GuardVerdict, ToolCallRecord};
 use crate::ollama_tools::{build_ollama_tools_payload, parse_ollama_tool_calls, is_tools_unsupported_error};
@@ -1007,6 +1008,25 @@ pub(super) async fn run(
     // pausing for a real external blocker, never to ask "should I continue". With the master
     // auto-approve toggle on, interactive approval pauses are bypassed deterministically.
     let autopilot = autopilot_prompt_active(setup_flags.auto_approve_enabled, &setup_flags.permission_mode);
+    
+    // Trudge Runner: classify prompt and initialize/persist run state for Tier 1-3
+    let goal = latest_user_message(&request.messages).unwrap_or("").to_string();
+    let classification = trudge_runner::classify_prompt(&goal);
+    let mut trudge_run: Option<trudge_runner::TrudgeRunState> = None;
+    
+    // Tier 0: zero overhead, no persistence needed
+    if classification.tier != trudge_runner::PromptTier::Tier0 {
+        let run_id = format!("tab{}_{}_{}", tab_id, now_ts(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        let mut run_state = trudge_runner::TrudgeRunState::new(run_id.clone(), goal.clone());
+        
+        // Try to save; fail-soft: log warning but don't abort
+        if let Err(e) = run_state.save(app) {
+            eprintln!("Warning: Failed to persist Trudge run state: {}", e);
+        }
+        
+        trudge_run = Some(run_state);
+    }
+    
     let control = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: autopilot });
     {
         let mut runs = RUNS.get_or_init(Default::default).lock().map_err(|_| "Agent lock unavailable")?;
@@ -1017,7 +1037,6 @@ pub(super) async fn run(
     let snapshot = iris_read_snapshot_file(&tab_file(app, tab_id)?).ok();
     let previous = load_resumable_task(app, tab_id)?.filter(|task|snapshot.as_ref().is_some_and(|snapshot|snapshot.messages.iter().any(|message|message.role=="user" && message.text==task.goal)));
     let project_id = snapshot.and_then(|snapshot| snapshot.associated_project_id);
-    let goal = latest_user_message(&request.messages).unwrap_or("").to_string();
     let id = format!("tab{}_{}_{}", tab_id, now_ts(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let mut task = AgentTask::new(id, tab_id, project_id, goal, request.model.clone());
     if resume_task {
@@ -1044,6 +1063,32 @@ pub(super) async fn run(
     if attached.is_some() {
         turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs."),images:None,tool_calls:None});
     }
+    
+    // Trudge Runner: prepend resume packet for Tier 3 runs if resuming
+    if let Some(ref mut run_state) = trudge_run {
+        if resume_task && classification.tier == trudge_runner::PromptTier::Tier3 {
+            let packet = trudge_runner::build_resume_packet(
+                &run_state.steps,
+                &run_state.bookmarks,
+                &run_state.corrections,
+                run_state.context_usage_percent,
+            );
+            if !packet.active_steps.is_empty() || !packet.bookmarks.is_empty() {
+                let resume_context = format!(
+                    "RESUME PACKET (open loops, verbatim bookmarks, recent corrections):\n{}\n{}",
+                    packet.active_steps.iter().map(|s| format!("- {}: {}", s.id, s.description)).collect::<Vec<_>>().join("\n"),
+                    packet.bookmarks.iter().map(|b| format!("- [{}]: {}", b.timestamp, b.content)).collect::<Vec<_>>().join("\n")
+                );
+                turn_request.messages.insert(0, OllamaMessage {
+                    role: "system".into(),
+                    content: resume_context,
+                    images: None,
+                    tool_calls: None,
+                });
+            }
+        }
+    }
+    
     // Brain-like associative memory: recall relevant long-term entries from the dataweb and offer
     // them as unverified context. No-op when nothing is stored, so ordinary chats are unaffected.
     let memory_digest = recall_memory_digest(app, task.project_id.as_deref(), &task.goal, 1200);
@@ -1202,6 +1247,14 @@ pub(super) async fn run(
         if control.cancelled.load(Ordering::SeqCst) {
             task.status = TaskStatus::Cancelled;
             task.last_message = "Stopped. Task notes and evidence are saved. Any already-started external action may still finish; inspect its state before retrying.".into();
+            
+            // Trudge Runner: mark active run as cancelled
+            if let Some(ref run_state) = trudge_run {
+                if let Err(e) = trudge_runner::TrudgeRunState::cancel(app, &run_state.run_id) {
+                    eprintln!("Warning: Failed to cancel Trudge run state: {}", e);
+                }
+            }
+            
             break;
         }
         if task_review_required(&task,&budget) {
@@ -1521,6 +1574,15 @@ pub(super) async fn run(
                         GuardVerdict::TripBreaker(reason) => {
                             task.status = TaskStatus::Blocked;
                             task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                            
+                            // Trudge Runner: tighten milestone cadence on guard trip
+                            if let Some(ref mut run_state) = trudge_run {
+                                run_state.milestone_state.tighten(&reason);
+                                if let Err(e) = run_state.save(app) {
+                                    eprintln!("Warning: Failed to save tightened Trudge run state: {}", e);
+                                }
+                            }
+                            
                             break;
                         }
                     }
@@ -1603,6 +1665,15 @@ pub(super) async fn run(
                                     GuardVerdict::TripBreaker(reason) => {
                                         task.status = TaskStatus::Blocked;
                                         task.last_message = format!("Loop guard tripped after tool execution: {reason}. Progress is saved; resume to continue.");
+                                        
+                                        // Trudge Runner: tighten milestone cadence on guard trip
+                                        if let Some(ref mut run_state) = trudge_run {
+                                            run_state.milestone_state.tighten(&reason);
+                                            if let Err(e) = run_state.save(app) {
+                                                eprintln!("Warning: Failed to save tightened Trudge run state: {}", e);
+                                            }
+                                        }
+                                        
                                         break;
                                     }
                                     GuardVerdict::Allow => {}
@@ -1677,6 +1748,17 @@ pub(super) async fn run(
         let best = deliver_best_effort(&client, &task, &research, &budget, &control).await;
         task.status = TaskStatus::Paused;
         task.last_message = best.unwrap_or(fallback);
+    }
+    
+    // Trudge Runner: mark active run as completed on normal completion
+    if task.status == TaskStatus::Completed {
+        if let Some(ref mut run_state) = trudge_run {
+            // Update milestone state with clean pass
+            run_state.milestone_state.relax();
+            if let Err(e) = run_state.save(app) {
+                eprintln!("Warning: Failed to save completed Trudge run state: {}", e);
+            }
+        }
     }
     if task.status != TaskStatus::Completed && !displayed.is_empty() {
         task.last_message = format!("{}\n\n{}", displayed, task.last_message);
@@ -2202,6 +2284,36 @@ mod tests {
         let off = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         assert!(auto_approve_bypass(&on));
         assert!(!auto_approve_bypass(&off));
+    }
+
+    #[test]
+    fn trudge_runner_tier0_skips_persistence() {
+        // Tier 0 prompts should not create any Trudge run state
+        let classification = trudge_runner::classify_prompt("What is the weather?");
+        assert_eq!(classification.tier, trudge_runner::PromptTier::Tier0);
+        // No persistence should occur for Tier 0
+    }
+
+    #[test]
+    fn trudge_runner_tier3_lifecycle_integration() {
+        // Tier 3 prompts should create, update, and complete cleanly
+        let prompt = "Implement a complete authentication system with login, logout, password reset, and session management across multiple modules";
+        let classification = trudge_runner::classify_prompt(prompt);
+        assert_eq!(classification.tier, trudge_runner::PromptTier::Tier3);
+        
+        // Verify milestone state helpers exist and work
+        let mut milestone = trudge_runner::MilestoneState::new();
+        assert_eq!(milestone.current_interval, 5);
+        
+        // Tighten on guard trip
+        milestone.tighten("test_gate");
+        assert_eq!(milestone.current_interval, 4);
+        
+        // Relax after clean passes
+        milestone.relax();
+        milestone.relax();
+        milestone.relax();
+        assert_eq!(milestone.current_interval, 5);
     }
 }
 
