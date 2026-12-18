@@ -149,6 +149,7 @@ fn main() {
                     commands::controller_server::rotate_controller_pin,
                     ollama_discovery::list_ollama_models,
                     ollama_discovery::pull_ollama_model,
+                    ollama_discovery::restart_ollama_server,
                     commands::get_profile_blueprint,
                     commands::get_recommended_model_params,
                     sidecars::get_sidecar_config,

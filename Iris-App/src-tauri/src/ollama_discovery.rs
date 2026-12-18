@@ -284,4 +284,99 @@ mod tests {
         assert!(models[0].quantization.is_none());
         assert!(models[0].modified_at.is_none());
     }
+
+    #[test]
+    fn format_restart_status_counts_models() {
+        assert_eq!(format_restart_status(0), "Ollama restarted and ready (0 models)");
+        assert_eq!(format_restart_status(1), "Ollama restarted and ready (1 model)");
+        assert_eq!(format_restart_status(42), "Ollama restarted and ready (42 models)");
+    }
+
+    #[test]
+    fn normalize_base_url_strips_trailing_slashes() {
+        assert_eq!(normalize_base_url("http://127.0.0.1:11434///"), "http://127.0.0.1:11434");
+        assert_eq!(normalize_base_url("  http://localhost:11434/  "), "http://localhost:11434");
+        assert_eq!(normalize_base_url(""), "");
+    }
+}
+
+/// Format the human-readable status string returned after a successful Ollama restart.
+fn format_restart_status(model_count: usize) -> String {
+    let noun = if model_count == 1 { "model" } else { "models" };
+    format!("Ollama restarted and ready ({} {})", model_count, noun)
+}
+
+/// Normalize a base URL by trimming whitespace and stripping trailing slashes.
+fn normalize_base_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+/// Cleanly stop a running Ollama process, then relaunch it using Iris's environment.
+/// Returns a status string on success or a clear error message.
+#[tauri::command]
+pub async fn restart_ollama_server(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+
+    let base = crate::commands::ollama_base_url(&app);
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    // 1. Attempt a clean stop if Ollama is currently running.
+    let already_online = client
+        .get(format!("{}/api/version", base))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+
+    if already_online {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("pkill").arg("-x").arg("ollama").status();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("killall").arg("ollama").status();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/IM", "ollama.exe", "/F"])
+                .status();
+        }
+
+        // Give the process a moment to release the port.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    }
+
+    // 2. Launch Ollama cleanly using Iris's existing environment path.
+    let mut serve = crate::commands::background_command(crate::commands::resolve_ollama_executable());
+    serve
+        .arg("serve")
+        .env("OLLAMA_HOST", "127.0.0.1:11434")
+        .env("OLLAMA_NUM_PARALLEL", "1");
+    crate::commands::ollama_server_env(&mut serve)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not start Ollama: {e}. Check that Ollama is installed."))?;
+
+    // 3. Poll /api/tags until ready (up to ~6 seconds).
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if let Ok(resp) = client.get(format!("{}/api/tags", base)).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    let models = parse_tags_response(&body);
+                    return Ok(format_restart_status(models.len()));
+                }
+            }
+        }
+    }
+
+    Err("Ollama did not become ready after restart. Check its installation and whether another service owns port 11434.".into())
 }

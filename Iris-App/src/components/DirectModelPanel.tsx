@@ -74,6 +74,8 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
   const [summarizerModel, setSummarizerModel] = useState("");
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [restartingOllama, setRestartingOllama] = useState(false);
+  const [restartStatus, setRestartStatus] = useState<string | null>(null);
 
   useEffect(() => {
     loadAll();
@@ -302,13 +304,40 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
             </select>
           </div>
         </div>
-        <button
-          className="setup-btn"
-          onClick={loadAll}
-          style={{ marginTop: 8, padding: "6px 12px", fontSize: 11 }}
-        >
-          Refresh Models
-        </button>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+          <button
+            className="setup-btn"
+            onClick={loadAll}
+            style={{ padding: "6px 12px", fontSize: 11 }}
+          >
+            Refresh Models
+          </button>
+          <button
+            className="setup-btn"
+            onClick={async () => {
+              setRestartingOllama(true);
+              setRestartStatus(null);
+              try {
+                const result = await invoke<string>("restart_ollama_server");
+                setRestartStatus(result);
+                setTimeout(() => loadAll(), 600);
+              } catch (e: any) {
+                setRestartStatus("Failed: " + (e?.message || e));
+              } finally {
+                setRestartingOllama(false);
+              }
+            }}
+            disabled={restartingOllama}
+            style={{ padding: "6px 12px", fontSize: 11 }}
+          >
+            {restartingOllama ? "Restarting Ollama…" : "Start / Restart Ollama"}
+          </button>
+        </div>
+        {restartStatus && (
+          <div style={{ marginTop: 6, fontSize: 11, color: restartStatus.startsWith("Failed") ? "#ff9999" : "#7dd87d" }}>
+            {restartStatus}
+          </div>
+        )}
       </div>
 
       <div style={{ marginBottom: 16 }}>

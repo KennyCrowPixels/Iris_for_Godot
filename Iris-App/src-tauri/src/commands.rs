@@ -1,6 +1,6 @@
 ﻿use std::process::{Command, Stdio};
 
-fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(super) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
   let mut command=Command::new(program);
   command.stdin(Stdio::null());
   #[cfg(target_os = "windows")]
@@ -3026,7 +3026,7 @@ fn mcp_http_request(target_url: &str, method: &str, params: Value) -> Result<Val
   Ok(body.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn resolve_ollama_executable() -> String {
+pub(super) fn resolve_ollama_executable() -> String {
   if cfg!(target_os = "macos") {
     if let Some(path) = crate::platform_macos::ollama_candidates(dirs::home_dir()).into_iter().find(|path|path.exists()) {
       return path.to_string_lossy().to_string();

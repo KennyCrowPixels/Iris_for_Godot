@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
 
 type EmbedderSidecarConfig = {
   enabled: boolean;
@@ -50,6 +51,23 @@ type SidecarHealthReport = {
   autocompleteFim: SidecarProbeItem;
 };
 
+type PullProgress = {
+  model: string;
+  status: string;
+  completed: number;
+  total: number;
+  percent: number;
+  done: boolean;
+  error?: string | null;
+};
+
+type PullState = {
+  pulling: boolean;
+  percent: number;
+  status: string;
+  error?: string | null;
+};
+
 export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (config: SidecarConfig) => void }) {
   const [config, setConfig] = useState<SidecarConfig | null>(null);
   const [healthReport, setHealthReport] = useState<SidecarHealthReport | null>(null);
@@ -59,6 +77,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
   const [datawebStatus, setDatawebStatus] = useState<any>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [pullStates, setPullStates] = useState<Record<string, PullState>>({});
 
   useEffect(() => {
     loadConfig();
@@ -157,6 +176,81 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
         [field]: value,
       },
     });
+  }
+
+  function isModelMissing(detail: string): boolean {
+    const lower = detail.toLowerCase();
+    return lower.includes("not found") || lower.includes("not installed");
+  }
+
+  function getPullState(key: string): PullState | undefined {
+    return pullStates[key];
+  }
+
+  async function handlePullModel(section: keyof SidecarConfig, baseUrl: string, model: string) {
+    const trimmedModel = model.trim();
+    if (!trimmedModel) return;
+    const key = section;
+    setPullStates((prev) => ({ ...prev, [key]: { pulling: true, percent: 0, status: "Starting pull…" } }));
+
+    let unlisten: UnlistenFn | null = null;
+    try {
+      unlisten = await listen<PullProgress>("ollama-pull-progress", (event) => {
+        const payload = event.payload;
+        if (payload.model !== trimmedModel) return;
+        setPullStates((prev) => ({
+          ...prev,
+          [key]: {
+            pulling: !payload.done,
+            percent: payload.percent,
+            status: payload.status,
+            error: payload.error,
+          },
+        }));
+      });
+
+      await invoke("pull_ollama_model", { baseUrl, model: trimmedModel });
+
+      // Re-probe after successful pull so the card flips to green automatically.
+      setTimeout(() => handleTest(), 400);
+    } catch (e: any) {
+      setPullStates((prev) => ({
+        ...prev,
+        [key]: { pulling: false, percent: 0, status: "", error: e?.message || String(e) },
+      }));
+    } finally {
+      if (unlisten) unlisten();
+    }
+  }
+
+  function renderPullControl(section: keyof SidecarConfig, baseUrl: string, model: string, probe?: SidecarProbeItem) {
+    const state = getPullState(section);
+    const missing = probe && !probe.ok && isModelMissing(probe.detail);
+    const canPull = model.trim().length > 0 && (!probe || missing);
+    if (!canPull && !state) return null;
+
+    return (
+      <div style={{ marginTop: 8 }}>
+        {state?.pulling ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--app-text)" }}>
+            <span>Pulling {model}… {Math.round(state.percent)}%</span>
+            <div style={{ flex: 1, height: 6, background: "var(--app-input-bg)", borderRadius: 3, overflow: "hidden" }}>
+              <div style={{ width: `${state.percent}%`, height: "100%", background: "var(--app-accent, #64d6b3)", transition: "width 0.2s" }} />
+            </div>
+          </div>
+        ) : state?.error ? (
+          <div style={{ fontSize: 11, color: "#f44336" }}>{state.error}</div>
+        ) : (
+          <button
+            className="setup-btn"
+            onClick={() => handlePullModel(section, baseUrl, model)}
+            style={{ fontSize: 11, padding: "4px 8px" }}
+          >
+            Pull {model}
+          </button>
+        )}
+      </div>
+    );
   }
 
   function renderProbeBadge(item: SidecarProbeItem) {
@@ -312,6 +406,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
             />
           </div>
         </div>
+        {renderPullControl("embedder", config.embedder.baseUrl, config.embedder.model, healthReport?.embedder)}
       </div>
 
       {/* Qdrant */}
@@ -525,6 +620,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
             />
           </div>
         </div>
+        {renderPullControl("fastHelper", config.fastHelper.baseUrl, config.fastHelper.model, healthReport?.fastHelper)}
       </div>
 
       {/* Autocomplete FIM */}
@@ -601,6 +697,7 @@ export function SidecarSettingsPanel({ onSidecarChange }: { onSidecarChange?: (c
             />
           </div>
         </div>
+        {renderPullControl("autocompleteFim", config.autocompleteFim.baseUrl, config.autocompleteFim.model, healthReport?.autocompleteFim)}
       </div>
     </div>
   );

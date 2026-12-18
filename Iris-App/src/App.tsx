@@ -39,6 +39,7 @@ import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
+import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { summarizeExchange } from "./lib/summarize";
 
 declare global {
@@ -12316,6 +12317,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       ))}
                     </div>
                   )}
+
+                  {msg.role === "llm" && msg.thinkingLog && typeof msg.thinkingLog === "object" ? (
+                    <ReasoningDrawer
+                      log={msg.thinkingLog as IrisMessageThinkingLog}
+                      title={`${assistantLabel} reasoning`}
+                      timestamp={formatMessageTimestamp(msg.time) || undefined}
+                    />
+                  ) : null}
                 </div>
               );
             })}
