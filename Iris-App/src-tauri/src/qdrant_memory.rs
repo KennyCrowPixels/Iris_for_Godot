@@ -804,6 +804,132 @@ fn map_scope_to_layer(scope: &str) -> (String, Option<String>, Option<u64>, Opti
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sprint 3D-2a: Disposable IrisWeb vector accelerator collection
+// ---------------------------------------------------------------------------
+
+/// Dedicated collection for the disposable `.irisweb` vector index.
+/// Kept separate from `iris_dataweb` so a rebuild never touches Dataweb points.
+pub const IRISWEB_COLLECTION: &str = "iris_irisweb";
+
+/// Build the api-key header map from a Qdrant config (shared convention).
+fn build_qdrant_headers(qdrant: &crate::sidecars::QdrantSidecarConfig) -> Result<reqwest::header::HeaderMap, String> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = qdrant.api_key {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            headers.insert(
+                "api-key",
+                reqwest::header::HeaderValue::from_str(trimmed).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    Ok(headers)
+}
+
+/// Ensure the `iris_irisweb` collection exists with the configured dims.
+pub async fn ensure_irisweb_collection(
+    qdrant: &crate::sidecars::QdrantSidecarConfig,
+    dims: u32,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let headers = build_qdrant_headers(qdrant)?;
+
+    let base = qdrant.url.trim_end_matches('/');
+    let check_url = format!("{base}/collections/{IRISWEB_COLLECTION}");
+    match client.get(&check_url).headers(headers.clone()).send().await {
+        Ok(resp) if resp.status().is_success() => return Ok(()),
+        Ok(resp) if resp.status().as_u16() == 404 => {}
+        _ => return Err("Qdrant unreachable".to_string()),
+    }
+
+    let create_body = json!({
+        "vectors": { "size": dims, "distance": "Cosine" }
+    });
+    let resp = client
+        .put(&check_url)
+        .headers(headers)
+        .json(&create_body)
+        .send()
+        .await
+        .map_err(|e| format!("Qdrant create collection failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Qdrant create collection returned {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// Search the `iris_irisweb` collection scoped strictly to one `.irisweb`
+/// scope stem (payload `scope` keyword). Returns `(node_id, score)` pairs.
+/// An `Err` result means Qdrant/embedder is unreachable — callers must fall
+/// back to pure `.irisweb` graph scoring.
+pub async fn search_irisweb_collection(
+    sidecars: &crate::sidecars::SidecarConfig,
+    scope_stem: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
+        return Err("Embedder or Qdrant sidecar disabled".to_string());
+    }
+
+    let query_embedding = embed_text(&sidecars.embedder, query).await?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let headers = build_qdrant_headers(&sidecars.qdrant)?;
+
+    let search_body = json!({
+        "vector": query_embedding,
+        "limit": limit,
+        "score_threshold": 0.35,
+        "with_payload": true,
+        "filter": {
+            "must": [
+                { "key": "scope", "match": { "value": scope_stem } }
+            ]
+        }
+    });
+
+    let url = format!(
+        "{}/collections/{}/points/search",
+        sidecars.qdrant.url.trim_end_matches('/'),
+        IRISWEB_COLLECTION
+    );
+    let response = client
+        .post(&url)
+        .headers(headers)
+        .json(&search_body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let value: Value = response.json().await.map_err(|e| e.to_string())?;
+
+    let mut hits = Vec::new();
+    if let Some(results) = value.get("result").and_then(Value::as_array) {
+        for result in results {
+            let score = result.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let node_id = result
+                .get("payload")
+                .and_then(|p| p.get("node_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !node_id.is_empty() {
+                hits.push((node_id, score));
+            }
+        }
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

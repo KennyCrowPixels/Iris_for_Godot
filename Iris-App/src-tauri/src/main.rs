@@ -180,6 +180,8 @@ fn main() {
                     irisweb_graph::irisweb_apply_correction,
                     irisweb_graph::irisweb_export_snapshot,
                     irisweb_graph::irisweb_import_snapshot,
+                    irisweb_graph::irisweb_rebuild_qdrant_index,
+                    irisweb_graph::irisweb_hybrid_query,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -836,6 +836,307 @@ pub fn irisweb_import_snapshot(app: tauri::AppHandle, json: String) -> Result<us
 }
 
 // ---------------------------------------------------------------------------
+// Sprint 3D-2a: Disposable Qdrant vector accelerator over .irisweb
+// ---------------------------------------------------------------------------
+
+/// Result of rebuilding the disposable Qdrant vector index for one scope.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QdrantRebuildResult {
+    pub indexed: usize,
+    pub skipped_superseded: usize,
+    pub qdrant_online: bool,
+    pub error: Option<String>,
+}
+
+/// Deterministic u64 point id for an `.irisweb` node inside the
+/// `iris_irisweb` collection. The scope stem keeps Project A points from
+/// ever colliding with Project B points.
+pub fn deterministic_point_id_for_irisweb(scope: &IrisWebScope, node_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "irisweb".hash(&mut hasher);
+    scope.file_stem().hash(&mut hasher);
+    node_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Partition a scope's nodes into (active nodes to index, superseded/inactive
+/// nodes to skip). Strict scope isolation: only the given scope is considered.
+pub fn partition_active_for_reindex(nodes: &[NeuralNode]) -> (Vec<NeuralNode>, usize) {
+    let mut active = Vec::new();
+    let mut skipped = 0usize;
+    for node in nodes {
+        if node.active && node.superseded_by.is_none() {
+            active.push(node.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    active.sort_by(|a, b| a.id.cmp(&b.id));
+    (active, skipped)
+}
+
+/// Rebuild the disposable Qdrant vector index for one scope from the
+/// `.irisweb` graph. Qdrant is strictly a rebuildable accelerator: this
+/// never mutates `.irisweb` and never panics when Qdrant or the embedder
+/// is offline — it returns a clean structured result instead.
+pub async fn rebuild_qdrant_from_irisweb(
+    app: &tauri::AppHandle,
+    scope: &IrisWebScope,
+) -> Result<QdrantRebuildResult, String> {
+    let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
+    if !sidecars.embedder.enabled || !sidecars.qdrant.enabled {
+        return Ok(QdrantRebuildResult {
+            indexed: 0,
+            skipped_superseded: 0,
+            qdrant_online: false,
+            error: Some("Embedder or Qdrant sidecar disabled".into()),
+        });
+    }
+
+    // Read the scope's graph (source of truth). Never write to .irisweb here.
+    let nodes = with_graph(app, |g| g.list_nodes(scope, false))?;
+    let (active, skipped_superseded) = partition_active_for_reindex(&nodes);
+
+    // Probe Qdrant reachability first; offline is a clean no-op.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(ref api_key) = sidecars.qdrant.api_key {
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(trimmed) {
+                headers.insert("api-key", val);
+            }
+        }
+    }
+    let base = sidecars.qdrant.url.trim_end_matches('/');
+    let online = client
+        .get(format!("{base}/collections"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    if !online {
+        return Ok(QdrantRebuildResult {
+            indexed: 0,
+            skipped_superseded,
+            qdrant_online: false,
+            error: Some("Qdrant unreachable".into()),
+        });
+    }
+
+    // Ensure the dedicated irisweb collection exists (dims from configured embedder).
+    let dims = sidecars.embedder.dimensions;
+    crate::qdrant_memory::ensure_irisweb_collection(&sidecars.qdrant, dims).await?;
+
+    // Clear ONLY this scope's points (strict scope isolation), then re-upsert.
+    let scope_stem = scope.file_stem();
+    let delete_body = serde_json::json!({
+        "filter": { "must": [ { "key": "scope", "match": { "value": scope_stem } } ] }
+    });
+    let _ = client
+        .post(format!("{base}/collections/iris_irisweb/points/delete?wait=true"))
+        .headers(headers.clone())
+        .json(&delete_body)
+        .send()
+        .await;
+
+    let mut indexed = 0usize;
+    for node in &active {
+        let text = format!("{} {}", node.summary, node.entity_tags.join(" "));
+        let embedding = match crate::qdrant_memory::embed_text(&sidecars.embedder, &text).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(QdrantRebuildResult {
+                    indexed,
+                    skipped_superseded,
+                    qdrant_online: true,
+                    error: Some(format!("Embedding failed: {e}")),
+                });
+            }
+        };
+        let point_id = deterministic_point_id_for_irisweb(scope, &node.id);
+        let payload = serde_json::json!({
+            "scope": scope_stem,
+            "node_id": node.id,
+            "kind": format!("{:?}", node.kind).to_lowercase(),
+            "summary": node.summary,
+            "entity_tags": node.entity_tags,
+            "confidence": node.confidence,
+            "utility_weight": node.utility_weight,
+            "provenance": format!("{:?}", node.provenance),
+            "active": node.active,
+        });
+        let point = serde_json::json!({
+            "id": point_id,
+            "vector": embedding,
+            "payload": payload,
+        });
+        let _ = client
+            .put(format!("{base}/collections/iris_irisweb/points?wait=true"))
+            .headers(headers.clone())
+            .json(&vec![point])
+            .send()
+            .await;
+        indexed += 1;
+    }
+
+    Ok(QdrantRebuildResult {
+        indexed,
+        skipped_superseded,
+        qdrant_online: true,
+        error: None,
+    })
+}
+
+/// Hybrid recall result: `.irisweb` nodes re-ranked with Qdrant vector
+/// candidates when online, pure graph scoring when offline.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridRecallHit {
+    pub node: NeuralNode,
+    pub activation: f32,
+    pub vector_score: Option<f32>,
+    pub source: String,
+}
+
+/// Hydrate + re-rank a simulated vector hit list against `.irisweb` as the
+/// source of truth. Candidates whose node is missing, `active == false`, or
+/// superseded are dropped. Re-ranking uses confidence, utility weight,
+/// provenance authority, decay, and spreading activation (graph hits).
+pub fn hydrate_and_rerank(
+    graph_hits: &[GraphQueryHit],
+    vector_candidates: &[(String, f32)],
+    nodes: &HashMap<String, NeuralNode>,
+) -> Vec<HybridRecallHit> {
+    let now = now_ts();
+    let mut merged: HashMap<String, HybridRecallHit> = HashMap::new();
+
+    // Graph hits are always truth: seed with their activations.
+    for hit in graph_hits {
+        if !hit.node.active || hit.node.superseded_by.is_some() {
+            continue;
+        }
+        merged.insert(
+            hit.node.id.clone(),
+            HybridRecallHit {
+                node: hit.node.clone(),
+                activation: hit.activation,
+                vector_score: None,
+                source: "graph".to_string(),
+            },
+        );
+    }
+
+    // Vector candidates: drop missing/inactive/superseded, boost activation.
+    for (node_id, score) in vector_candidates {
+        let Some(node) = nodes.get(node_id) else { continue };
+        if !node.active || node.superseded_by.is_some() {
+            continue;
+        }
+        let provenance_bonus = match node.provenance {
+            Provenance::User | Provenance::ToolVerified => 1.0,
+            Provenance::Iris => 0.85,
+            Provenance::ExternalAgent => 0.7,
+        };
+        let decayed = time_decay(node.decay_rate, days_between(&node.last_accessed_at, &now));
+        let rerank = *score
+            * node.confidence.clamp(0.0, 1.0)
+            * (0.5 + 0.5 * node.utility_weight.clamp(0.0, 1.0))
+            * provenance_bonus
+            * decayed;
+        merged
+            .entry(node_id.clone())
+            .and_modify(|h| {
+                h.vector_score = Some(*score);
+                h.activation = h.activation.max(rerank);
+                if h.source == "graph" {
+                    h.source = "hybrid".to_string();
+                }
+            })
+            .or_insert_with(|| HybridRecallHit {
+                node: node.clone(),
+                activation: rerank,
+                vector_score: Some(*score),
+                source: "vector".to_string(),
+            });
+    }
+
+    let mut hits: Vec<HybridRecallHit> = merged.into_values().collect();
+    hits.sort_by(|a, b| b.activation.total_cmp(&a.activation).then(a.node.id.cmp(&b.node.id)));
+    hits
+}
+
+/// Hybrid recall: query Qdrant for vector candidates when online, hydrate
+/// against `.irisweb` truth, and fall back cleanly to pure graph scoring
+/// when Qdrant is offline or returns no matches.
+pub async fn query_hybrid_irisweb(
+    app: &tauri::AppHandle,
+    scope: &IrisWebScope,
+    query_text: &str,
+    max_hops: u32,
+    limit: usize,
+) -> Result<Vec<HybridRecallHit>, String> {
+    let sidecars = crate::sidecars::get_sidecar_config(app.clone())?;
+
+    // Pure graph scoring path (also the offline fallback).
+    let graph_hits = with_graph(app, |g| g.query(&[scope.clone()], query_text, max_hops, limit))?;
+    let nodes = with_graph(app, |g| g.list_nodes(scope, false))?;
+    let node_map: HashMap<String, NeuralNode> = nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+
+    let mut vector_candidates: Vec<(String, f32)> = Vec::new();
+    if sidecars.embedder.enabled && sidecars.qdrant.enabled {
+        if let Ok(cands) =
+            crate::qdrant_memory::search_irisweb_collection(&sidecars, &scope.file_stem(), query_text, limit).await
+        {
+            vector_candidates = cands;
+        }
+    }
+
+    if vector_candidates.is_empty() {
+        // Clean fallback: pure .irisweb graph scoring.
+        return Ok(graph_hits
+            .into_iter()
+            .map(|h| HybridRecallHit {
+                node: h.node,
+                activation: h.activation,
+                vector_score: None,
+                source: "graph".to_string(),
+            })
+            .collect());
+    }
+
+    Ok(hydrate_and_rerank(&graph_hits, &vector_candidates, &node_map))
+}
+
+#[tauri::command]
+pub async fn irisweb_rebuild_qdrant_index(
+    app: tauri::AppHandle,
+    scope: String,
+) -> Result<QdrantRebuildResult, String> {
+    let parsed = IrisWebScope::parse(&scope)?;
+    rebuild_qdrant_from_irisweb(&app, &parsed).await
+}
+
+#[tauri::command]
+pub async fn irisweb_hybrid_query(
+    app: tauri::AppHandle,
+    scope: String,
+    query: String,
+    max_hops: Option<u32>,
+    limit: Option<usize>,
+) -> Result<Vec<HybridRecallHit>, String> {
+    let parsed = IrisWebScope::parse(&scope)?;
+    query_hybrid_irisweb(&app, &parsed, &query, max_hops.unwrap_or(2), limit.unwrap_or(10)).await
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1040,5 +1341,116 @@ mod tests {
         assert!(!stem.contains("..") && !stem.contains('/'), "unsafe stem: {stem}");
 
         let _ = fs::remove_dir_all(temp_root("unused"));
+    }
+
+    // 5. Sprint 3D-2a: Rebuild filter logic (active-only, superseded counted)
+
+    #[test]
+    fn rebuild_filter_indexes_only_active_nodes_and_counts_superseded() {
+        let root = temp_root("rebuild_filter");
+        let scope = IrisWebScope::Project("rebuild".into());
+        let mut graph = IrisWebGraph::open(root.clone()).unwrap();
+
+        graph.upsert_node(pref_node("r-old", scope.clone(), "Old rule: always tabs", Provenance::User)).unwrap();
+        graph.upsert_node(pref_node("r-a", scope.clone(), "Active fact alpha", Provenance::User)).unwrap();
+        graph.upsert_node(pref_node("r-b", scope.clone(), "Active fact beta", Provenance::Iris)).unwrap();
+        // Explicit correction supersedes r-old.
+        graph
+            .apply_correction("r-old", pref_node("r-new", scope.clone(), "Corrected: always spaces", Provenance::User))
+            .unwrap();
+
+        let nodes = graph.list_nodes(&scope, false).unwrap();
+        let map: HashMap<String, NeuralNode> = nodes.iter().cloned().map(|n| (n.id.clone(), n)).collect();
+        let (active, skipped) = partition_active_for_reindex(&nodes);
+
+        let ids: Vec<&str> = active.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"r-a") && ids.contains(&"r-b") && ids.contains(&"r-new"), "active nodes missing: {ids:?}");
+        assert!(!ids.contains(&"r-old"), "superseded node must not be indexed: {ids:?}");
+        assert_eq!(skipped, 1, "exactly the superseded node must be counted");
+
+        // Deterministic point ids are scope-isolated.
+        let pa = deterministic_point_id_for_irisweb(&scope, "r-a");
+        let pb = deterministic_point_id_for_irisweb(&IrisWebScope::Project("other".into()), "r-a");
+        assert_ne!(pa, pb, "point ids must be isolated per scope");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 6. Sprint 3D-2a: Hydration drops stale/superseded vector candidates
+
+    #[test]
+    fn hydration_drops_stale_and_superseded_vector_candidates() {
+        let root = temp_root("hydrate");
+        let scope = IrisWebScope::Project("hydrate".into());
+        let mut graph = IrisWebGraph::open(root.clone()).unwrap();
+
+        graph.upsert_node(pref_node("h-live", scope.clone(), "Live vector candidate", Provenance::User)).unwrap();
+        graph.upsert_node(pref_node("h-old", scope.clone(), "Superseded vector candidate", Provenance::User)).unwrap();
+        graph
+            .apply_correction("h-old", pref_node("h-new", scope.clone(), "Correction node", Provenance::User))
+            .unwrap();
+
+        let nodes = graph.list_nodes(&scope, false).unwrap();
+        let map: HashMap<String, NeuralNode> = nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+        // "h-gone" is intentionally absent from the map: a stale vector point
+        // whose truth node no longer exists in .irisweb.
+
+        // Simulated vector hit list: live, missing, superseded, plus a graph-only node.
+        let graph_hits = vec![GraphQueryHit {
+            node: map.get("h-new").unwrap().clone(),
+            activation: 0.4,
+            hops: 0,
+        }];
+        let candidates = vec![
+            ("h-live".to_string(), 0.9f32),
+            ("h-gone".to_string(), 0.8f32),   // missing from .irisweb -> dropped
+            ("h-old".to_string(), 0.95f32),   // superseded -> dropped
+        ];
+
+        let hits = hydrate_and_rerank(&graph_hits, &candidates, &map);
+        let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
+        assert!(ids.contains(&"h-live"), "live candidate missing: {ids:?}");
+        assert!(ids.contains(&"h-new"), "graph-only node missing: {ids:?}");
+        assert!(!ids.contains(&"h-gone"), "missing node must be dropped: {ids:?}");
+        assert!(!ids.contains(&"h-old"), "superseded candidate must be dropped: {ids:?}");
+
+        let live = hits.iter().find(|h| h.node.id == "h-live").unwrap();
+        assert_eq!(live.vector_score, Some(0.9), "vector score must be attached");
+        let new_hit = hits.iter().find(|h| h.node.id == "h-new").unwrap();
+        assert_eq!(new_hit.source, "graph", "graph-only hit stays graph-sourced");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 7. Sprint 3D-2a: Offline fallback returns valid graph results
+
+    #[test]
+    fn offline_fallback_returns_valid_graph_results() {
+        let root = temp_root("offline_fallback");
+        let scope = IrisWebScope::Project("offline".into());
+        let mut graph = IrisWebGraph::open(root.clone()).unwrap();
+
+        graph.upsert_node(pref_node("o-1", scope.clone(), "Offline graph scoring fact", Provenance::User)).unwrap();
+        graph.upsert_node(pref_node("o-2", scope.clone(), "Another offline fact", Provenance::Iris)).unwrap();
+
+        // Pure graph scoring works with zero Qdrant involvement.
+        let hits = graph.query(&[scope.clone()], "offline fact", 2, 10).unwrap();
+        assert!(!hits.is_empty(), "graph query must return hits offline");
+        for h in &hits {
+            assert!(h.node.active, "offline recall surfaced inactive node");
+            assert!(h.node.superseded_by.is_none(), "offline recall surfaced superseded node");
+        }
+
+        // Hydration with an empty vector candidate list == pure graph path.
+        let nodes = graph.list_nodes(&scope, false).unwrap();
+        let map: HashMap<String, NeuralNode> = nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+        let reranked = hydrate_and_rerank(&hits, &[], &map);
+        assert_eq!(reranked.len(), hits.len(), "offline rerank must preserve graph hits");
+        for h in &reranked {
+            assert_eq!(h.source, "graph");
+            assert_eq!(h.vector_score, None);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
