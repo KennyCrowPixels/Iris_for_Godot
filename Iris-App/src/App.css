@@ -2176,3 +2176,265 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   background: var(--app-input-bg, #f5f5f5);
   border-color: var(--app-border, #cccccc);
 }
+
+/* Trudge Status Panel */
+.trudge-status-panel {
+  padding: 12px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  margin-bottom: 12px;
+}
+
+.trudge-idle-state {
+  text-align: center;
+  padding: 20px 12px;
+  color: var(--app-muted);
+  font-size: 13px;
+}
+
+.trudge-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.trudge-header h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text);
+}
+
+.trudge-run-selector {
+  font-size: 11px;
+  padding: 4px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: var(--app-input-bg);
+  color: var(--app-text);
+}
+
+.trudge-tier-badge {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(var(--app-accent-rgb), 0.08);
+  border: 1px solid var(--app-border);
+  border-radius: 5px;
+  margin-bottom: 12px;
+}
+
+.tier-label {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--app-accent);
+}
+
+.context-usage {
+  font-size: 11px;
+  color: var(--app-muted);
+}
+
+.trudge-skeleton-steps {
+  margin-bottom: 12px;
+}
+
+.trudge-skeleton-steps h4 {
+  margin: 0 0 8px 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--app-text);
+}
+
+.steps-list {
+  display: grid;
+  gap: 6px;
+}
+
+.step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--app-input-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.step-icon {
+  flex-shrink: 0;
+  font-weight: 700;
+  width: 16px;
+  text-align: center;
+}
+
+.step-completed .step-icon { color: var(--app-success, #4ade80); }
+.step-inprogress .step-icon { color: var(--app-accent); }
+.step-failed .step-icon { color: var(--app-error, #f87171); }
+.step-pending .step-icon { color: var(--app-muted); }
+
+.step-desc {
+  flex: 1;
+  color: var(--app-text);
+  line-height: 1.4;
+}
+
+.trudge-milestone {
+  margin-bottom: 12px;
+  padding: 8px;
+  background: var(--app-input-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+}
+
+.trudge-milestone h4 {
+  margin: 0 0 6px 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--app-text);
+}
+
+.milestone-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--app-muted);
+}
+
+.failed-gate {
+  color: var(--app-error, #f87171);
+}
+
+.trudge-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.trudge-btn {
+  flex: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.trudge-resume-btn {
+  background: var(--app-accent);
+  color: var(--app-panel-bg);
+  border-color: var(--app-accent);
+}
+
+.trudge-resume-btn:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.trudge-cancel-btn {
+  background: transparent;
+  color: var(--app-text);
+}
+
+.trudge-cancel-btn:hover:not(:disabled) {
+  background: var(--app-input-bg);
+}
+
+.trudge-error {
+  padding: 8px 12px;
+  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid var(--app-error, #f87171);
+  border-radius: 4px;
+  color: var(--app-error, #f87171);
+  font-size: 11px;
+  margin-bottom: 12px;
+}
+
+.trudge-adaptation-notes {
+  margin-top: 12px;
+}
+
+.notes-toggle {
+  width: 100%;
+  padding: 8px 12px;
+  background: var(--app-input-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  color: var(--app-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.notes-toggle:hover {
+  background: var(--app-surface);
+}
+
+.notes-list {
+  margin-top: 8px;
+  display: grid;
+  gap: 8px;
+}
+
+.no-notes {
+  padding: 12px;
+  text-align: center;
+  color: var(--app-muted);
+  font-size: 12px;
+}
+
+.note-item {
+  padding: 10px;
+  background: var(--app-input-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+}
+
+.note-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+
+.note-provenance {
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 10px;
+}
+
+.note-confidence {
+  color: var(--app-muted);
+}
+
+.note-clear-btn {
+  margin-left: auto;
+  padding: 3px 8px;
+  background: transparent;
+  border: 1px solid var(--app-border);
+  border-radius: 3px;
+  color: var(--app-muted);
+  font-size: 10px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.note-clear-btn:hover {
+  background: var(--app-surface);
+  color: var(--app-text);
+}
+
+.note-content {
+  font-size: 12px;
+  color: var(--app-text);
+  line-height: 1.4;
+}

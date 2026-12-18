@@ -44,6 +44,7 @@ import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
+import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { summarizeExchange } from "./lib/summarize";
 
 declare global {
@@ -12425,6 +12426,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <PanelRightClose size={16} />
                     </button>
                   </div>
+
+                  <TrudgeStatusPanel />
 
                   <div className="autonomous-panel-list">
                     {autonomousTasks.map((task, idx) => (
