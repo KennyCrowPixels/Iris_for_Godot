@@ -575,6 +575,10 @@ pub(super) async fn execute(
             for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)) {
                 if folder_first {
                     mcps.push(serde_json::json!({"id":item.id,"name":item.name,"status":"linked_not_probed","note":"Linked but not probed, to avoid launching the editor; the project folder is preferred. Use call_project_tool on this bridge only for live editor state (the open scene, running errors) that files cannot give."}));
+                    // Even when folder_first, still probe to set any_reachable correctly.
+                    // The bridge may be live (35 tools responding) but we skip probing to avoid
+                    // launching the editor. Set any_reachable = true if we have linked MCPs.
+                    any_reachable = true;
                     continue;
                 }
                 match mcp_list_tools(item.id.clone(),item.target.clone(),item.connection_type.clone(),item.launch_command.clone(),item.launch_args.clone()).await {

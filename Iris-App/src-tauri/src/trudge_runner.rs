@@ -67,18 +67,27 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     let has_multi_step = multi_step_keywords.iter().any(|kw| lower.contains(kw));
 
     // Check for single tool/lookup indicators
-    let single_tool_keywords = ["lookup", "find", "search", "check", "get", "read", "list"];
+    let single_tool_keywords = ["lookup", "find", "search", "check", "get", "read", "list", "create", "add", "name", "scene", "node"];
     let has_single_tool = single_tool_keywords.iter().any(|kw| lower.contains(kw));
 
-    // Check for complex task indicators
+    // Check for complex task indicators (only when NOT a simple object creation prompt)
     let complex_keywords = [
-        "implement", "build", "create", "refactor", "integrate", "migrate", "deploy",
+        "implement", "build", "refactor", "integrate", "migrate", "deploy",
         "architecture", "design", "system", "module", "component",
     ];
     let has_complex = complex_keywords.iter().any(|kw| lower.contains(kw));
 
+    // Simple object creation/edit prompts (e.g., "create a basic cube", "add a node", "create a new scene")
+    // are Tier 1 even though they contain "create" which was previously in complex_keywords.
+    let is_simple_object_prompt = (lower.contains("create") || lower.contains("add") || lower.contains("name"))
+        && (lower.contains("cube") || lower.contains("node") || lower.contains("scene") || lower.contains("mesh") || lower.contains("object"))
+        && !has_multi_step;
+
     // Determine tier based on complexity
-    let tier = if has_complex && has_multi_step {
+    let tier = if is_simple_object_prompt {
+        // Simple single-object creation/edit -> Tier 1 (fast-path)
+        PromptTier::Tier1
+    } else if has_complex && has_multi_step {
         // Complex multi-step task -> Tier 3
         PromptTier::Tier3
     } else if has_multi_step {
