@@ -1927,8 +1927,12 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
         if !has_ssh {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("ssh_action"));
         }
-        // Remove project_files if no repository is linked AND no local folder is set.
-        if !has_repos && !has_local_folder {
+        // Remove project_files if no repository is linked.
+        // The runtime check in linked_root() requires a repository (not just a local folder)
+        // to emit "Repository is not enabled and linked to this project".
+        // Align the advertisement gate with the runtime precondition so project_files is
+        // NEVER advertised when it would immediately fail with that error.
+        if !has_repos {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("project_files"));
         }
         // Remove clone_repository unless repos are enabled and network is available AND user explicitly requested cloning.
@@ -1974,7 +1978,29 @@ async fn run_tool(
         "agent_proficiency" => skill_report(app),
         "describe_tool" => {
             let requested = args.get("tool").and_then(Value::as_str).ok_or("tool name is required")?;
-            schemas.iter().find(|schema|schema.pointer("/function/name").and_then(Value::as_str)==Some(requested)).cloned().ok_or("Tool is not enabled")?
+            // First check built-in Rust tools.
+            if let Some(schema) = schemas.iter().find(|schema|schema.pointer("/function/name").and_then(Value::as_str)==Some(requested)).cloned() {
+                schema
+            } else {
+                // Check the runtime MCP tool cache for cached MCP tools.
+                let cached = agent_tools::find_cached_mcp_tool(requested).ok_or_else(|| format!("Tool '{requested}' is not enabled and not found in any cached MCP bridge."))?;
+                // Return the full untruncated description and inputSchema plus the exact call_project_tool invocation shape.
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": cached.name,
+                        "description": cached.description,
+                        "parameters": cached.input_schema,
+                        "annotations": cached.annotations,
+                        "callShape": {
+                            "tool_name": cached.name,
+                            "arguments": {},
+                            "effect": if cached.annotations.get("readOnlyHint").and_then(Value::as_bool).unwrap_or(false) { "read" } else { "write" }
+                        },
+                        "note": "This is an MCP tool. Use call_project_tool with the exact tool_name and arguments built from the inputSchema properties."
+                    }
+                })
+            }
         }
         "consult_model" => {
             let role = args["role"].as_str().unwrap_or("");

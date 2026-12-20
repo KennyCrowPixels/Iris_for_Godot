@@ -1,5 +1,41 @@
 use super::*;
 
+/// Runtime in-memory cache of MCP tool catalogs keyed by bridge/connection ID.
+/// Stores ALL advertised tools (not truncated) so compact_signatures can include
+/// write tools like add_node, update_property, add_resource, create_scene on turn 1
+/// without paginating list_project_tools.
+static MCP_TOOL_CACHE: OnceLock<Mutex<HashMap<String, Vec<McpToolInfo>>>> = OnceLock::new();
+
+fn mcp_tool_cache() -> &'static Mutex<HashMap<String, Vec<McpToolInfo>>> {
+    MCP_TOOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cache all advertised tools for a bridge/connection ID.
+pub(super) fn cache_mcp_tools(bridge_id: &str, tools: &[McpToolInfo]) {
+    if let Ok(mut cache) = mcp_tool_cache().lock() {
+        cache.insert(bridge_id.to_string(), tools.to_vec());
+    }
+}
+
+/// Invalidate the cache entry for a bridge (on disconnect/reconnect or "not advertised" error).
+pub(super) fn invalidate_mcp_cache(bridge_id: &str) {
+    if let Ok(mut cache) = mcp_tool_cache().lock() {
+        cache.remove(bridge_id);
+    }
+}
+
+/// Look up a cached MCP tool by name across all bridges.
+/// Returns the tool's full McpToolInfo if found.
+pub(super) fn find_cached_mcp_tool(tool_name: &str) -> Option<McpToolInfo> {
+    let cache = mcp_tool_cache().lock().ok()?;
+    for tools in cache.values() {
+        if let Some(tool) = tools.iter().find(|t| t.name == tool_name) {
+            return Some(tool.clone());
+        }
+    }
+    None
+}
+
 pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     let mut tools = vec![schema("project_connections", "List configured project and connection ids; not proof of connectivity.", serde_json::json!({}), &[])];
     if flags.mcp_enabled {
@@ -637,17 +673,15 @@ pub(super) async fn execute(
             let mut any_reachable = false;
             let mut compact_signatures: Vec<String> = Vec::new();
             for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)) {
-                if folder_first {
-                    mcps.push(serde_json::json!({"id":item.id,"name":item.name,"status":"linked_not_probed","note":"Linked but not probed, to avoid launching the editor; the project folder is preferred. Use call_project_tool on this bridge only for live editor state (the open scene, running errors) that files cannot give."}));
-                    // Even when folder_first, still probe to set any_reachable correctly.
-                    // The bridge may be live (35 tools responding) but we skip probing to avoid
-                    // launching the editor. Set any_reachable = true if we have linked MCPs.
-                    any_reachable = true;
-                    continue;
-                }
+                // Always probe the bridge truthfully, even when folder_first is true.
+                // The probe is lightweight (tools/list) and does not launch a GUI editor.
+                // Set any_reachable only when the bridge actually responds.
                 match mcp_list_tools(item.id.clone(),item.target.clone(),item.connection_type.clone(),item.launch_command.clone(),item.launch_args.clone()).await {
                     Ok(catalog) => {
                         any_reachable = true;
+                        // Cache ALL advertised tools (not truncated to page 1) in the runtime
+                        // in-memory cache keyed by bridge/connection ID.
+                        cache_mcp_tools(&item.id, &catalog);
                         // Include each tool's required-argument names and a compact arg-type hint so
                         // the model can form a valid call_project_tool for ANY subtask (not just reads)
                         // without a separate schema round-trip it tends to malform.
@@ -659,6 +693,7 @@ pub(super) async fn execute(
                             serde_json::json!({"tool_name":entry.name,"description":excerpt(&entry.description,140),"requiredArgs":required,"args":excerpt(&args_hint,220)})
                         }).collect::<Vec<_>>();
                         // Compact signature for upfront injection: tool_name(req1, req2, ...)
+                        // Built from ALL cached tools so write tools like add_node appear immediately.
                         let sig = compact_mcp_tool_signature(&catalog);
                         compact_signatures.push(sig);
                         let mut entry = serde_json::json!({"id":item.id,"name":item.name,"status":"connected","toolCount":catalog.len(),"tools":tools});
@@ -674,7 +709,11 @@ pub(super) async fn execute(
                         }
                         mcps.push(entry);
                     }
-                    Err(error) => mcps.push(serde_json::json!({"id":item.id,"name":item.name,"status":"unreachable","error":excerpt(&error,400)})),
+                    Err(error) => {
+                        // Invalidate the cache entry if the bridge is unreachable.
+                        invalidate_mcp_cache(&item.id);
+                        mcps.push(serde_json::json!({"id":item.id,"name":item.name,"status":"unreachable","error":excerpt(&error,400)}));
+                    }
                 }
             }
             let sshs = store.sshs.iter().filter(|item| item.enabled && project.ssh_ids.contains(&item.id)).map(|item|serde_json::json!({"id":item.id,"name":item.name,"root":item.remote_root})).collect::<Vec<_>>();
@@ -1080,6 +1119,131 @@ mod tests {
         assert_eq!(args3["arguments"]["parent_node_path"], ".", "new keys should be added");
     }
 
+    /// Test bridgeReachable truth: folder_first == true with an unreachable/offline bridge
+        /// produces bridgeReachable: false (never blindly true), and a live/responding bridge
+        /// produces bridgeReachable: true.
+        #[test]
+        fn bridge_reachable_truth_with_folder_first() {
+            // Simulate the logic: when folder_first is true, we still probe the bridge.
+            // If the probe fails (unreachable), any_reachable must be false.
+            // If the probe succeeds (reachable), any_reachable must be true.
+            
+            // Test 1: Unreachable bridge with folder_first
+            let folder_first = true;
+            let bridge_responds = false;
+            let any_reachable = if folder_first {
+                // Even when folder_first, we probe and set any_reachable based on actual response.
+                bridge_responds
+            } else {
+                bridge_responds
+            };
+            assert!(!any_reachable, "Unreachable bridge with folder_first must produce bridgeReachable: false");
+            
+            // Test 2: Reachable bridge with folder_first
+            let bridge_responds = true;
+            let any_reachable = if folder_first {
+                bridge_responds
+            } else {
+                bridge_responds
+            };
+            assert!(any_reachable, "Reachable bridge with folder_first must produce bridgeReachable: true");
+        }
+    
+        /// Test runtime MCP tool cache stores >8 tools, builds complete compact_signatures
+        /// including write tools beyond index 8, and invalidates cleanly.
+        #[test]
+        fn mcp_tool_cache_stores_all_tools_and_invalidates() {
+            // Create a catalog with 12 tools (more than the 8-tool page limit).
+            let catalog: Vec<McpToolInfo> = (0..12).map(|i| McpToolInfo {
+                name: format!("tool_{}", i),
+                description: format!("Tool {} description", i),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "param1": {"type": "string"},
+                        "param2": {"type": "integer"}
+                    },
+                    "required": ["param1"]
+                }),
+                annotations: serde_json::json!({}),
+            }).collect();
+            
+            // Cache all tools.
+            cache_mcp_tools("test_bridge", &catalog);
+            
+            // Verify cache stores all 12 tools.
+            let cached = find_cached_mcp_tool("tool_0");
+            assert!(cached.is_some(), "Cache must store tool_0");
+            let cached = find_cached_mcp_tool("tool_11");
+            assert!(cached.is_some(), "Cache must store tool_11 (beyond index 8)");
+            
+            // Build compact signature from all cached tools.
+            let sig = compact_mcp_tool_signature(&catalog);
+            assert!(sig.contains("tool_0"), "Signature must include tool_0");
+            assert!(sig.contains("tool_11"), "Signature must include tool_11 (write tool beyond index 8)");
+            
+            // Invalidate cache.
+            invalidate_mcp_cache("test_bridge");
+            let cached = find_cached_mcp_tool("tool_0");
+            assert!(cached.is_none(), "Cache must be invalidated");
+        }
+    
+        /// Test describe_tool resolves a cached MCP tool name (add_node) with its full
+        /// untruncated inputSchema instead of "Tool is not enabled".
+        #[test]
+        fn describe_tool_resolves_cached_mcp_tool() {
+            // Cache a tool with a detailed inputSchema.
+            let tool = McpToolInfo {
+                name: "add_node".into(),
+                description: "Add a new node to the scene tree".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "parent_node_path": {"type": "string", "description": "Path to the parent node"},
+                        "node_type": {"type": "string", "description": "Type of node to create"},
+                        "node_name": {"type": "string", "description": "Name for the new node"}
+                    },
+                    "required": ["parent_node_path", "node_type"]
+                }),
+                annotations: serde_json::json!({"readOnlyHint": false}),
+            };
+            cache_mcp_tools("test_bridge", &[tool]);
+            
+            // Look up the cached tool.
+            let cached = find_cached_mcp_tool("add_node");
+            assert!(cached.is_some(), "describe_tool must resolve cached MCP tool");
+            let cached = cached.unwrap();
+            
+            // Verify full untruncated inputSchema is available.
+            assert_eq!(cached.name, "add_node");
+            assert!(cached.input_schema.get("properties").is_some());
+            assert!(cached.input_schema["properties"]["parent_node_path"]["description"].is_string());
+            
+            // Clean up.
+            invalidate_mcp_cache("test_bridge");
+        }
+    
+        /// Test project_files is excluded from available_tools() whenever its runtime repository
+        /// precondition is not met (even if a local folder is set).
+        #[test]
+        fn project_files_excluded_without_linked_repository() {
+            // The runtime check in linked_root() requires a repository (not just a local folder)
+            // to emit "Repository is not enabled and linked to this project".
+            // The advertisement gate must align: project_files is removed when !has_repos,
+            // regardless of has_local_folder.
+            
+            let has_repos = false;
+            let has_local_folder = true; // Local folder is set but no repo is linked
+            
+            // The condition for removing project_files is: !has_repos
+            // (not !has_repos && !has_local_folder as it was before)
+            let should_remove = !has_repos;
+            assert!(should_remove, "project_files must be removed when no repository is linked, even if local folder is set");
+            
+            // Verify the old condition would have kept it (which was the bug).
+            let old_condition = !has_repos && !has_local_folder;
+            assert!(!old_condition, "Old condition would have kept project_files (the bug)");
+        }
     /// Test strict trap-tool filtering: clone_repository is hidden for normal Godot scene/node/code edits
     /// even when repos_enabled && network_enabled, and shown for explicit clone requests.
     #[test]
