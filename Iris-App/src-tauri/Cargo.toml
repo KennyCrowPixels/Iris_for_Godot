@@ -12,6 +12,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+
+# macOS Dock icon at runtime (dev-mode bare binary). Already in the lockfile
+# transitively via tauri; pinned here so `use objc2_app_kit::...` compiles.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["alloc"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage"] }
+objc2-foundation = "0.3"
 #tauri-plugin-opener = "2"
 tauri-utils = "2"
 dirs = "5"
