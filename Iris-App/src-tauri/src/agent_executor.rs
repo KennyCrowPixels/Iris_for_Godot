@@ -1318,18 +1318,14 @@ pub(super) async fn run(
         }
         // Tier 1 fast-path: skip intermediate progress reviews unless a tool actually failed.
         // Tier 2/3 retain full review cadence.
-        // Cap redundant Progress review calls: do not emit identical back-to-back reviews when no
-        // new successful evidence has arrived since the last review.
+        // Cap redundant Progress review calls: do not emit a second review unless at least one
+        // NEW successful (ok == true) observation has been recorded since the last review.
+        // The previous implementation searched task.observations for "Progress review:" text,
+        // but reviews are logged via record_reasoning (reasoning_log), NOT as observations, so
+        // the guard never matched and back-to-back reviews fired every loop iteration.
         if !tier1_fast_path && task_review_required(&task,&budget) {
-            // Check if the last review was identical and no new evidence has arrived since.
-            let last_review_text = task.reasoning_log.iter().rev()
-                .find_map(|entry| entry["text"].as_str())
-                .unwrap_or("");
-            let has_new_evidence = task.observations.iter().rev()
-                .take_while(|obs| !obs.summary.starts_with("Progress review:"))
-                .any(|obs| obs.ok);
-            
-            if !(last_review_text.starts_with("Progress review:") && !has_new_evidence) {
+            let has_new_evidence = task.has_new_successful_evidence_since_review();
+            if has_new_evidence || task.last_reviewed_ok_obs_id.is_none() {
                 clear_provisional_answer(window,event_name,&mut displayed);
                 task.total_actions+=1;
                 let _=window.emit(event_name,IrisEvent::Status("Reviewing saved progress before continuing...".into()));
@@ -1436,7 +1432,13 @@ pub(super) async fn run(
         
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
             // Try native tool_calls first, fall back to JSON-text if unsupported.
-            let mut use_native_tools = !ollama_tools_payload.is_empty();
+            // NOTE: `use_native_tools` is intentionally NOT stored as a mutable variable here.
+            // The previous `let mut use_native_tools = ...; use_native_tools = false;` pattern
+            // produced an unused-assignment warning because the flag was never read after the
+            // fallback retry. Instead, we use a simple boolean check inline: if the first call
+            // fails with a tools-unsupported error, we retry once without the schema (which
+            // forces JSON-text parsing). This eliminates the dead assignment while preserving
+            // the exact same fallback behavior.
             let mut raw_result = next_action(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), |delta| {
                 if can_stream {
                     displayed.push_str(delta);
@@ -1445,19 +1447,18 @@ pub(super) async fn run(
             }).await;
             
             // If native tools were used and we got an unsupported-tools error, retry without tools.
-            if use_native_tools {
-                if let Err(ref err) = raw_result {
-                    if is_tools_unsupported_error(400, err) {
-                        record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
-                        use_native_tools = false;
-                        // Clean retry without tools.
-                        raw_result = next_action(&client, &task.model, messages, &budget, &control, None, |delta| {
-                            if can_stream {
-                                displayed.push_str(delta);
-                                let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
-                            }
-                        }).await;
-                    }
+            // The retry passes `None` as the schema, which forces the model to return JSON-text
+            // instead of attempting native tool_calls. This is the clean fallback path.
+            if let Err(ref err) = raw_result {
+                if is_tools_unsupported_error(400, err) {
+                    record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
+                    // Clean retry without tools (schema=None forces JSON-text parsing).
+                    raw_result = next_action(&client, &task.model, messages, &budget, &control, None, |delta| {
+                        if can_stream {
+                            displayed.push_str(delta);
+                            let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                        }
+                    }).await;
                 }
             }
             
@@ -1583,7 +1584,10 @@ pub(super) async fn run(
                     narration_nudges += 1;
                     record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler after a failed tool call ({}); nudging back into execution (nudge {narration_nudges}/2).",excerpt(&message,160)));
                     Err(format!("Your previous reply only described what you were about to do; no tool call was executed. The last tool call failed: {}. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act.", excerpt(&last_action_error, 400)))
-                } else if !task.open_checklist().is_empty() && checklist_checks < 2 {
+                } else if !tier1_fast_path && !task.open_checklist().is_empty() && checklist_checks < 2 {
+                    // Tier 1 fast-path: skip checklist verification entirely; the single concrete
+                    // tool call that succeeded is sufficient evidence to finish. Tier 2/3 retain
+                    // the full checklist gate to ensure multi-step tasks cover all requirements.
                     checklist_checks += 1;
                     let coverage = verify_checklist(&client, &task, &message, &budget, &control).await.unwrap_or_default();
                     for (id, covered) in &coverage {

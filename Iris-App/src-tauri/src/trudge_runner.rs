@@ -62,9 +62,38 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
         }
     }
 
-    // Check for multi-step indicators
+    // Check for multi-step indicators.
+    // Use word-boundary matching so substrings inside identifiers/filenames
+    // (e.g. "iris-first-game.tscn", "authentication" containing "then", "nextjs")
+    // do NOT falsely trigger multi-step classification. A keyword only counts when
+    // delimited by whitespace, start/end of string, or punctuation other than
+    // hyphen/underscore (so "iris-first-game" and "third-party" stay single tokens).
     let multi_step_keywords = ["first", "then", "next", "finally", "after that", "second", "third"];
-    let has_multi_step = multi_step_keywords.iter().any(|kw| lower.contains(kw));
+    let is_boundary = |c: Option<char>| match c {
+        None => true,
+        Some(c) => !c.is_alphanumeric() && c != '-' && c != '_',
+    };
+    let has_multi_step = multi_step_keywords.iter().any(|kw| {
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(kw) {
+            let abs = start + rel;
+            let end = abs + kw.len();
+            let before = if abs == 0 { None } else { lower[..abs].chars().next_back() };
+            let after = lower[end..].chars().next();
+            if is_boundary(before) && is_boundary(after) { return true; }
+            start = abs + 1;
+        }
+        false
+    });
+
+    // Multiple distinct deliverables (e.g. "... across multiple modules", or a
+    // comma-separated list joined by "and") indicate multi-step work even without
+    // explicit sequencing words like "first ... then ...". This keeps genuine
+    // multi-deliverable prompts at Tier 2/3 after the word-boundary tightening.
+    let comma_count = lower.matches(',').count();
+    let has_multiple_deliverables = lower.contains("multiple")
+        || lower.contains("across")
+        || (comma_count >= 2 && lower.contains(" and "));
 
     // Check for single tool/lookup indicators
     let single_tool_keywords = ["lookup", "find", "search", "check", "get", "read", "list", "create", "add", "name", "scene", "node"];
@@ -81,16 +110,17 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     // are Tier 1 even though they contain "create" which was previously in complex_keywords.
     let is_simple_object_prompt = (lower.contains("create") || lower.contains("add") || lower.contains("name"))
         && (lower.contains("cube") || lower.contains("node") || lower.contains("scene") || lower.contains("mesh") || lower.contains("object"))
-        && !has_multi_step;
+        && !has_multi_step
+        && !has_multiple_deliverables;
 
     // Determine tier based on complexity
     let tier = if is_simple_object_prompt {
         // Simple single-object creation/edit -> Tier 1 (fast-path)
         PromptTier::Tier1
-    } else if has_complex && has_multi_step {
+    } else if has_complex && (has_multi_step || has_multiple_deliverables) {
         // Complex multi-step task -> Tier 3
         PromptTier::Tier3
-    } else if has_multi_step {
+    } else if has_multi_step || has_multiple_deliverables {
         // Multi-step but not complex -> Tier 2
         PromptTier::Tier2
     } else if has_single_tool || estimated_steps > 0 {
@@ -102,10 +132,10 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     };
 
     // Adjust confidence based on clarity
-    if has_complex && has_multi_step {
+    if has_complex && (has_multi_step || has_multiple_deliverables) {
         confidence = 0.85;
         rationale = "Complex multi-step task detected".to_string();
-    } else if has_single_tool && !has_multi_step {
+    } else if has_single_tool && !has_multi_step && !has_multiple_deliverables {
         confidence = 0.9;
         rationale = "Single tool operation detected".to_string();
     } else if estimated_steps == 0 {
@@ -755,5 +785,34 @@ mod tests {
         assert!(!result.passed);
         assert_eq!(result.exit_code, 1);
         assert_eq!(result.error_lines.len(), 2);
+    }
+
+    #[test]
+    fn test_simple_object_prompt_with_filename_containing_first_is_tier1() {
+        // Regression: "iris-first-game.tscn" contains the substring "first", which previously
+        // falsely triggered has_multi_step=true and blocked Tier 1 classification. Word-boundary
+        // matching now ensures only standalone "first" (not inside filenames) counts.
+        let prompt = "In res://scenes/iris-first-game.tscn, create a basic cube (MeshInstance3D with a BoxMesh) and name it iris-cube.";
+        let result = classify_prompt(prompt);
+        assert_eq!(result.tier, PromptTier::Tier1);
+        assert!(result.confidence > 0.8);
+    }
+
+    #[test]
+    fn test_true_multi_step_sequencing_remains_tier2_or_3() {
+        // Standalone sequencing words still trigger multi-step classification.
+        let prompt = "first list the scenes, then refactor all scripts and run tests";
+        let result = classify_prompt(prompt);
+        assert!(matches!(result.tier, PromptTier::Tier2 | PromptTier::Tier3));
+    }
+
+    #[test]
+    fn test_word_boundary_first_in_identifier_does_not_trigger_multistep() {
+        // "nextjs", "third-party", "firstly" should NOT trigger multi-step.
+        // Use matches! instead of to_string() since PromptTier doesn't implement Display.
+        assert!(!matches!(classify_prompt("create a node in nextjs project").tier, PromptTier::Tier2 | PromptTier::Tier3));
+        assert!(!matches!(classify_prompt("add third-party library to scene").tier, PromptTier::Tier2 | PromptTier::Tier3));
+        // But standalone "first" still does.
+        assert!(classify_prompt("first create a scene").tier != PromptTier::Tier0);
     }
 }
