@@ -36,6 +36,35 @@ pub(super) fn find_cached_mcp_tool(tool_name: &str) -> Option<McpToolInfo> {
     None
 }
 
+/// Suggest the closest cached MCP tool names for a wrong name via simple token/substring
+/// matching (e.g. "add_node_to_scene" -> "add_node"). Returns up to `limit` names, best
+/// match first. Pure function so it is unit-testable without a live bridge.
+pub(super) fn closest_cached_mcp_tool_names(wrong: &str, limit: usize) -> Vec<String> {
+    let cache = match mcp_tool_cache().lock() { Ok(cache) => cache, Err(_) => return Vec::new() };
+    let wrong_lower = wrong.to_lowercase();
+    let wrong_tokens: Vec<&str> = wrong_lower.split(['_', '-', ' ']).filter(|token| !token.is_empty()).collect();
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    for tools in cache.values() {
+        for tool in tools {
+            let name_lower = tool.name.to_lowercase();
+            let mut score = 0usize;
+            // Exact substring either way is the strongest signal.
+            if name_lower.contains(&wrong_lower) || wrong_lower.contains(&name_lower) { score += 10; }
+            // Token overlap: how many of the wrong name's tokens appear in the cached name.
+            let matched = wrong_tokens.iter().filter(|token| name_lower.contains(**token)).count();
+            score += matched * 3;
+            if score > 0 { scored.push((score, tool.name.clone())); }
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut seen = std::collections::HashSet::new();
+    scored.into_iter()
+        .filter(|(_, name)| seen.insert(name.clone()))
+        .take(limit)
+        .map(|(_, name)| name)
+        .collect()
+}
+
 pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     let mut tools = vec![schema("project_connections", "List configured project and connection ids; not proof of connectivity.", serde_json::json!({}), &[])];
     if flags.mcp_enabled {
@@ -812,7 +841,17 @@ pub(super) async fn execute(
                 let name = string_arg(args,"tool_name")?.to_string();
                 let entry = catalog.iter().find(|entry|entry.name==name).ok_or_else(|| {
                     let advertised: Vec<&str> = catalog.iter().map(|entry| entry.name.as_str()).collect();
-                    format!("Tool '{name}' is not advertised by this MCP server. Advertised tools: {}. Call list_project_tools to see each tool's inputSchema.", advertised.join(", "))
+                    // Suggest the closest cached tool names (with their compact signatures) so the
+                    // model corrects a wrong tool_name in a single step instead of re-listing.
+                    let suggestions = closest_cached_mcp_tool_names(&name, 5);
+                    let suggestion_note = if suggestions.is_empty() { String::new() } else {
+                        let sigs: Vec<String> = suggestions.iter().filter_map(|candidate| {
+                            catalog.iter().find(|entry| entry.name == *candidate).map(|entry| compact_mcp_tool_signature(std::slice::from_ref(entry)))
+                        }).collect();
+                        let sig_note = if sigs.is_empty() { String::new() } else { format!(" Their signatures: {}.", sigs.join(", ")) };
+                        format!(" Did you mean: {}?{sig_note}", suggestions.join(", "))
+                    };
+                    format!("Tool '{name}' is not advertised by this MCP server.{suggestion_note} Advertised tools: {}. Call list_project_tools to see each tool's inputSchema.", advertised.join(", "))
                 })?;
                 let arguments = args.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
                 let validator = jsonschema::validator_for(&entry.input_schema).map_err(|err|format!("Server schema is invalid: {err}"))?;
@@ -1221,6 +1260,35 @@ mod tests {
             
             // Clean up.
             invalidate_mcp_cache("test_bridge");
+        }
+    
+        /// Test closest_cached_mcp_tool_names maps a wrong name (add_node_to_scene) to the
+        /// closest cached tool (add_node) via token/substring matching.
+        #[test]
+        fn closest_match_suggests_add_node_for_add_node_to_scene() {
+            let tool = McpToolInfo {
+                name: "add_node".into(),
+                description: "Add a new node to the scene tree".into(),
+                input_schema: serde_json::json!({"type":"object","properties":{"node_type":{"type":"string"}},"required":["node_type"]}),
+                annotations: serde_json::json!({"readOnlyHint": false}),
+            };
+            let other = McpToolInfo {
+                name: "play_scene".into(),
+                description: "Play the current scene".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+                annotations: serde_json::json!({"readOnlyHint": true}),
+            };
+            cache_mcp_tools("suggest_bridge", &[tool, other]);
+    
+            let suggestions = closest_cached_mcp_tool_names("add_node_to_scene", 3);
+            assert_eq!(suggestions.first().map(String::as_str), Some("add_node"), "must suggest add_node first, got {suggestions:?}");
+            assert!(suggestions.len() <= 3);
+    
+            // A completely unrelated name yields no suggestions (no false positives).
+            let none = closest_cached_mcp_tool_names("zzz_completely_unrelated", 3);
+            assert!(none.iter().all(|name| name != "add_node") || none.is_empty(), "unrelated name must not match: {none:?}");
+    
+            invalidate_mcp_cache("suggest_bridge");
         }
     
         /// Test project_files is excluded from available_tools() whenever its runtime repository

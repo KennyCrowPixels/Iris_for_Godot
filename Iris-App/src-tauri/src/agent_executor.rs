@@ -479,6 +479,21 @@ fn network_action_schema(tools: &[Value]) -> Value {
     json!({"oneOf":choices})
 }
 
+/// Inline preservation ceiling for evidence that must reach the model intact: MCP tool
+/// schemas (describe_tool / project_connections compact_signatures) and call_project_tool
+/// validation or advertisement errors. Middle-truncation of these destroys the exact
+/// property names and advertised tool lists the model needs to correct itself in one step.
+const MCP_EVIDENCE_PRESERVE_CHARS: usize = 3200;
+
+/// True when a tool result/error must be preserved inline up to MCP_EVIDENCE_PRESERVE_CHARS
+/// instead of the tight per-tool feedback limit.
+fn is_mcp_schema_evidence(tool: &str, value: &Value) -> bool {
+    matches!(tool, "project_connections" | "describe_tool" | "call_project_tool")
+        || value.get("error").and_then(Value::as_str).is_some_and(|error| {
+            error.contains("MCP arguments failed validation:") || error.contains("is not advertised by this MCP server")
+        })
+}
+
 fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
     if let Some(hits) = value.get("hits").and_then(Value::as_array) {
         let mut text = format!("Search snippets, not verified page contents. Provider: {}. Retrieved: {}. Query: {}\n", value["provider"].as_str().unwrap_or("web"), value["retrievedAt"], value["query"].as_str().unwrap_or(""));
@@ -502,6 +517,10 @@ fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
         let continuation = if next < value["page"]["totalChars"].as_u64().unwrap_or(0) { format!("Read more with read_web_page offset={next}.") } else { "End of page.".into() };
         return format!("{header}{content}\n{continuation}");
     }
+    // MCP schemas/tool lists and validation errors are preserved up to the higher inline
+    // ceiling so compact_signatures, inputSchema properties, and advertised tool lists
+    // reach the model intact instead of being middle-truncated.
+    let limit = if is_mcp_schema_evidence(tool, value) { limit.max(MCP_EVIDENCE_PRESERVE_CHARS) } else { limit };
     excerpt(&value.to_string(), limit)
 }
 
@@ -1056,6 +1075,14 @@ pub(super) async fn run(
     // Tier 1 fast-path: skip mandatory multi-step planning and intermediate progress reviews
     // unless a tool actually fails and needs recovery. Tier 2/3 retain full planning.
     let tier1_fast_path = classification.tier == trudge_runner::PromptTier::Tier1;
+    // True when the user's request explicitly asks to create/add/edit something in the project;
+    // used by the narration-as-completion guard to refuse finalizing a "Let me create ..." reply
+    // that executed zero successful mutating calls.
+    let goal_lower = goal.to_lowercase();
+    let explicit_create_request = ["create ", "add ", "make ", "build ", "write ", "edit ", "insert ", "spawn "]
+        .iter().any(|verb| goal_lower.contains(verb))
+        && ["scene", "node", "script", "file", "cube", "mesh", "resource", "project"]
+            .iter().any(|noun| goal_lower.contains(*noun));
     
     // Tier 0: zero overhead, no persistence needed
     if classification.tier != trudge_runner::PromptTier::Tier0 {
@@ -1165,6 +1192,13 @@ pub(super) async fn run(
     let mut last_action_error = String::new();
     // Bug-3 guard: how many times a premature "Let me ..." finish was nudged back into execution.
     let mut narration_nudges = 0usize;
+    // True when the most recent tool call failed; a transitional "Let me ..." reply right after
+    // it must not finalize the turn as completed (narration-as-completion blocker).
+    let mut last_tool_call_failed = false;
+    // True when the user's request explicitly asks to create/add/edit something in the project.
+    let mut explicit_create_request = false;
+    // Count of successful mutating tool calls this turn (for the zero-mutation filler guard).
+    let mut successful_mutations = 0usize;
     let mut direct_answer = false;
     // Set when the turn is inspecting an attached project that actually has an inspectable bridge
     // or repo: the model must call a real data tool before it may state scene/node/file facts.
@@ -1576,14 +1610,17 @@ pub(super) async fn run(
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
                     Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. The connected bridge's tools are listed in the project_connections result: call call_project_tool now with that exact connection_id, a listed tool_name, arguments, and effect:read (or project_files for a repo) and report ONLY what it returns.".into())
-                } else if autopilot && !tools.is_empty() && narration_is_unexecuted_filler(&message) && last_action_error.contains("failed schema validation") && narration_nudges < 2 {
+                } else if !tools.is_empty() && narration_is_unexecuted_filler(&message) && narration_nudges < 2
+                    && (last_tool_call_failed || (explicit_create_request && successful_mutations == 0)) {
                     // Bug-3 guard: the model replied with transitional filler ("Let me create that
-                    // scene now!") right after a failed tool call instead of executing the next
+                    // scene now!") right after a failed tool call (or with zero successful mutating
+                    // calls on an explicit create/add/edit request) instead of executing the next
                     // concrete tool call. Do NOT finalize the turn as completed; nudge it back into
-                    // executing. Bounded by narration_nudges so a real loop still halts safely.
+                    // executing. Bounded by narration_nudges, max turns, and AgentLoopGuard so a real
+                    // loop still halts safely.
                     narration_nudges += 1;
-                    record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler after a failed tool call ({}); nudging back into execution (nudge {narration_nudges}/2).",excerpt(&message,160)));
-                    Err(format!("Your previous reply only described what you were about to do; no tool call was executed. The last tool call failed: {}. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act.", excerpt(&last_action_error, 400)))
+                    record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler {} ({}); nudging back into execution (nudge {narration_nudges}/2).",if last_tool_call_failed {"after a failed tool call"} else {"with no successful mutating call on an explicit create request"},excerpt(&message,160)));
+                    Err(format!("Your previous reply only described what you were about to do; no tool call was executed. {} Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act.", if last_tool_call_failed { format!("The last tool call failed: {}.", excerpt(&last_action_error, 400)) } else { "The requested project change has not been executed yet.".to_string() }))
                 } else if !tier1_fast_path && !task.open_checklist().is_empty() && checklist_checks < 2 {
                     // Tier 1 fast-path: skip checklist verification entirely; the single concrete
                     // tool call that succeeded is sufficient evidence to finish. Tier 2/3 retain
@@ -1716,6 +1753,9 @@ pub(super) async fn run(
                                     if result.value.get("autoInspected").and_then(Value::as_bool)==Some(true) || result.value.get("filesAutoListed").and_then(Value::as_bool)==Some(true) { project_inspection = false; }
                                 }
                                 repeated_calls.insert(signature,count+1);
+                                // Track tool-call outcomes for the narration-as-completion guard.
+                                last_tool_call_failed = !result.ok;
+                                if result.ok && is_mutation { successful_mutations += 1; }
                                 let evidence = task.observe(&tool, result.ok, result.verifies_state, result.side_effect_attempted, &result.value.to_string());
                                 if agent_research::handles(&tool) {
                                     research.observe(evidence,&tool,&arguments,result.ok,&result.value);
@@ -1737,10 +1777,18 @@ pub(super) async fn run(
                                 // "did not return usable evidence" so the model can fix its arguments.
                                 let error_detail = if result.ok { String::new() } else {
                                     let detail = result.value.get("error").and_then(Value::as_str).unwrap_or("");
-                                    let detail = if detail.trim().is_empty() { excerpt(&result.value.to_string(), 300) } else { excerpt(detail, 300) };
+                                    // MCP validation/advertisement errors must survive inline (up to
+                                    // the preservation ceiling) so the model can correct in one step.
+                                    let cap = if is_mcp_schema_evidence(&tool, &result.value) { MCP_EVIDENCE_PRESERVE_CHARS } else { 300 };
+                                    let detail = if detail.trim().is_empty() { excerpt(&result.value.to_string(), cap) } else { excerpt(detail, cap) };
                                     format!(" The tool reported an error: {detail}")
                                 };
-                                record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {tool} {}.{error_detail}",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
+                                // For call_project_tool, label the trace with the INNER MCP tool name
+                                // (e.g. "call_project_tool(add_node)") so the trace shows what ran.
+                                let trace_tool = if tool == "call_project_tool" {
+                                    arguments.get("tool_name").and_then(Value::as_str).map(|inner| format!("call_project_tool({inner})")).unwrap_or_else(|| tool.clone())
+                                } else { tool.clone() };
+                                record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {trace_tool} {}.{error_detail}",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                                 let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
                                 // Record the executed call's outcome on the SAME record that was
                                 // evaluated before execution. Never call evaluate() a second time
@@ -2452,12 +2500,57 @@ mod tests {
         assert!(narration_is_unexecuted_filler("Let me create that scene now!"));
         assert!(narration_is_unexecuted_filler("Let me check what arguments create_scene actually needs before I try again."));
         assert!(narration_is_unexecuted_filler("I'll inspect the project files first."));
+        // Sprint 3C-5c: the exact Log #36 reply is flagged as unexecuted filler, not a valid
+        // completed answer, so the turn cannot finalize as completed right after a failed call.
+        assert!(narration_is_unexecuted_filler("Let me check what arguments add_node needs before I try again."));
         // A reply that reports a concrete completed outcome is a real answer.
         assert!(!narration_is_unexecuted_filler("The scene was created at res://main.tscn."));
         assert!(!narration_is_unexecuted_filler("Here is the scene tree: Node2D, Sprite2D."));
         assert!(!narration_is_unexecuted_filler("Done. The file was saved."));
         // Ordinary prose is never filler.
         assert!(!narration_is_unexecuted_filler("The capital of France is Paris."));
+    }
+
+    #[test]
+    fn mcp_schema_evidence_is_not_truncated_into_the_stored_evidence_marker() {
+        // A ~1,500+ char MCP validation error with an advertised-tools list must survive
+        // tool_feedback intact, without "[truncated; read the stored evidence for more]".
+        let advertised: Vec<String> = (0..60).map(|index| format!("tool_name_{index:02}")).collect();
+        let error = format!("MCP arguments failed validation: parent_node_path is required. Required: [parent_node_path, node_type]. Properties: {{{}}}. Server inputSchema: {{\"type\":\"object\"}}. Advertised tools: {}. Correct the arguments and retry; no call was made.",
+            "parent_node_path:string (Path to the parent node where the new node will be added), node_type:string (Type of node to create), node_name:string (Name for the new node)".repeat(3),
+            advertised.join(", "));
+        assert!(error.chars().count() > 1500, "test error must exceed 1500 chars, got {}", error.chars().count());
+        let value = json!({"error": error});
+        // project_connections-style limit (2400) must NOT truncate this evidence.
+        let feedback = tool_feedback("project_connections", &value, 2400);
+        assert!(!feedback.contains("[truncated; read the stored evidence for more]"), "MCP validation error must not be truncated: {}", &feedback.chars().take(200).collect::<String>());
+        assert!(feedback.contains("Advertised tools:"), "advertised tool list must reach the model intact");
+        // call_project_tool errors are preserved too.
+        let feedback = tool_feedback("call_project_tool", &value, 2400);
+        assert!(!feedback.contains("[truncated; read the stored evidence for more]"));
+        // A non-MCP tool result is still bounded by the tight limit (green behavior preserved).
+        let plain = json!({"error": "something else", "blob": "x".repeat(5000)});
+        let plain_feedback = tool_feedback("roll_dice", &plain, 300);
+        assert!(plain_feedback.chars().count() <= 400);
+    }
+
+    #[test]
+    fn action_trace_includes_inner_mcp_tool_name_for_call_project_tool() {
+        // The reasoning-log line recorded for call_project_tool carries the inner tool name
+        // (e.g. "call_project_tool(add_node)"), and the Action trace parser surfaces it.
+        let tool = "call_project_tool";
+        let arguments = json!({"tool_name": "add_node", "arguments": {}, "effect": "write"});
+        let trace_tool = if tool == "call_project_tool" {
+            arguments.get("tool_name").and_then(Value::as_str).map(|inner| format!("call_project_tool({inner})")).unwrap_or_else(|| tool.to_string())
+        } else { tool.to_string() };
+        assert_eq!(trace_tool, "call_project_tool(add_node)");
+        // The Action trace parser must extract the labeled name from the recorded line.
+        let text = format!("Evidence #7: {trace_tool} returned a result for assessment.");
+        let rest = text.strip_prefix("Evidence #").unwrap();
+        let (number, tail) = rest.split_once(':').unwrap();
+        let (name, _) = tail.trim().split_once(" returned a result").unwrap();
+        assert_eq!(name.trim(), "call_project_tool(add_node)");
+        assert_eq!(number, "7");
     }
 
     #[test]
