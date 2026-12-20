@@ -2800,19 +2800,32 @@ function readStoredColorMode(): "dark" | "light" {
 }
 
 const UI_SCALE_OPTIONS: { label: string; value: number }[] = [
-  { label: "Small", value: 0.9 },
-  { label: "Default", value: 1.0 },
-  { label: "Large", value: 1.15 },
-  { label: "Larger", value: 1.3 },
-  { label: "Largest", value: 1.5 },
+  { label: "Compact", value: 1.0 },
+  { label: "Default", value: 1.15 },
+  { label: "Large", value: 1.3 },
 ];
+
+// Snap any stored scale onto the nearest kept preset so old saved values
+// (e.g. the removed Small 0.9 / Largest 1.5) migrate gracefully.
+function clampUiScaleToPreset(scale: number): number {
+  let best = UI_SCALE_OPTIONS[0];
+  let bestDist = Math.abs(scale - best.value);
+  for (const option of UI_SCALE_OPTIONS) {
+    const dist = Math.abs(scale - option.value);
+    if (dist < bestDist) {
+      best = option;
+      bestDist = dist;
+    }
+  }
+  return best.value;
+}
 
 function readStoredUiScale(): number {
   try {
     const raw = Number(localStorage.getItem("iris.ui.scale"));
-    if (Number.isFinite(raw) && raw >= 0.8 && raw <= 1.6) return raw;
+    if (Number.isFinite(raw) && raw >= 0.8 && raw <= 1.6) return clampUiScaleToPreset(raw);
   } catch {}
-  return 1.0;
+  return 1.15;
 }
 
 function applyUiScale(scale: number): void {
@@ -11030,7 +11043,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   /** Inline (no window.confirm) reset of UI-only defaults. */
   async function resetUiDefaults() {
     setResetUiConfirm(false);
-    setUiScale(1);
+    setUiScale(1.15);
     try { localStorage.removeItem("iris.ui.scale"); } catch {}
     await persistGeneralPreference({ historyTurnLimit: 24, completionSoundEnabled: true, chatFontScale: 100 });
     setGeneralPrefsStatus("UI defaults restored");
@@ -12538,7 +12551,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                 {resource.mcpCount > 0 && <span>{resource.mcpCount} MCP</span>}
                                 {resource.sshCount > 0 && <span>{resource.sshCount} SSH</span>}
                                 {resource.repoCount > 0 && <span>{resource.repoCount} repos</span>}
-                                {runtime.linkedTabId > 0 && <button type="button" className="task-chat-link" onClick={() => {
+                                {runtime.linkedTabId > 0 && <button type="button" className="task-chat-link" title="Open linked chat tab" aria-label="Open linked chat tab" onClick={() => {
                                   if (tabs.some((tab) => tab.id === runtime.linkedTabId)) setActiveTab(runtime.linkedTabId);
                                 }}>Open chat</button>}
                               </div>
@@ -15533,7 +15546,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <div key={img.id} className="image-attachment-card">
                   <img src={img.dataUrl} alt={img.name} className="image-attachment-preview" />
                   <div className="image-attachment-meta">{img.name}</div>
-                  <button type="button" className="image-attachment-remove" onClick={() => removePendingImage(img.id)}>×</button>
+                  <button type="button" className="image-attachment-remove" title="Remove attachment" aria-label={`Remove attachment ${img.name}`} onClick={() => removePendingImage(img.id)}>×</button>
                 </div>
               ))}
 

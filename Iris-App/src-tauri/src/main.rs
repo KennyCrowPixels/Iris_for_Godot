@@ -17,11 +17,46 @@ mod irisweb_graph;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
+/// Set the macOS Dock icon at runtime so `tauri dev` (bare binary, no .app bundle)
+/// shows the Iris flame icon instead of the generic placeholder. Fail-soft: any
+/// error is swallowed so the app always launches. Only compiled on macOS.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    // Padded, Apple-style squircle flame icon (transparent 1024x1024 canvas).
+    static DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+    let result = (|| -> Result<(), String> {
+        // SAFETY: AppKit calls on the main thread during setup; NSApplication
+        // and NSImage are process-wide singletons here.
+        unsafe {
+            let mtm = objc2::MainThreadMarker::new().ok_or("not on main thread")?;
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let data = objc2_foundation::NSData::dataWithBytes_length(
+                DOCK_ICON_PNG.as_ptr().cast(),
+                DOCK_ICON_PNG.len(),
+            );
+            let image = objc2_app_kit::NSImage::initWithData(
+                objc2::AnyThread::alloc(),
+                &data,
+            )
+            .ok_or_else(|| "NSImage init failed".to_string())?;
+            app.setApplicationIconImage(Some(&image));
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("[iris] dock icon not set: {err}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|_app| {
             ensure_ollama_running_once();
+            set_dock_icon();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
