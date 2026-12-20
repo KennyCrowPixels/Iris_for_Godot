@@ -45,6 +45,7 @@ import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
+import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
 
 declare global {
@@ -13194,6 +13195,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   When OFF, Iris will ignore and stop writing universal cross-project memory.
                 </p>
               </div>
+
+              <IrisWebInspectorPanel activeProjectId={activeProjectId} isLightMode={isLightMode} />
 
               <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                 <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700, fontSize: 12 }}>
