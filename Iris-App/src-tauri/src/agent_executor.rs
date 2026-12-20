@@ -1931,9 +1931,19 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
         if !has_repos && !has_local_folder {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("project_files"));
         }
-        // Remove clone_repository unless repos are enabled and network is available.
+        // Remove clone_repository unless repos are enabled and network is available AND user explicitly requested cloning.
         if !flags.repos_enabled || !flags.network_enabled {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("clone_repository"));
+        } else {
+            // Strict trap-tool filtering: only expose clone_repository when the user's prompt explicitly requests cloning.
+            let goal_lower = request.messages.iter().rev().find(|msg| msg.role == "user")
+                .map(|msg| msg.content.to_lowercase())
+                .unwrap_or_default();
+            let user_requests_clone = ["clone", "git clone", "github.com", "gitlab.com", ".git"]
+                .iter().any(|keyword| goal_lower.contains(keyword));
+            if !user_requests_clone {
+                tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("clone_repository"));
+            }
         }
     }
     tools
