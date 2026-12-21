@@ -267,21 +267,59 @@ fn connection_arg(args: &Value) -> Result<String, String> {
 }
 
 /// Normalize call_project_tool arguments before strict schema validation.
-/// Handles two common model mistakes:
-/// 1. Using "args" instead of "arguments"
+/// Handles common model mistakes:
+/// 1. Using "args", "params", "parameters", "input", or "payload" instead of "arguments"
 /// 2. Passing flat top-level keys (parent_node_path, node_type, etc.) instead of nesting them in "arguments"
+/// 3. Passing "arguments" as a JSON string instead of an object
+/// 4. execute_editor_script using "script"/"gdscript"/"source" instead of "code"
 pub(super) fn normalize_call_project_tool_args(args: &mut Value) {
-    // If "args" is present (and is an object) and "arguments" is absent, rename "args" -> "arguments".
-    if let Some(Value::Object(_)) = args.get("args") {
-        if args.get("arguments").is_none() {
-            if let Some(Value::Object(args_obj)) = args.get("args").cloned() {
-                args["arguments"] = Value::Object(args_obj);
-                args.as_object_mut().map(|obj| { obj.remove("args"); });
+    // --- Step 1: Resolve "arguments" from aliases ---
+    // If "arguments" is absent or empty, try aliases: "args", "params", "parameters", "input", "payload".
+    const ARGUMENT_ALIASES: &[&str] = &["args", "params", "parameters", "input", "payload"];
+    
+    let arguments_present = args.get("arguments").is_some_and(|v| {
+        match v {
+            Value::Object(obj) => !obj.is_empty(),
+            Value::String(s) => !s.trim().is_empty(),
+            _ => false,
+        }
+    });
+    
+    if !arguments_present {
+        for alias in ARGUMENT_ALIASES {
+            if let Some(value) = args.get(*alias) {
+                match value {
+                    Value::Object(obj) if !obj.is_empty() => {
+                        args["arguments"] = Value::Object(obj.clone());
+                        args.as_object_mut().map(|obj| { obj.remove(*alias); });
+                        break;
+                    }
+                    Value::String(s) if !s.trim().is_empty() => {
+                        // Try to parse as JSON object.
+                        if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                            if parsed.is_object() {
+                                args["arguments"] = parsed;
+                                args.as_object_mut().map(|obj| { obj.remove(*alias); });
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
     
-    // If "tool_name" is present and any non-wrapper top-level keys appear, move them into "arguments".
+    // --- Step 2: If "arguments" is a JSON string, parse it into an object ---
+    if let Some(Value::String(s)) = args.get("arguments").cloned() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&s) {
+            if parsed.is_object() {
+                args["arguments"] = parsed;
+            }
+        }
+    }
+    
+    // --- Step 3: Move flat top-level keys into "arguments" ---
     if args.get("tool_name").is_some() {
         let wrapper_keys = ["tool_name", "arguments", "connection_id", "mcp_id", "effect"];
         let mut extra_keys = Vec::new();
@@ -301,7 +339,6 @@ pub(super) fn normalize_call_project_tool_args(args: &mut Value) {
             }
             
             // Move extra keys into "arguments" without clobbering existing keys.
-            // Collect the values to move first, then remove them from the outer object.
             let mut keys_to_move = Vec::new();
             let mut values_to_move = Vec::new();
             
@@ -324,6 +361,34 @@ pub(super) fn normalize_call_project_tool_args(args: &mut Value) {
             if let Some(args_mut) = args.get_mut("arguments").and_then(Value::as_object_mut) {
                 for (key, value) in keys_to_move.into_iter().zip(values_to_move.into_iter()) {
                     args_mut.insert(key, value);
+                }
+            }
+        }
+    }
+    
+    // --- Step 4: execute_editor_script maps "script"/"gdscript"/"source" -> "code" ---
+    if args.get("tool_name").and_then(Value::as_str) == Some("execute_editor_script") {
+        // Check if "code" is missing and find the first alias to move.
+        let alias_to_move = if let Some(arguments) = args.get("arguments").and_then(Value::as_object) {
+            if arguments.get("code").is_none() {
+                ["script", "gdscript", "source"].iter()
+                    .find(|alias| arguments.get(**alias).is_some_and(|v| !v.is_null()))
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        
+        // Now perform the mutation (no longer holding an immutable borrow).
+        if let Some(alias) = alias_to_move {
+            // Clone the value first, then remove and insert.
+            let value_to_move = args.pointer(&format!("/arguments/{}", alias)).cloned();
+            if let Some(value) = value_to_move {
+                if let Some(args_mut) = args.get_mut("arguments").and_then(Value::as_object_mut) {
+                    args_mut.remove(&alias);
+                    args_mut.insert("code".to_string(), value);
                 }
             }
         }
@@ -865,7 +930,21 @@ pub(super) async fn execute(
             }
             let conn_id = connection_arg(&normalized_args).unwrap_or_default();
             let connection = linked_mcp(app,task,&conn_id)?;
-            let catalog = mcp_list_tools(connection.id.clone(),connection.target.clone(),connection.connection_type.clone(),connection.launch_command.clone(),connection.launch_args.clone()).await?;
+            // Reuse cached tools for this connection when populated instead of calling
+            // mcp_list_tools over stdio on every single call_project_tool. Fall back to
+            // mcp_list_tools on cache miss, and refresh/invalidate on "is not advertised" errors.
+            let catalog = {
+                let cached = mcp_tool_cache().lock().ok()
+                    .and_then(|cache| cache.get(&connection.id).cloned());
+                match cached {
+                    Some(tools) if !tools.is_empty() => tools,
+                    _ => {
+                        let fresh = mcp_list_tools(connection.id.clone(),connection.target.clone(),connection.connection_type.clone(),connection.launch_command.clone(),connection.launch_args.clone()).await?;
+                        cache_mcp_tools(&connection.id, &fresh);
+                        fresh
+                    }
+                }
+            };
             if tool=="list_project_tools" {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
                 let filtered:Vec<_> = catalog.into_iter().filter(|entry| query.is_empty() || format!("{} {}",entry.name,entry.description).to_lowercase().contains(&query)).collect();
@@ -886,7 +965,7 @@ pub(super) async fn execute(
                 // Raise page size from 8 to 50 so add_resource and update_property aren't hidden behind nextOffset:8.
                 serde_json::json!({"tools":tools,"totalTools":total,"nextOffset":if offset+50<total {Some(offset+50)}else{None}})
             } else {
-                let name = string_arg(args,"tool_name")?.to_string();
+                let name = string_arg(&normalized_args,"tool_name")?.to_string();
                 // If the model still calls call_project_tool with tool_name: "describe_tool" or "list_project_tools",
                 // return a concise 1-line redirect instead of dumping the 35-tool error wall.
                 if name == "describe_tool" || name == "list_project_tools" {
@@ -906,7 +985,7 @@ pub(super) async fn execute(
                     };
                     format!("Tool '{name}' is not advertised by this MCP server.{suggestion_note} Advertised tools: {}. Call list_project_tools to see each tool's inputSchema.", advertised.join(", "))
                 })?;
-                let arguments = args.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+                let arguments = normalized_args.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
                 let validator = jsonschema::validator_for(&entry.input_schema).map_err(|err|format!("Server schema is invalid: {err}"))?;
                 if let Err(err) = validator.validate(&arguments) {
                     // Surface the actual missing/invalid argument details AND the tool's inputSchema
@@ -924,12 +1003,16 @@ pub(super) async fn execute(
                             }
                         }).collect::<Vec<_>>().join(", "))
                         .unwrap_or_default();
-                    return Err(format!("MCP arguments failed validation: {err}. Required: [{}]. Properties: {{{properties}}}. Server inputSchema: {}. Correct the arguments and retry; no call was made.",
+                    // Append received-keys diagnostics so we always see what actually arrived.
+                    let received_keys: Vec<&str> = arguments.as_object().map(|obj| obj.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+                    let arguments_preview: String = arguments.to_string().chars().take(240).collect();
+                    return Err(format!("MCP arguments failed validation: {err}. Required: [{}]. Properties: {{{properties}}}. Received keys: [{}]. Arguments preview: {arguments_preview}. Server inputSchema: {}. Correct the arguments and retry; no call was made.",
                         required.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+                        received_keys.join(", "),
                         entry.input_schema.to_string()));
                 }
                 let read_only_hint = entry.annotations.get("readOnlyHint").and_then(Value::as_bool);
-                let read_only = read_only_hint.unwrap_or(args.get("effect").and_then(Value::as_str) != Some("write"));
+                let read_only = read_only_hint.unwrap_or(normalized_args.get("effect").and_then(Value::as_str) != Some("write"));
                 // Bypass legacy "This MCP operation changes state" plan gate on tier1_fast_path OR auto_approve (Autopilot ON)
                 // so state-changing MCP calls like add_node, add_resource, and update_property execute immediately
                 // without forcing a legacy multi-step plan detour.
@@ -1641,5 +1724,157 @@ mod dice_and_diff_tests {
         assert!(result.is_err());
         // Original should be unchanged (all-or-nothing).
         assert!(result.unwrap_err().contains("Hunk 2"));
+    }
+
+    // =========================================================================
+    // Sprint 3C-5f: normalize_call_project_tool_args tests
+    // =========================================================================
+
+    #[test]
+    fn normalize_args_renames_args_to_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "args": {"parent_node_path": ".", "node_type": "Node2D"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args.get("arguments").is_some());
+        assert!(args.get("args").is_none());
+        assert_eq!(args["arguments"]["parent_node_path"], ".");
+        assert_eq!(args["arguments"]["node_type"], "Node2D");
+    }
+
+    #[test]
+    fn normalize_args_renames_params_alias_to_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "params": {"parent_node_path": ".", "node_type": "Node2D"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args.get("arguments").is_some());
+        assert!(args.get("params").is_none());
+        assert_eq!(args["arguments"]["parent_node_path"], ".");
+    }
+
+    #[test]
+    fn normalize_args_renames_input_alias_to_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "input": {"parent_node_path": ".", "node_type": "Node2D"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args.get("arguments").is_some());
+        assert!(args.get("input").is_none());
+    }
+
+    #[test]
+    fn normalize_args_renames_payload_alias_to_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "payload": {"parent_node_path": ".", "node_type": "Node2D"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args.get("arguments").is_some());
+        assert!(args.get("payload").is_none());
+    }
+
+    #[test]
+    fn normalize_args_parses_stringified_json_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "arguments": "{\"parent_node_path\": \".\", \"node_type\": \"Node2D\"}"
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args["arguments"].is_object());
+        assert_eq!(args["arguments"]["parent_node_path"], ".");
+        assert_eq!(args["arguments"]["node_type"], "Node2D");
+    }
+
+    #[test]
+    fn normalize_args_moves_flat_keys_into_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "parent_node_path": ".",
+            "node_type": "Node2D",
+            "node_name": "MyNode"
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args.get("arguments").is_some());
+        assert!(args.get("parent_node_path").is_none());
+        assert!(args.get("node_type").is_none());
+        assert!(args.get("node_name").is_none());
+        assert_eq!(args["arguments"]["parent_node_path"], ".");
+        assert_eq!(args["arguments"]["node_type"], "Node2D");
+        assert_eq!(args["arguments"]["node_name"], "MyNode");
+    }
+
+    #[test]
+    fn normalize_args_execute_editor_script_maps_script_to_code() {
+        let mut args = serde_json::json!({
+            "tool_name": "execute_editor_script",
+            "arguments": {"script": "print('hello')"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args["arguments"].get("code").is_some());
+        assert!(args["arguments"].get("script").is_none());
+        assert_eq!(args["arguments"]["code"], "print('hello')");
+    }
+
+    #[test]
+    fn normalize_args_execute_editor_script_maps_gdscript_to_code() {
+        let mut args = serde_json::json!({
+            "tool_name": "execute_editor_script",
+            "arguments": {"gdscript": "func _ready(): pass"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args["arguments"].get("code").is_some());
+        assert!(args["arguments"].get("gdscript").is_none());
+        assert_eq!(args["arguments"]["code"], "func _ready(): pass");
+    }
+
+    #[test]
+    fn normalize_args_execute_editor_script_maps_source_to_code() {
+        let mut args = serde_json::json!({
+            "tool_name": "execute_editor_script",
+            "arguments": {"source": "extends Node"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        assert!(args["arguments"].get("code").is_some());
+        assert!(args["arguments"].get("source").is_none());
+    }
+
+    #[test]
+    fn normalize_args_does_not_clobber_existing_arguments() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "arguments": {"existing": "value"},
+            "params": {"new_key": "new_value"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        // "arguments" was already present, so "params" should NOT overwrite it.
+        assert_eq!(args["arguments"]["existing"], "value");
+        // Step 3 moves non-wrapper keys into "arguments" as a single key.
+        // The "params" key is no longer at the top level.
+        assert!(args.get("params").is_none());
+        // But "params" should now be inside "arguments" as a nested object (moved by Step 3).
+        assert!(args["arguments"].get("params").is_some());
+        assert_eq!(args["arguments"]["params"]["new_key"], "new_value");
+    }
+
+    #[test]
+    fn normalize_args_preserves_existing_arguments_when_non_empty() {
+        let mut args = serde_json::json!({
+            "tool_name": "add_node",
+            "arguments": {"already": "here"},
+            "args": {"should": "not_overwrite"}
+        });
+        normalize_call_project_tool_args(&mut args);
+        // "arguments" is present and non-empty, so "args" should NOT overwrite it.
+        assert_eq!(args["arguments"]["already"], "here");
+        // Step 3 moves non-wrapper keys into "arguments" as a single key.
+        // The "args" key is no longer at the top level.
+        assert!(args.get("args").is_none());
+        // But "args" should now be inside "arguments" as a nested object (moved by Step 3).
+        assert!(args["arguments"].get("args").is_some());
+        assert_eq!(args["arguments"]["args"]["should"], "not_overwrite");
     }
 }

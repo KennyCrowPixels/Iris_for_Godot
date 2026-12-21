@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, Notify, Semaphore};
 
 #[path = "agent_tools.rs"]
 mod agent_tools;
-use agent_tools::compact_mcp_tool_signature;
+use agent_tools::{compact_mcp_tool_signature, cache_mcp_tools};
 
 /// Re-export the live tool catalog for the Tools Center (commands.rs).
 pub(super) use agent_tools::catalog_entries as tool_catalog_entries;
@@ -961,6 +961,12 @@ pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bo
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
 fn narration_is_unexecuted_filler(message: &str) -> bool {
     let lower = message.to_lowercase();
+    // Sprint 3C-5f: Also catch "**Review:** ..." status recaps emitted right after a failed
+    // tool call. These are premature completion attempts that should be nudged back into
+    // executing the corrected call instead of finalizing as Runtime: completed.
+    let is_review_recap = lower.starts_with("**review:**") || lower.starts_with("review:");
+    if is_review_recap { return true; }
+    
     // Sprint 3C-5d: Widen detection to catch transitional filler even when it appears mid-sentence
     // (e.g., "Good, the bridge is live... Let me first check..."). Check both starts_with AND contains.
     let contains_filler = ["let me ", "i'll ", "i will ", "i am going to ", "i'm going to ", "now let me ", "next, i "]
@@ -1172,6 +1178,9 @@ pub(super) async fn run(
         let mut sigs: Vec<String> = Vec::new();
         for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)).take(3) {
             if let Ok(catalog) = mcp_list_tools(item.id.clone(),item.target.clone(),item.connection_type.clone(),item.launch_command.clone(),item.launch_args.clone()).await {
+                // Sprint 3C-5f: Populate MCP_TOOL_CACHE so call_project_tool can reuse
+                // cached tools instead of calling mcp_list_tools over stdio every time.
+                cache_mcp_tools(&item.id, &catalog);
                 sigs.push(compact_mcp_tool_signature(&catalog));
             }
         }
@@ -2776,6 +2785,11 @@ mod tests {
         assert!(!narration_is_unexecuted_filler("Done. The file was saved."));
         // Ordinary prose is never filler.
         assert!(!narration_is_unexecuted_filler("The capital of France is Paris."));
+        
+        // Sprint 3C-5f: "**Review:** ..." status recaps emitted right after a failed tool call
+        // are caught as premature completion attempts and nudged back into execution.
+        assert!(narration_is_unexecuted_filler("**Review:** Step 1 (inspect scene) was already completed..."));
+        assert!(narration_is_unexecuted_filler("Review: The tool call failed but I'll try again."));
     }
 
     #[test]
