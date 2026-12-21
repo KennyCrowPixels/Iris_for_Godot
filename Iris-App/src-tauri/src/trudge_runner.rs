@@ -464,6 +464,7 @@ pub struct TrudgeRunState {
     pub context_usage_percent: f32,
     pub created_at: String,
     pub updated_at: String,
+    pub exit_gates: Vec<ExitGateResult>,
 }
 
 impl TrudgeRunState {
@@ -485,6 +486,7 @@ impl TrudgeRunState {
             context_usage_percent: 0.0,
             created_at: now.clone(),
             updated_at: now,
+            exit_gates: Vec::new(),
         }
     }
 

@@ -419,12 +419,65 @@ Only for multi-stage work that benefits from tracking, optionally use:
 requiresEvidence=false is for writing or reasoning, not external claims. Ask necessary clarifications naturally. Do not plan merely to answer a question.
 Work autonomously until the task is genuinely finished. Do not stop, pause, or hand back to the user to ask whether to continue, to confirm an obvious next step, or merely because several steps have passed; take the next concrete action yourself. The only reasons to pause are a real external blocker (a declined permission, a missing credential, or an outage you cannot work around) or an ambiguity only the user can resolve. A permission prompt is handled separately by the app and is never a reason to stop the task."#;
 
+/// Sprint 4B-1c: Clean native-tool system instruction when Ollama tools are active.
+/// Replaces legacy JSON-action schema text to prevent read_agent_notes/review leakage.
+const NATIVE_TOOL_PROTOCOL: &str = r#"You are Iris, a local AI companion and practical assistant. Answer naturally, matching the user's depth and tone. Conversation, explanations, creative writing and roleplay need no plan, review, tools or permission. Write ordinary answers as plain text immediately. In fiction, write the scene; application tools are not character abilities. Never expose private reasoning, the tool registry or host protocol in answers.
+Never invent project facts (file, scene, or node names, their count or contents), connection/desktop state, or tool results. State a specific project or desktop fact only when a successful tool observation this turn shows it; quote what the observation returned. If you cannot inspect because a bridge, repository, or desktop tool is unavailable, disabled, or not linked, say so plainly and name what to enable, instead of guessing or describing a plausible result. "I could not inspect X" is a correct answer; a fabricated inventory is not.
+For changing real-world information, verify with an enabled tool before answering: training memory and earlier chat are not current evidence. Honor explicit lookup requests. Preserve the user's actual subject: do not replace an ambiguous role or unfamiliar title with a remembered name. Resolve identity and time from fresh sources or clarify the ambiguity. If lookup fails or evidence is inconclusive, change the query, source or provider before giving up; never fill the gap with a guess. Distinguish current observations from forecasts, announcements from releases, and publication dates from event dates. Cite factual online claims with the actual source URL and relevant date. Prefer primary sources; search snippets are leads, read the source to verify precise claims.
+Call enabled tools directly via native tool calls. Do NOT emit JSON like {"action":"tool",...} or {"action":"review",...}. Do NOT call disabled tools like read_agent_notes. When done (or genuinely blocked), reply directly to the user in plain text. Do not repeat a tool call that already succeeded or failed with the same arguments. Observe, adapt, then deliver the answer."#;
+
 const TASK_PROTOCOL: &str = r#"Saved task controls:
 {"action":"refine","step_id":1,"steps":[{"title":"Smaller step","acceptance":"Observable result","requiresEvidence":true}]}
 {"action":"checkpoint","step_id":1,"summary":"Verified outcome","evidence":[1]}
 {"action":"review","summary":"Goal coverage, gaps and next adjustment"}
 {"action":"pause","reason":"Real external blocker and what is needed"}
 Complete evidence-backed steps and review them before claiming success. Review once when due, then act or answer. Reasoning-only steps can finish with the answer. Never pause to ask permission to continue, to confirm progress, or to check in: keep going until the goal is met or finish with the answer. Pause only for a concrete external blocker you cannot work around, naming exactly what is needed."#;
+
+/// Sprint 4B-1c: Format a compact Recent Tool Trace from the last N tool calls in this turn.
+/// Each line: `tool_name(compact_args) -> OK/ERR: concise_result_or_error` (<= 240 chars).
+/// Returns empty string if no observations exist.
+fn format_recent_tool_trace(observations: &[crate::agent_runtime::Observation], max_entries: usize) -> String {
+    if observations.is_empty() {
+        return String::new();
+    }
+    
+    let recent: Vec<&crate::agent_runtime::Observation> = observations.iter().rev().take(max_entries).collect();
+    let mut lines: Vec<String> = Vec::new();
+    
+    for obs in recent.iter().rev() {
+        // Build compact args representation (first 80 chars of summary or value)
+        let args_preview = if obs.summary.len() > 80 {
+            format!("{}...", &obs.summary[..77])
+        } else {
+            obs.summary.clone()
+        };
+        
+        // Determine status and result/error snippet
+        let (status, detail) = if obs.ok {
+            ("OK", excerpt(&obs.summary, 120))
+        } else {
+            ("ERR", excerpt(&obs.summary, 120))
+        };
+        
+        // Format: tool(args) -> OK/ERR: detail
+        let line = format!("{}({}) -> {}: {}", obs.tool, args_preview, status, detail);
+        
+        // Cap at 240 chars per line
+        let capped_line = if line.chars().count() > 240 {
+            format!("{}...", &line[..237])
+        } else {
+            line
+        };
+        
+        lines.push(capped_line);
+    }
+    
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("Recent Tool Trace (last {} calls):\n{}", lines.len(), lines.join("\n"))
+    }
+}
 
 fn response_schema(tools: &[Value], task: &AgentTask, budget: &ModelBudget, resumable: bool, tier1_fast_path: bool) -> Value {
     let object = |properties: Value, required: Value| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -530,9 +583,15 @@ fn action_messages_with_autopilot(
 ) -> Vec<Value> {
     let input_budget = budget.input_char_budget();
     let catalog = tool_contracts(tools);
+    // Sprint 4B-1c: Use NATIVE_TOOL_PROTOCOL when Ollama tools are active to prevent
+    // read_agent_notes/review leakage. Fall back to legacy ACTION_PROTOCOL for JSON-text path.
     let mut protocol = if tools.is_empty() && task.steps.is_empty() {
         "You are Iris, a local AI companion and practical assistant. Answer the CURRENT user message directly in ordinary text, matching their tone and requested depth. This is conversation, stable knowledge, writing or recall, not an agent/tool planning turn. Preserve conversation context and character details when relevant. Do not output JSON, a tool request, a plan or private reasoning. Write a complete, substantive reply, never a single bare word or a category label like \"greetings\". If the user asks your name or what you do, tell them you are Iris, a local AI companion, and briefly what you help with. No live lookup was performed; do not claim one. State uncertainty if needed. You are a desktop companion that can also use optional desktop-control, project and web tools when the user enables them; never claim to be merely a text-based model or unable to see the screen, run apps, or search the web. If the request needs such a capability and it was not available this turn, say briefly that it can be enabled in Settings (Desktop Tools, an MCP bridge for a project, or web search) rather than denying the ability. For a simple factual question, give its answer in one short sentence.".to_string()
+    } else if !tools.is_empty() {
+        // Native tools active: use clean native-tool instruction without legacy JSON-action schema.
+        format!("{NATIVE_TOOL_PROTOCOL}\nCurrent UTC date: {}.\nEnabled tools with required arguments (private): {catalog}", time::OffsetDateTime::now_utc().date())
     } else {
+        // Legacy JSON-text fallback path: retain original ACTION_PROTOCOL.
         format!("{ACTION_PROTOCOL}\nCurrent UTC date: {}.\nEnabled tools with required arguments (private): {catalog}", time::OffsetDateTime::now_utc().date())
     };
     // Behavioral layer: while Autopilot is active, forbid conversational permission asks.
@@ -554,7 +613,10 @@ fn action_messages_with_autopilot(
         assistant_action = excerpt(previous_response, (state_room / 8).min(400));
         let context = if task.steps.is_empty() { String::new() } else { task.compact_context((state_room / 5).min(1000)) };
         let feedback_room = state_room.saturating_sub(assistant_action.chars().count() + context.chars().count() + 160);
-        let state = format!("Host observation for the previous action:\n{}\n{}\n{}", excerpt(feedback, feedback_room), context,
+        // Sprint 4B-1c: Inject Recent Tool Trace so Qwen4 sees what it just created and exact errors.
+        let recent_trace = format_recent_tool_trace(&task.observations, 8);
+        let state = format!("Host observation for the previous action:\n{}\n{}\n{}\n{}", excerpt(feedback, feedback_room), context,
+            if recent_trace.is_empty() { String::new() } else { recent_trace },
             if task.review_due(budget) { "A review is due before another tool call." } else { "Deliver the answer or take the next useful action." });
         observation = excerpt(&state, state_room.saturating_sub(assistant_action.chars().count()));
     }
@@ -1242,8 +1304,9 @@ pub(super) async fn run(
     let mut turn_request=request.clone();
     if attached.is_some() {
         // Sprint 3C-5e: Append compact 2-line Godot MCP guidance when a Godot MCP bridge is linked.
+        // Sprint 4B-1c: Sharpened Godot MCP path hint covering child paths and get_scene_tree.
         let godot_mcp_hint = if has_mcp_bridge {
-            "\nGodot MCP: Prefer native add_node, add_resource, and update_property over execute_editor_script; use \".\" (or the exact root node name from get_scene_tree) for parent_node_path — never res://... or /root/.... If execute_editor_script creates nodes, always set node.owner = get_editor_interface().get_edited_scene_root() and save the scene so nodes appear in the Scene dock and persist to .tscn."
+            "\nGodot MCP: parent_node_path uses \".\" for scene root, or relative paths like \"iris-capsule\" or \"iris-capsule/StaticBody3D\" for children — NEVER prefix with \"/root/\" or \"res://\". For get_scene_tree, omit node_path (or pass {}) to read the active edited scene; never pass \"/root\". Prefer add_node, add_resource, and update_property; if execute_editor_script is ever used, set node.owner = get_editor_interface().get_edited_scene_root() and save."
         } else { "" };
         turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{godot_mcp_hint}"),images:None,tool_calls:None});
     }
@@ -1685,6 +1748,20 @@ pub(super) async fn run(
             feedback="Research has supported findings. Reconcile the saved plan: checkpoint a step only if its acceptance criterion is supported by real evidence ids, or pause with the missing criterion. Do not repeat searches merely because a checkpoint is unfinished.".into();
         }
         task.total_actions += 1;
+        let current_step_count = task.total_actions;
+        
+        // Sprint 4B-1c: Wire MilestoneState::is_review_due into Tier 3 action loop.
+        // Trigger dynamic milestone review checkpoints on the adaptive cadence (5-10 steps).
+        if let Some(ref mut run_state) = trudge_run {
+            if matches!(run_state.tier, trudge_runner::PromptTier::Tier3) {
+                if run_state.milestone_state.is_review_due(current_step_count) {
+                    let review_hint = "Milestone review due: assess goal coverage, gaps, and next adjustment before proceeding.".to_string();
+                    feedback = format!("{feedback}\n{review_hint}");
+                    record_reasoning(window, event_name, &mut task, &format!("Tier 3 milestone review triggered at step {}.", current_step_count));
+                }
+            }
+        }
+        
         emit_progress(window, event_name, &task, &budget);
         let _ = window.emit(event_name, IrisEvent::Status(format!("Agent action {} | {}", task.total_actions, task.current_step().map(|step| step.title.as_str()).unwrap_or("assessing request"))));
         let context_feedback=format!("{}{}",if research.active() {format!("{feedback}\nResearch notebook: {}",research.notebook(budget.research.notebook_chars))} else {feedback.clone()}, if task.checklist.is_empty() {String::new()} else {format!("\n{}",task.render_checklist())});
@@ -1887,16 +1964,30 @@ pub(super) async fn run(
                         let summary = task.checklist.iter().map(|item| format!("{} {}", item.status, item.text)).collect::<Vec<_>>().join("; ");
                         record_reasoning(window,event_name,&mut task,&format!("Checklist verified: {summary}."));
                         
-                        // Sprint 4B-1: Check exit gates before allowing Tier 3 completion.
+                        // Sprint 4B-1c: Wire check_exit_gates into Tier 3 completion gating.
+                        // Block premature Tier 3 finish with exact failing gate errors when a required gate failed.
+                        // Tier 1/2 are unaffected.
                         if let Some(ref run_state) = trudge_run {
                             if matches!(run_state.tier, trudge_runner::PromptTier::Tier3) {
-                                // For now, we just log that we would check gates; full integration would
-                                // call check_exit_gates and block completion if gates fail.
-                                // This is a placeholder for the actual gate checking logic.
+                                match trudge_runner::check_exit_gates(&run_state.exit_gates) {
+                                    Ok(()) => {
+                                        // All gates passed; proceed to completion.
+                                        task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
+                                    }
+                                    Err(failures) => {
+                                        let error_msg = format!("Tier 3 exit gates failed: {}. Fix these before completing.", failures.join("; "));
+                                        record_reasoning(window, event_name, &mut task, &error_msg);
+                                        Err(error_msg)
+                                    }
+                                }
+                            } else {
+                                // Tier 1/2: proceed directly to completion.
+                                task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
                             }
+                        } else {
+                            // No trudge_run: proceed directly to completion.
+                            task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
                         }
-                        
-                        task.finish(&research.cite(&agent_stream::visible_answer(&message)), tier1_fast_path).map(|_| "Completed".into())
                     } else {
                         record_reasoning(window,event_name,&mut task,&format!("Checklist not yet covered: {}.", missing.join("; ")));
                         Err(format!("Your answer does not yet cover: {}. Get what is missing (call a tool if needed), then give one complete answer that covers every checklist item.", missing.join("; ")))
@@ -2109,7 +2200,8 @@ pub(super) async fn run(
                                     loop_guard.reset_stagnation();
                                 }
                                 
-                                // Sprint 4B-1: Record exit gates for Tier 3 verification/check/test commands.
+                                // Sprint 4B-1c: Record exit gates for Tier 3 verification/check/test commands.
+                                // Store gate results in run_state.exit_gates for later check_exit_gates validation.
                                 if let Some(ref mut run_state) = trudge_run {
                                     if matches!(run_state.tier, trudge_runner::PromptTier::Tier3) {
                                         // Record exit gate for verification/check/test commands or mutating steps.
@@ -2123,8 +2215,8 @@ pub(super) async fn run(
                                                 exit_code,
                                                 &output,
                                             );
-                                            // Store the gate result (we'll check them before completion).
-                                            // For now, we just log it; full integration would store in run_state.
+                                            // Store the gate result in run_state.exit_gates.
+                                            run_state.exit_gates.push(gate_result.clone());
                                             if !gate_result.passed {
                                                 record_reasoning(window, event_name, &mut task, &format!("Exit gate '{}' failed: {}", gate_result.check_name, gate_result.error_lines.join("; ")));
                                             }
@@ -3771,6 +3863,107 @@ mod tests {
         
         // When both are false, it's an error condition.
         assert!(!has_tool_calls && !has_content);
+    }
+
+    /// Sprint 4B-1c Test 1: Native-tool system prompt instructs against legacy JSON-action patterns.
+    #[test]
+    fn test_native_tool_prompt_omits_legacy_json_actions() {
+        // Verify NATIVE_TOOL_PROTOCOL explicitly instructs NOT to use legacy JSON-action patterns.
+        // The strings appear as negative examples in the raw string literal.
+        assert!(NATIVE_TOOL_PROTOCOL.contains(r#"Do NOT emit JSON like {"action":"tool""#));
+        assert!(NATIVE_TOOL_PROTOCOL.contains("Do NOT call disabled tools like read_agent_notes"));
+        assert!(NATIVE_TOOL_PROTOCOL.contains(r#"Do NOT emit JSON like {"action":"tool",...} or {"action":"review""#));
+        
+        // Verify it contains the clean native-tool instruction.
+        assert!(NATIVE_TOOL_PROTOCOL.contains("Call enabled tools directly via native tool calls"));
+        assert!(NATIVE_TOOL_PROTOCOL.contains("reply directly to the user in plain text"));
+    }
+
+    /// Sprint 4B-1c Test 2: Recent tool trace formatter renders compact lines capped to last 8 entries.
+    #[test]
+    fn test_format_recent_tool_trace_compact_output() {
+        use crate::agent_runtime::Observation;
+        
+        // Create 10 observations to verify capping to last 8.
+        let observations: Vec<Observation> = (0..10)
+            .map(|i| Observation {
+                id: i as u64,
+                tool: format!("tool_{}", i),
+                ok: i % 2 == 0,
+                read_only: true,
+                scope: String::new(),
+                summary: format!("Result {} summary", i),
+            })
+            .collect();
+        
+        let trace = format_recent_tool_trace(&observations, 8);
+        
+        // Should contain "last 8 calls" header.
+        assert!(trace.contains("Recent Tool Trace (last 8 calls):"));
+        
+        // Should have exactly 8 lines (plus header).
+        let lines: Vec<&str> = trace.lines().collect();
+        assert_eq!(lines.len(), 9); // 1 header + 8 entries
+        
+        // Each entry should be <= 240 chars.
+        for line in &lines[1..] {
+            assert!(line.chars().count() <= 240, "Line too long: {}", line.chars().count());
+        }
+        
+        // Empty observations returns empty string.
+        assert!(format_recent_tool_trace(&[], 8).is_empty());
+    }
+
+    /// Sprint 4B-1c Test 3: Tier 3 check_exit_gates + MilestoneState::is_review_due integration.
+    #[test]
+    fn test_tier3_exit_gates_and_milestone_review_integration() {
+        use crate::trudge_runner::{ExitGateResult, MilestoneState, check_exit_gates};
+        
+        // Test check_exit_gates with passing gates.
+        let passing_gates = vec![
+            ExitGateResult {
+                command: "verify".to_string(),
+                check_name: "verification gate".to_string(),
+                exit_code: 0,
+                error_lines: vec![],
+                passed: true,
+            },
+        ];
+        assert!(check_exit_gates(&passing_gates).is_ok());
+        
+        // Test check_exit_gates with failing gates.
+        let failing_gates = vec![
+            ExitGateResult {
+                command: "test".to_string(),
+                check_name: "test gate".to_string(),
+                exit_code: 1,
+                error_lines: vec!["Error: test failed".to_string()],
+                passed: false,
+            },
+        ];
+        let result = check_exit_gates(&failing_gates);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("test gate"));
+        
+        // Test MilestoneState::is_review_due at various step counts (initial interval=5).
+        let mut milestone = MilestoneState::new();
+        assert!(!milestone.is_review_due(0)); // 0 steps: not due
+        assert!(!milestone.is_review_due(4)); // 4 steps: not due (interval=5)
+        assert!(milestone.is_review_due(5));  // 5 steps: due (5 % 5 == 0)
+        assert!(!milestone.is_review_due(6)); // 6 steps: not due
+        
+        // Test tighten: reduces interval from 5 to 4.
+        milestone.tighten("failed_gate");
+        assert_eq!(milestone.current_interval, 4);
+        assert!(milestone.is_review_due(4)); // Now due at step 4 (4 % 4 == 0)
+        
+        // Test relax after 3 clean passes: increases interval.
+        milestone.relax();
+        milestone.relax();
+        milestone.relax();
+        assert!(milestone.current_interval > 4); // Should have relaxed to 5
     }
 }
 
