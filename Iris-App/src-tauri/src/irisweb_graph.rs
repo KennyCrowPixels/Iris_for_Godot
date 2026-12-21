@@ -1136,6 +1136,16 @@ pub async fn irisweb_hybrid_query(
     query_hybrid_irisweb(&app, &parsed, &query, max_hops.unwrap_or(2), limit.unwrap_or(10)).await
 }
 
+/// Public wrapper for Hebbian co-recall reinforcement (used by agent_executor).
+/// Fail-soft: logs a warning on disk I/O errors without aborting the turn.
+pub async fn reinforce_co_recall_public(
+    app: &tauri::AppHandle,
+    node_ids: &[String],
+    delta: f32,
+) -> Result<usize, String> {
+    with_graph(app, |g| g.reinforce_co_recall(node_ids, delta))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
