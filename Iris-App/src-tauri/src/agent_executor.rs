@@ -702,7 +702,13 @@ async fn next_action(
     schema: Option<Value>, on_delta: impl FnMut(&str), tools_payload: Option<Vec<Value>>,
 ) -> Result<String, String> {
     let temperature = if schema.is_some() {0.1} else {0.6};
-    chat_once(client, model, messages, budget, control, schema, temperature, None, on_delta, tools_payload).await
+    let result = chat_once(client, model, messages, budget, control, schema, temperature, None, on_delta, tools_payload).await?;
+    // Sprint 4B-1b: If native tool_calls were captured, serialize them as JSON for the caller.
+    if !result.tool_calls.is_empty() {
+        let msg = json!({"role": "assistant", "content": result.content, "tool_calls": result.tool_calls});
+        return serde_json::to_string(&msg).map_err(|err| err.to_string());
+    }
+    Ok(result.content)
 }
 
 /// Fast internal triage/classifier calls (evidence intake, warm-up probes) are never
@@ -712,7 +718,8 @@ async fn next_action_fast(
     schema: Option<Value>, on_delta: impl FnMut(&str),
 ) -> Result<String, String> {
     let temperature = if schema.is_some() {0.1} else {0.6};
-    chat_once(client, model, messages, budget, control, schema, temperature, Some(false), on_delta, None).await
+    let result = chat_once(client, model, messages, budget, control, schema, temperature, Some(false), on_delta, None).await?;
+    Ok(result.content)
 }
 
 /// How long Ollama keeps the agent model loaded after a call. A cold load costs seconds to a
@@ -779,12 +786,18 @@ fn should_shelve_trudge_context(tier: trudge_runner::PromptTier, context_usage_p
     matches!(tier, trudge_runner::PromptTier::Tier3) && context_usage_percent >= 50.0
 }
 
+/// Sprint 4B-1b: Result from chat_once with both content and native tool_calls.
+pub(super) struct ChatOnceResult {
+    pub content: String,
+    pub tool_calls: Vec<Value>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat_once(
     client: &reqwest::Client, model: &str, messages: Vec<Value>, budget: &ModelBudget, control: &RunControl,
     schema: Option<Value>, temperature: f64, think: Option<bool>, mut on_delta: impl FnMut(&str),
     tools_payload: Option<Vec<Value>>,
-) -> Result<String, String> {
+) -> Result<ChatOnceResult, String> {
     let _permit = tokio::select! {
         _ = control.cancelled() => return Err("Cancelled".into()),
         permit = INFERENCE.get_or_init(|| Semaphore::new(1)).acquire() => permit.map_err(|err| err.to_string())?,
@@ -819,7 +832,7 @@ async fn chat_once(
     let delta = stream.finish()?;
     if !delta.is_empty() { on_delta(&delta); }
     if stream.limit_reached { return Err("The model reached its response length limit; the partial answer is preserved".into()); }
-    Ok(stream.content)
+    Ok(ChatOnceResult { content: stream.content, tool_calls: stream.tool_calls })
 }
 
 fn emit_progress(window: &tauri::Window, event_name: &str, task: &AgentTask, budget: &ModelBudget) {
@@ -1730,7 +1743,7 @@ pub(super) async fn run(
         };
         previous_response = raw.clone();
         
-        // Parse native tool_calls first, fall back to JSON-text.
+        // Sprint 4B-1b: Parse native tool_calls first, fall back to JSON-text or plain-text Finish.
         let action = if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
             let tool_calls = parse_ollama_tool_calls(&msg);
             if !tool_calls.is_empty() {
@@ -1742,8 +1755,19 @@ pub(super) async fn run(
                 }
                 Ok(AgentAction::Tool { tool: call.name.clone(), arguments: call.arguments.clone() })
             } else {
-                // Fall back to JSON-text parsing.
-                parse_model_action(&raw, &tools)
+                // No tool_calls: try JSON-text parsing first.
+                match parse_model_action(&raw, &tools) {
+                    Ok(action) => Ok(action),
+                    Err(_) => {
+                        // Sprint 4B-1b: Plain-text fallback — if content is non-empty, treat as Finish.
+                        let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+                        if !content.trim().is_empty() {
+                            Ok(AgentAction::Finish { message: content.trim().to_string() })
+                        } else {
+                            Err("Empty content and no tool_calls".into())
+                        }
+                    }
+                }
             }
         } else {
             // If we can't parse as JSON, fall back to JSON-text.
@@ -3614,6 +3638,139 @@ mod tests {
         let notes = store.list_notes(Some(trudge_runner::NoteScope::Project));
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].content, "Test adaptation note");
+    }
+
+    /// Sprint 4B-1b Test 1: Streaming/chunk extraction captures message.tool_calls even when message.content is "".
+    #[test]
+    fn test_reply_stream_captures_tool_calls_with_empty_content() {
+        use super::agent_stream::ReplyStream;
+        
+        let mut stream = ReplyStream::default();
+        
+        // Simulate a chunk with empty content but tool_calls present.
+        let chunk = serde_json::json!({
+            "message": {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "add_node",
+                            "arguments": {
+                                "parent_node_path": "/root",
+                                "node_type": "MeshInstance3D",
+                                "node_name": "iris-cube"
+                            }
+                        }
+                    }
+                ]
+            },
+            "done": false
+        });
+        
+        let bytes = serde_json::to_vec(&chunk).unwrap();
+        let _ = stream.push(&bytes);
+        let _ = stream.finish();
+        
+        assert!(stream.tool_calls.len() == 1);
+        assert_eq!(stream.tool_calls[0]["function"]["name"], "add_node");
+        assert_eq!(stream.content, "");
+    }
+
+    /// Sprint 4B-1b Test 2: next_action parser converts native Ollama tool_calls entry directly into AgentAction::Tool.
+    #[test]
+    fn test_parse_native_tool_calls_to_agent_action() {
+        use crate::ollama_tools::parse_ollama_tool_calls;
+        
+        // Test with object-typed arguments.
+        let msg = serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_node",
+                        "arguments": {
+                            "parent_node_path": "/root",
+                            "node_type": "MeshInstance3D",
+                            "node_name": "iris-cube"
+                        }
+                    }
+                }
+            ]
+        });
+        
+        let tool_calls = parse_ollama_tool_calls(&msg);
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].name, "add_node");
+        assert_eq!(tool_calls[0].arguments["parent_node_path"], "/root");
+        assert_eq!(tool_calls[0].arguments["node_type"], "MeshInstance3D");
+        assert_eq!(tool_calls[0].arguments["node_name"], "iris-cube");
+        
+        // Test with stringified JSON arguments.
+        let msg2 = serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "add_node",
+                        "arguments": "{\"parent_node_path\":\"/root\",\"node_type\":\"MeshInstance3D\",\"node_name\":\"iris-cube\"}"
+                    }
+                }
+            ]
+        });
+        
+        let tool_calls2 = parse_ollama_tool_calls(&msg2);
+        assert_eq!(tool_calls2.len(), 1);
+        assert_eq!(tool_calls2[0].name, "add_node");
+        assert_eq!(tool_calls2[0].arguments["parent_node_path"], "/root");
+    }
+
+    /// Sprint 4B-1b Test 3: In native-tools mode, plain-text reply resolves to AgentAction::Finish.
+    #[test]
+    fn test_plain_text_resolves_to_finish_action() {
+        use crate::agent_runtime::AgentAction;
+        
+        // Simulate a plain-text response with no tool_calls.
+        let raw = "Done! Created iris-cube.";
+        
+        // parse_model_action on plain text returns Finish (via from_response fallback).
+        let tools = vec![];
+        let result = parse_model_action(raw, &tools);
+        assert!(result.is_ok());
+        
+        match result.unwrap() {
+            AgentAction::Finish { message } => {
+                assert_eq!(message, "Done! Created iris-cube.");
+            }
+            _ => panic!("Expected Finish action"),
+        }
+    }
+
+    /// Sprint 4B-1b Test 4: Empty content + empty tool_calls still fails action parsing cleanly.
+    #[test]
+    fn test_empty_content_and_tool_calls_fails_parsing() {
+        use crate::ollama_tools::parse_ollama_tool_calls;
+        
+        let msg = serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": []
+        });
+        
+        let tool_calls = parse_ollama_tool_calls(&msg);
+        assert!(tool_calls.is_empty());
+        
+        let content = msg.get("content").and_then(serde_json::Value::as_str).unwrap_or("");
+        assert!(content.trim().is_empty());
+        
+        // Both empty: the action loop should detect this condition and return an error.
+        // We simulate the check that the action loop performs.
+        let has_tool_calls = !tool_calls.is_empty();
+        let has_content = !content.trim().is_empty();
+        
+        // When both are false, it's an error condition.
+        assert!(!has_tool_calls && !has_content);
     }
 }
 

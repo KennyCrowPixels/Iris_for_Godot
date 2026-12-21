@@ -66,6 +66,8 @@ pub(super) struct ReplyStream {
     /// `eval_count`, `eval_duration`, `prompt_eval_duration`). `None` when the
     /// stream completed without a done frame reporting them.
     pub metrics: Option<Value>,
+    /// Sprint 4B-1b: Accumulated native tool_calls from any stream chunk.
+    pub tool_calls: Vec<Value>,
 }
 
 fn string_prefix(raw: &str) -> Option<(String, usize, bool)> {
@@ -131,6 +133,10 @@ impl ReplyStream {
             } else {
                 self.content.push_str(&self.filter.push(text));
             }
+        }
+        // Sprint 4B-1b: Capture native tool_calls from any stream chunk.
+        if let Some(tool_calls) = frame.pointer("/message/tool_calls").and_then(Value::as_array) {
+            self.tool_calls.extend(tool_calls.iter().cloned());
         }
         if frame.get("done").and_then(Value::as_bool) == Some(true) {
             self.done = true;
