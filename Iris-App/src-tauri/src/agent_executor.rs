@@ -930,6 +930,32 @@ async fn assess_evidence_need(client: &reqwest::Client, request: &OllamaChatRequ
     Ok(need)
 }
 
+/// Sprint 3C-5e: Pure helper to skip the redundant `assess_evidence_need` LLM call when the
+/// request is clearly an actionable project/Godot/scene/code/edit task or a short continuation.
+/// Returns true when we can go straight into the native tool loop, saving ~5-7s per turn.
+/// Returns false for open-ended web research, general factual questions, and no-project chats
+/// so existing research tests remain intact.
+pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bool, has_mcp_bridge: bool, is_resume: bool) -> bool {
+    if is_resume { return true; }
+    if !has_linked_project && !has_mcp_bridge { return false; }
+    let lower = goal.to_lowercase();
+    // Short continuations: "go ahead", "do that", "try again", "yes", "continue", etc.
+    let short_continuations = ["go ahead", "do that", "try again", "yes", "continue", "do it", "proceed", "sure", "ok", "okay", "please do", "go for it", "yes do that", "yes please"];
+    if short_continuations.iter().any(|c| lower.trim() == *c || lower.trim().starts_with(&format!("{c}.")) || lower.trim().starts_with(&format!("{c},"))) {
+        return true;
+    }
+    // Actionable project/Godot/scene/code/edit requests
+    let action_verbs = ["create", "add", "edit", "modify", "update", "change", "fix", "build", "make", "insert", "remove", "delete", "rename", "move", "replace", "write", "save", "set ", "configure", "attach", "link", "spawn", "place", "position", "assign", "connect"];
+    let project_nouns = ["scene", "node", "script", "file", "cube", "mesh", "resource", "project", "tscn", "gd", "godot", "collider", "material", "texture", "sprite", "camera", "light", "animation", "signal", "property", "export", "import", "plugin", "addon", "bridge", "mcp", "repository", "repo", "code", "function", "class", "method", "variable", "shader", "physics", "collision", "area", "rigidbody", "control", "button", "label", "panel", "container", "viewport", "canvas", "tilemap", "path", "audio", "stream", "timer", "thread", "singleton", "autoload"];
+    let has_action_verb = action_verbs.iter().any(|v| lower.contains(v));
+    let has_project_noun = project_nouns.iter().any(|n| lower.contains(n));
+    if has_action_verb && has_project_noun { return true; }
+    // Explicit Godot/project keywords even without a verb
+    let godot_keywords = ["godot", "scene tree", "editor", "gdscript", "tscn", "tres", "node tree", "inspector", "dock", "viewport"];
+    if godot_keywords.iter().any(|k| lower.contains(k)) { return true; }
+    false
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
@@ -1120,6 +1146,9 @@ pub(super) async fn run(
     if resume_task {
         task = resumed_task(previous.as_ref(),task.project_id.as_ref(),&request.model)?;
     }
+    // Sprint 3C-5e: Set autopilot flag on the task so legacy checkpoint gates are bypassed
+    // for Autopilot / Tier 1 native-direct runs.
+    task.autopilot = autopilot;
     let mut budget = model_budget(&request.model).await;
     budget.apply_persistence_mode(&setup_flags.permission_mode);
     let max_rejections = if autopilot { 6 } else { 3 };
@@ -1167,9 +1196,15 @@ pub(super) async fn run(
         }
     }
     let project_context=attached.map(|project|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.",project.name,excerpt(&project.description,300),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|project.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),project.mcp_ids.len(),mcp_sig_context)).unwrap_or_else(||"none".into());
+    // Sprint 3C-5e: Determine if MCP bridge is linked for Godot guidance and assessment skip.
+    let has_mcp_bridge = attached.is_some_and(|project| !project.mcp_ids.is_empty());
     let mut turn_request=request.clone();
     if attached.is_some() {
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs."),images:None,tool_calls:None});
+        // Sprint 3C-5e: Append compact 2-line Godot MCP guidance when a Godot MCP bridge is linked.
+        let godot_mcp_hint = if has_mcp_bridge {
+            "\nGodot MCP: Prefer native add_node, add_resource, and update_property over execute_editor_script; use \".\" (or the exact root node name from get_scene_tree) for parent_node_path — never res://... or /root/.... If execute_editor_script creates nodes, always set node.owner = get_editor_interface().get_edited_scene_root() and save the scene so nodes appear in the Scene dock and persist to .tscn."
+        } else { "" };
+        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{godot_mcp_hint}"),images:None,tool_calls:None});
     }
     
     // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
@@ -1354,7 +1389,10 @@ pub(super) async fn run(
     }
     record_reasoning(window,event_name,&mut task,if resume_task {"Resuming the saved objective and evidence; unfinished acceptance criteria remain enforced."} else {"Assessing the current request independently of earlier unfinished work."});
     save_task(app, &task)?;
-    if !resume_task && (attached.is_some() || tools.iter().any(|tool|tool.pointer("/function/name").and_then(Value::as_str)==Some("universal_web_search"))) {
+    // Sprint 3C-5e: Skip the redundant assess_evidence_need LLM call when the request is clearly
+    // an actionable project/Godot/scene/code/edit task or a short continuation, saving ~5-7s per turn.
+    let skip_assessment = should_skip_evidence_assessment(&task.goal, attached.is_some(), has_mcp_bridge, resume_task);
+    if !skip_assessment && !resume_task && (attached.is_some() || tools.iter().any(|tool|tool.pointer("/function/name").and_then(Value::as_str)==Some("universal_web_search"))) {
         let _=window.emit(event_name,IrisEvent::Status("Checking whether this request needs current evidence...".into()));
         match assess_evidence_need(&client,request,&budget,&control,&project_context,previous.as_ref().filter(|task|task.status!=TaskStatus::Completed).map(|task|task.goal.as_str()),&tools,&topic_memory).await {
             Ok(need) => {
@@ -3198,6 +3236,136 @@ mod tests {
         let has_project = all_hits.iter().any(|h| h.node.scope == IrisWebScope::Project("A".into()));
         assert!(has_universal, "Expected hits from Universal scope");
         assert!(has_project, "Expected hits from Project(A) scope");
+    }
+
+    // =========================================================================
+    // Sprint 3C-5e: should_skip_evidence_assessment tests
+    // =========================================================================
+
+    #[test]
+    fn should_skip_evidence_assessment_true_for_linked_project_godot_edits() {
+        assert!(should_skip_evidence_assessment("create a capsule in the scene", true, true, false));
+        assert!(should_skip_evidence_assessment("add a node to the scene tree", true, false, false));
+        assert!(should_skip_evidence_assessment("edit the GDScript file", true, true, false));
+        assert!(should_skip_evidence_assessment("fix the collision shape", true, false, false));
+        assert!(should_skip_evidence_assessment("update the material on the mesh", true, true, false));
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_true_for_short_continuations() {
+        assert!(should_skip_evidence_assessment("go ahead", true, true, false));
+        assert!(should_skip_evidence_assessment("do that", true, false, false));
+        assert!(should_skip_evidence_assessment("try again", true, true, false));
+        assert!(should_skip_evidence_assessment("yes", true, false, false));
+        assert!(should_skip_evidence_assessment("continue", true, true, false));
+        assert!(should_skip_evidence_assessment("proceed", false, true, false));
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_true_for_resume() {
+        assert!(should_skip_evidence_assessment("anything", false, false, true));
+        assert!(should_skip_evidence_assessment("", false, false, true));
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_false_for_web_research() {
+        assert!(!should_skip_evidence_assessment("search the web for recent news about games", false, false, false));
+        assert!(!should_skip_evidence_assessment("what is the current weather in Oslo", false, true, false));
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_false_for_no_project_questions() {
+        assert!(!should_skip_evidence_assessment("what is the capital of France", false, false, false));
+        assert!(!should_skip_evidence_assessment("tell me a joke", false, false, false));
+        assert!(!should_skip_evidence_assessment("explain quantum physics", false, false, false));
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_false_for_godot_keywords_without_project() {
+        assert!(!should_skip_evidence_assessment("what is godot engine", false, false, false));
+        assert!(!should_skip_evidence_assessment("how does the scene tree work", false, false, false));
+    }
+
+    // =========================================================================
+    // Sprint 3C-5e: Autopilot bypasses legacy checkpoint traps
+    // =========================================================================
+
+    #[test]
+    fn autopilot_clears_legacy_checkpoint_traps_with_successful_observations() {
+        let mut task = AgentTask::new("autopilot_test".into(), 1, None, "create scene".into(), "model".into());
+        task.autopilot = true;
+        task.plan(vec![crate::agent_runtime::PlanItem {
+            title: "Create capsule".into(),
+            acceptance: "Capsule exists in scene".into(),
+            requires_evidence: true,
+        }], None).unwrap();
+        task.observe("add_node", true, false, true, "Capsule created successfully");
+        assert!(task.completion_ready(false).is_ok());
+    }
+
+    #[test]
+    fn legacy_non_autopilot_preserves_checkpoint_traps() {
+        let mut task = AgentTask::new("legacy_test".into(), 1, None, "create scene".into(), "model".into());
+        task.autopilot = false;
+        task.plan(vec![crate::agent_runtime::PlanItem {
+            title: "Create capsule".into(),
+            acceptance: "Capsule exists in scene".into(),
+            requires_evidence: true,
+        }], None).unwrap();
+        task.observe("add_node", true, false, true, "Capsule created successfully");
+        assert!(task.completion_ready(false).is_err());
+    }
+
+    #[test]
+    fn autopilot_checkpoint_auto_attaches_evidence() {
+        let mut task = AgentTask::new("autopilot_cp".into(), 1, None, "edit scene".into(), "model".into());
+        task.autopilot = true;
+        task.plan(vec![crate::agent_runtime::PlanItem {
+            title: "Add mesh".into(),
+            acceptance: "Mesh assigned".into(),
+            requires_evidence: true,
+        }], None).unwrap();
+        task.observe("add_resource", true, false, true, "Mesh resource created");
+        assert!(task.checkpoint(1, "Mesh added to capsule", &[]).is_ok());
+    }
+
+    #[test]
+    fn legacy_checkpoint_still_rejects_empty_evidence() {
+        let mut task = AgentTask::new("legacy_cp".into(), 1, None, "edit scene".into(), "model".into());
+        task.autopilot = false;
+        task.plan(vec![crate::agent_runtime::PlanItem {
+            title: "Add mesh".into(),
+            acceptance: "Mesh assigned".into(),
+            requires_evidence: true,
+        }], None).unwrap();
+        task.observe("add_resource", true, false, true, "Mesh resource created");
+        assert!(task.checkpoint(1, "Mesh added", &[]).is_err());
+    }
+
+    // =========================================================================
+    // Sprint 3C-5e: Single-scene comma-list capsule prompt classifies as Tier 1
+    // =========================================================================
+
+    #[test]
+    fn single_scene_comma_list_capsule_prompt_classifies_tier1() {
+        let prompt = "create a capsule in the currently open scene (iris-first-game.tscn), name it iris-capsule, and ensure it has an appropriate mesh collider";
+        let classification = crate::trudge_runner::classify_prompt(prompt);
+        assert_eq!(classification.tier, crate::trudge_runner::PromptTier::Tier1,
+            "Single-scene comma-list capsule prompt must be Tier 1, got {:?}: {}",
+            classification.tier, classification.rationale);
+    }
+
+    #[test]
+    fn genuine_multi_phase_tasks_stay_tier2_or_3() {
+        let prompt2 = "first read the file, then update it, and finally save it";
+        let classification2 = crate::trudge_runner::classify_prompt(prompt2);
+        assert_ne!(classification2.tier, crate::trudge_runner::PromptTier::Tier1,
+            "Multi-step task must not be Tier 1");
+
+        let prompt3 = "refactor all the scripts and run tests";
+        let classification3 = crate::trudge_runner::classify_prompt(prompt3);
+        assert_ne!(classification3.tier, crate::trudge_runner::PromptTier::Tier1,
+            "Refactor + run tests must not be Tier 1");
     }
 }
 

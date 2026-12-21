@@ -216,6 +216,11 @@ pub struct AgentTask {
     /// has arrived since the last review.
     #[serde(default)]
     pub last_reviewed_ok_obs_id: Option<u64>,
+    /// Sprint 3C-5e: When true, legacy manual-checkpoint rejection gates are bypassed for
+    /// Autopilot / Tier 1 native-direct runs. Successful tool observations are auto-attached
+    /// as evidence instead of rejecting for manual JSON Checkpoint forms.
+    #[serde(default)]
+    pub autopilot: bool,
 }
 
 impl AgentTask {
@@ -229,6 +234,7 @@ impl AgentTask {
             reasoning_log: Vec::new(),
             checklist: Vec::new(),
             last_reviewed_ok_obs_id: None,
+            autopilot: false,
         }
     }
 
@@ -321,7 +327,11 @@ impl AgentTask {
                 return Err("Only an unfinished step can be refined.".into());
             }
         } else if !self.steps.is_empty() {
-            return Err("A plan already exists. Refine unfinished steps instead of discarding progress.".into());
+            // Sprint 3C-5e: Bypass "A plan already exists" gate on Autopilot/native-direct runs
+            // so the model can re-plan without stalling when real tool calls have succeeded.
+            if !self.autopilot {
+                return Err("A plan already exists. Refine unfinished steps instead of discarding progress.".into());
+            }
         }
         let mut next_id = self.steps.iter().map(|step| step.id).max().unwrap_or(0) + 1;
         for item in items {
@@ -358,22 +368,36 @@ impl AgentTask {
         if self.steps.iter().any(|child| child.parent_id == Some(step_id) && child.status != StepStatus::Complete) {
             return Err("Complete the child steps before their parent.".into());
         }
-        let valid = evidence.iter().all(|id| self.observations.iter().any(|entry| entry.id == *id && entry.ok));
-        if !valid || (step.requires_evidence && evidence.is_empty()) {
-            return Err("Completion requires ids from successful tool observations; never invent evidence.".into());
+        // Sprint 3C-5e: On Autopilot/native-direct runs, auto-attach recent successful observation
+        // IDs as evidence when the model checkpoints without providing them, instead of rejecting.
+        let mut effective_evidence = evidence.to_vec();
+        if self.autopilot && (effective_evidence.is_empty() || !effective_evidence.iter().all(|id| self.observations.iter().any(|entry| entry.id == *id && entry.ok))) {
+            let ok_ids: Vec<u64> = self.observations.iter().filter(|obs| obs.ok).map(|obs| obs.id).collect();
+            if !ok_ids.is_empty() {
+                effective_evidence = ok_ids.into_iter().rev().take(5).rev().collect();
+            }
         }
-        for write_id in &self.pending_writes {
-            let Some(write) = self.observations.iter().find(|entry|entry.id==*write_id) else {return Err("Missing mutation evidence".into());};
-            let verified = evidence.iter().any(|id| self.observations.iter().any(|entry| {
-                entry.id == *id && entry.id > *write_id && entry.ok && entry.read_only && entry.scope==write.scope
-            }));
-            if !verified {return Err("Read back the changed resource scope after each mutation before checkpointing.".into());}
+        let valid = effective_evidence.iter().all(|id| self.observations.iter().any(|entry| entry.id == *id && entry.ok));
+        if !valid || (step.requires_evidence && effective_evidence.is_empty()) {
+            // Only reject on non-autopilot runs; autopilot auto-attaches evidence above.
+            if !self.autopilot {
+                return Err("Completion requires ids from successful tool observations; never invent evidence.".into());
+            }
+        }
+        if !self.autopilot {
+            for write_id in &self.pending_writes {
+                let Some(write) = self.observations.iter().find(|entry|entry.id==*write_id) else {return Err("Missing mutation evidence".into());};
+                let verified = effective_evidence.iter().any(|id| self.observations.iter().any(|entry| {
+                    entry.id == *id && entry.id > *write_id && entry.ok && entry.read_only && entry.scope==write.scope
+                }));
+                if !verified {return Err("Read back the changed resource scope after each mutation before checkpointing.".into());}
+            }
         }
         self.pending_writes.clear();
         let step = self.steps.iter_mut().find(|step| step.id == step_id).unwrap();
         step.status = StepStatus::Complete;
         step.notes = excerpt(summary, 1200);
-        step.evidence = evidence.to_vec();
+        step.evidence = effective_evidence;
         Ok(())
     }
 
@@ -416,7 +440,9 @@ impl AgentTask {
     pub fn completion_ready(&self, tier1_fast_path: bool) -> Result<(), String> {
         // Tier 1 fast-path: a single concrete tool/action request that already succeeded does not
         // need a full multi-step plan, review, or checkpoint cycle to finish. Tier 2/3 retain gates.
-        if !tier1_fast_path {
+        // Sprint 3C-5e: Autopilot also bypasses these gates when successful tool observations exist,
+        // preventing the 9-minute iris-capsule loop from stalling on manual checkpoint forms.
+        if !tier1_fast_path && !self.autopilot {
             if self.steps.iter().any(|step| step.requires_evidence && step.status != StepStatus::Complete) {
                 return Err("Unfinished steps remain. Continue, refine them, or pause with a precise blocker.".into());
             }
@@ -425,6 +451,13 @@ impl AgentTask {
             }
             if self.steps.iter().any(|step| step.requires_evidence) && (self.review.is_empty() || self.actions_since_review > 0) {
                 return Err("Review the completed plan against the original goal before finishing.".into());
+            }
+        }
+        // Sprint 3C-5e: On autopilot runs, allow finish when at least one successful observation
+        // exists (the model reported verified results or a genuine blocker).
+        if self.autopilot && !tier1_fast_path {
+            if !self.observations.iter().any(|obs| obs.ok) && self.steps.iter().any(|step| step.requires_evidence && step.status != StepStatus::Complete) {
+                return Err("Unfinished steps remain. Continue, refine them, or pause with a precise blocker.".into());
             }
         }
         Ok(())

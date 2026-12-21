@@ -108,10 +108,13 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
 
     // Simple object creation/edit prompts (e.g., "create a basic cube", "add a node", "create a new scene")
     // are Tier 1 even though they contain "create" which was previously in complex_keywords.
-    let is_simple_object_prompt = (lower.contains("create") || lower.contains("add") || lower.contains("name"))
-        && (lower.contains("cube") || lower.contains("node") || lower.contains("scene") || lower.contains("mesh") || lower.contains("object"))
-        && !has_multi_step
-        && !has_multiple_deliverables;
+    // Sprint 3C-5e: A single-object creation prompt with comma-separated attributes (e.g.,
+    // "create a capsule in the scene, name it X, and ensure it has Y") stays Tier 1 because
+    // it describes ONE deliverable with multiple properties, not multiple distinct deliverables.
+    let is_single_object_creation = (lower.contains("create") || lower.contains("add") || lower.contains("make") || lower.contains("build"))
+        && (lower.contains("cube") || lower.contains("node") || lower.contains("scene") || lower.contains("mesh") || lower.contains("object") || lower.contains("capsule") || lower.contains("sphere") || lower.contains("cylinder") || lower.contains("collision") || lower.contains("collider") || lower.contains("mesh collider"));
+    let is_simple_object_prompt = is_single_object_creation
+        && !has_multi_step;
 
     // Determine tier based on complexity
     let tier = if is_simple_object_prompt {
