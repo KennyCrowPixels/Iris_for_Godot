@@ -32,6 +32,7 @@ use crate::qdrant_memory;
 
 #[path = "agent_executor.rs"]
 mod agent_executor;
+use agent_executor::agent_tools;
 
 #[path = "agent_telemetry.rs"]
 pub mod agent_telemetry;
@@ -2911,6 +2912,7 @@ struct ProbeSuccess {
 /// JSON-RPC response.  If successful the LIVE process is returned (do not kill it).  If the probe
 /// times-out or receives an error the process is killed and an Err is returned.
 fn try_probe_protocol(
+  mcp_id: &str,
   command: &str,
   args: &[String],
   protocol: McpProtocol,
@@ -2956,8 +2958,11 @@ fn try_probe_protocol(
   });
 
   match rx.recv_timeout(timeout) {
-    Ok((Ok(_response), reader)) => {
-      // Probe succeeded â€” return the live process for reuse as the real session.
+    Ok((Ok(response), reader)) => {
+      // Probe succeeded â€” extract and cache MCP server instructions if present.
+      if let Some(instructions) = response.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str) {
+        agent_tools::cache_mcp_instructions(&mcp_id, Some(instructions));
+      }
       Ok(ProbeSuccess { pid, protocol, child, stdin, reader })
     }
     _ => {
@@ -2990,9 +2995,9 @@ fn ensure_stdio_session(mcp_id: &str, command: &str, args: &[String]) -> Result<
   // Auto-detect protocol: try NDJSON first (official MCP spec), then LSP framing (TypeScript SDK).
   // Each probe spawns a short-lived process and sends an `initialize` request with recv_timeout.
   let probe_timeout = std::time::Duration::from_secs(8);
-  let probe = try_probe_protocol(command, args, McpProtocol::Ndjson, probe_timeout)
+  let probe = try_probe_protocol(mcp_id, command, args, McpProtocol::Ndjson, probe_timeout)
     .or_else(|ndjson_err| {
-      try_probe_protocol(command, args, McpProtocol::Lsp, probe_timeout)
+      try_probe_protocol(mcp_id, command, args, McpProtocol::Lsp, probe_timeout)
         .map_err(|lsp_err| format!(
           "MCP server did not respond to either protocol.\n  NDJSON: {}\n  LSP: {}",
           ndjson_err, lsp_err
@@ -11516,7 +11521,7 @@ fn connect_mcp_server_inner(
     if target_url.is_empty() {
       return Err("MCP URL target is empty".to_string());
     }
-    let _ = mcp_http_request(
+    let init_response = mcp_http_request(
       &target_url,
       "initialize",
       serde_json::json!({
@@ -11525,6 +11530,10 @@ fn connect_mcp_server_inner(
         "clientInfo": { "name": "Iris", "version": "0.1.0" }
       }),
     )?;
+    // Extract and cache MCP server instructions from the initialize response.
+    if let Some(instructions) = init_response.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str) {
+      agent_tools::cache_mcp_instructions(&mcp_id, Some(instructions));
+    }
     return Ok(McpConnectResult { connected: true, pid: None, protocol: Some("http".to_string()) });
   }
 

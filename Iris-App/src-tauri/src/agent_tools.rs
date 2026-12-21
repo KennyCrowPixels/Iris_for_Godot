@@ -24,6 +24,35 @@ pub(super) fn invalidate_mcp_cache(bridge_id: &str) {
     }
 }
 
+/// Runtime in-memory cache of MCP server instructions keyed by bridge/connection ID.
+/// Stores the `InitializeResult.instructions` string from the MCP handshake, capped at 4,000 chars.
+static MCP_SERVER_INSTRUCTIONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn mcp_server_instructions_cache() -> &'static Mutex<HashMap<String, String>> {
+    MCP_SERVER_INSTRUCTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cache MCP server instructions for a bridge/connection ID.
+/// Capped at 4,000 characters to prevent unbounded memory growth.
+pub fn cache_mcp_instructions(bridge_id: &str, instructions: Option<&str>) {
+    if let Some(instr) = instructions {
+        if let Ok(mut cache) = mcp_server_instructions_cache().lock() {
+            let capped = if instr.chars().count() > 4000 {
+                instr.chars().take(4000).collect()
+            } else {
+                instr.to_string()
+            };
+            cache.insert(bridge_id.to_string(), capped);
+        }
+    }
+}
+
+/// Retrieve cached MCP server instructions for a bridge/connection ID.
+pub(super) fn get_cached_mcp_instructions(bridge_id: &str) -> Option<String> {
+    mcp_server_instructions_cache().lock().ok()
+        .and_then(|cache| cache.get(bridge_id).cloned())
+}
+
 /// Look up a cached MCP tool by name across all bridges.
 /// Returns the tool's full McpToolInfo if found.
 pub(super) fn find_cached_mcp_tool(tool_name: &str) -> Option<McpToolInfo> {

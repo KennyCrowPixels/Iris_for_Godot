@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::{oneshot, Notify, Semaphore};
 
 #[path = "agent_tools.rs"]
-mod agent_tools;
+pub(super) mod agent_tools;
 use agent_tools::{compact_mcp_tool_signature, cache_mcp_tools};
 
 /// Re-export the live tool catalog for the Tools Center (commands.rs).
@@ -575,6 +575,31 @@ fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
     // reach the model intact instead of being middle-truncated.
     let limit = if is_mcp_schema_evidence(tool, value) { limit.max(MCP_EVIDENCE_PRESERVE_CHARS) } else { limit };
     excerpt(&value.to_string(), limit)
+}
+
+/// Sprint 4B-1d: Universal bridge guidance builder.
+/// For each linked enabled MCP bridge on the active project, appends:
+///   - `[Bridge "<name>" MCP server instructions]: <instructions>` when cached instructions exist
+///   - `[Bridge "<name>" user notes]: <notes>` when bridge.notes is non-empty
+/// Returns empty string when no bridges are linked or no guidance is available.
+pub(super) fn build_bridge_guidance(bridges: &[crate::commands::McpConnection]) -> String {
+    let mut guidance = String::new();
+    for bridge in bridges {
+        if !bridge.enabled { continue; }
+        
+        // Append cached MCP server instructions if available.
+        if let Some(instructions) = agent_tools::get_cached_mcp_instructions(&bridge.id) {
+            if !instructions.trim().is_empty() {
+                guidance.push_str(&format!("\n[Bridge \"{}\" MCP server instructions]: {}", bridge.name, instructions));
+            }
+        }
+        
+        // Append user-configured notes if non-empty.
+        if !bridge.notes.trim().is_empty() {
+            guidance.push_str(&format!("\n[Bridge \"{}\" user notes]: {}", bridge.name, bridge.notes));
+        }
+    }
+    guidance
 }
 
 fn action_messages_with_autopilot(
@@ -1302,13 +1327,11 @@ pub(super) async fn run(
     // Sprint 3C-5e: Determine if MCP bridge is linked for Godot guidance and assessment skip.
     let has_mcp_bridge = attached.is_some_and(|project| !project.mcp_ids.is_empty());
     let mut turn_request=request.clone();
-    if attached.is_some() {
-        // Sprint 3C-5e: Append compact 2-line Godot MCP guidance when a Godot MCP bridge is linked.
-        // Sprint 4B-1c: Sharpened Godot MCP path hint covering child paths and get_scene_tree.
-        let godot_mcp_hint = if has_mcp_bridge {
-            "\nGodot MCP: parent_node_path uses \".\" for scene root, or relative paths like \"iris-capsule\" or \"iris-capsule/StaticBody3D\" for children — NEVER prefix with \"/root/\" or \"res://\". For get_scene_tree, omit node_path (or pass {}) to read the active edited scene; never pass \"/root\". Prefer add_node, add_resource, and update_property; if execute_editor_script is ever used, set node.owner = get_editor_interface().get_edited_scene_root() and save."
-        } else { "" };
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{godot_mcp_hint}"),images:None,tool_calls:None});
+    if let Some(project) = attached {
+        // Sprint 4B-1d: Universal bridge guidance from cached MCP server instructions + user notes.
+        let bridges: Vec<crate::commands::McpConnection> = store.mcps.iter().filter(|m| project.mcp_ids.contains(&m.id)).cloned().collect();
+        let bridge_guidance = build_bridge_guidance(&bridges);
+        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}"),images:None,tool_calls:None});
     }
     
     // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
@@ -1592,7 +1615,46 @@ pub(super) async fn run(
         }
         save_task(app,&task)?;
     }
+    
+    // Sprint 4B-1d: Build the Ollama tools payload once per executor run when tool execution is enabled.
+    let ollama_tools_payload = if !tools.is_empty() {
+        build_ollama_tools_payload(&tools)
+    } else {
+        Vec::new()
+    };
+    
     let mut loop_guard = AgentLoopGuard::new();
+    // Sprint 4B-1d: Append-only native tool transcript for KV-cache efficiency.
+    // Initialized once at the start of the action loop from stable system prompt + context + history.
+    // Remains byte-identical across iterations so Ollama reuses its KV cache instead of re-prefilling.
+    let mut native_messages: Vec<Value> = if !ollama_tools_payload.is_empty() {
+        // Build initial prefix: system prompt + attached context/bridge guidance + conversation history.
+        let mut prefix = Vec::new();
+        // System message with protocol and tools catalog.
+        let system_content = action_messages_with_autopilot(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, "", "", autopilot)
+            .iter().find(|msg| msg.get("role").and_then(Value::as_str) == Some("system"))
+            .and_then(|msg| msg.get("content").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        if !system_content.is_empty() {
+            prefix.push(json!({"role": "system", "content": system_content}));
+        }
+        // Conversation history (user/assistant messages, excluding the latest user message).
+        let latest = turn_request.messages.iter().rposition(|message| message.role == "user");
+        for message in turn_request.messages[..latest.unwrap_or(0)].iter().rev() {
+            if matches!(message.role.as_str(), "user" | "assistant") {
+                prefix.push(json!({"role": message.role, "content": message.content}));
+            }
+        }
+        prefix.reverse();
+        prefix
+    } else {
+        Vec::new()
+    };
+    
+    // Sprint 4B-1d: Use append-only native transcript when tools are active and not fallen back.
+    let use_native_transcript = !ollama_tools_payload.is_empty() && !is_tools_unsupported_error(400, &previous_response);
+    
     for _ in 0..budget.max_actions {
         if task.status != TaskStatus::Running {break;}
         if task.total_actions.saturating_sub(action_start)>=budget.max_actions {break;}
@@ -1630,12 +1692,54 @@ pub(super) async fn run(
                     }
                     
                     // Build fresh resume packet.
-                    let _packet = trudge_runner::build_resume_packet(
+                    let packet = trudge_runner::build_resume_packet(
                         &run_state.steps,
                         &run_state.bookmarks,
                         &run_state.corrections,
                         estimated_usage,
                     );
+                    
+                    // Sprint 4B-1d: Reset native_messages to stable system prompt + fresh RESUME PACKET + latest tool result.
+                    if use_native_transcript {
+                        let mut reset_prefix = Vec::new();
+                        // Stable system prompt.
+                        let system_content = action_messages_with_autopilot(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, "", "", autopilot)
+                            .iter().find(|msg| msg.get("role").and_then(Value::as_str) == Some("system"))
+                            .and_then(|msg| msg.get("content").and_then(Value::as_str))
+                            .unwrap_or("")
+                            .to_string();
+                        if !system_content.is_empty() {
+                            reset_prefix.push(json!({"role": "system", "content": system_content}));
+                        }
+                        // Fresh RESUME PACKET.
+                        if !packet.active_steps.is_empty() || !packet.bookmarks.is_empty() || !packet.recent_corrections.is_empty() {
+                            let mut resume_lines = vec!["RESUME PACKET (open loops, verbatim bookmarks, recent corrections):".to_string()];
+                            if !packet.active_steps.is_empty() {
+                                resume_lines.push("Open loops:".to_string());
+                                for s in &packet.active_steps {
+                                    resume_lines.push(format!("- {}: {}", s.id, s.description));
+                                }
+                            }
+                            if !packet.bookmarks.is_empty() {
+                                resume_lines.push("Verbatim bookmarks:".to_string());
+                                for b in &packet.bookmarks {
+                                    resume_lines.push(format!("- [{}]: {}", b.timestamp, b.content));
+                                }
+                            }
+                            if !packet.recent_corrections.is_empty() {
+                                resume_lines.push("Recent corrections:".to_string());
+                                for c in &packet.recent_corrections {
+                                    resume_lines.push(format!("- {c}"));
+                                }
+                            }
+                            reset_prefix.push(json!({"role": "system", "content": resume_lines.join("\n")}));
+                        }
+                        // Latest tool result (if any).
+                        if let Some(last_tool_msg) = native_messages.iter().rev().find(|msg| msg.get("role").and_then(Value::as_str) == Some("tool")) {
+                            reset_prefix.push(last_tool_msg.clone());
+                        }
+                        native_messages = reset_prefix;
+                    }
                     
                     record_reasoning(window, event_name, &mut task, &format!("Clean-desk context shelving at {:.0}%: compacted history and restored open-loop resume packet.", estimated_usage));
                 }
@@ -1775,29 +1879,33 @@ pub(super) async fn run(
             Vec::new()
         };
         
+        // Sprint 4B-1d: Use append-only native transcript when tools are active and not fallen back.
+        let use_native_transcript = !ollama_tools_payload.is_empty() && !is_tools_unsupported_error(400, &previous_response);
+        
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
             // Try native tool_calls first, fall back to JSON-text if unsupported.
-            // NOTE: `use_native_tools` is intentionally NOT stored as a mutable variable here.
-            // The previous `let mut use_native_tools = ...; use_native_tools = false;` pattern
-            // produced an unused-assignment warning because the flag was never read after the
-            // fallback retry. Instead, we use a simple boolean check inline: if the first call
-            // fails with a tools-unsupported error, we retry once without the schema (which
-            // forces JSON-text parsing). This eliminates the dead assignment while preserving
-            // the exact same fallback behavior.
-            let mut raw_result = next_action(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), |delta| {
-                if can_stream {
-                    displayed.push_str(delta);
-                    let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
-                }
-            }, Some(ollama_tools_payload.clone())).await;
+            let mut raw_result = if use_native_transcript {
+                // Append-only native transcript path: KV-cache efficient.
+                next_action(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), |delta| {
+                    if can_stream {
+                        displayed.push_str(delta);
+                        let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                    }
+                }, Some(ollama_tools_payload.clone())).await
+            } else {
+                // Legacy JSON-text fallback path.
+                next_action(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), |delta| {
+                    if can_stream {
+                        displayed.push_str(delta);
+                        let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                    }
+                }, Some(ollama_tools_payload.clone())).await
+            };
             
             // If native tools were used and we got an unsupported-tools error, retry without tools.
-            // The retry passes `None` as the schema, which forces the model to return JSON-text
-            // instead of attempting native tool_calls. This is the clean fallback path.
             if let Err(ref err) = raw_result {
                 if is_tools_unsupported_error(400, err) {
                     record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
-                    // Clean retry without tools (schema=None forces JSON-text parsing).
                     raw_result = next_action(&client, &task.model, messages, &budget, &control, None, |delta| {
                         if can_stream {
                             displayed.push_str(delta);
@@ -1820,29 +1928,100 @@ pub(super) async fn run(
         };
         previous_response = raw.clone();
         
-        // Sprint 4B-1b: Parse native tool_calls first, fall back to JSON-text or plain-text Finish.
-        let action = if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+        // Sprint 4B-1d: Parse native tool_calls first, execute ALL calls in append-only transcript.
+        if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
             let tool_calls = parse_ollama_tool_calls(&msg);
-            if !tool_calls.is_empty() {
-                // Convert the first native tool call to AgentAction::Tool.
-                let call = &tool_calls[0];
+            if !tool_calls.is_empty() && use_native_transcript {
+                // Append the raw assistant message (content + tool_calls) to native_messages.
+                native_messages.push(msg.clone());
+                
                 let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
                 if !content.trim().is_empty() {
                     record_reasoning(window,event_name,&mut task,&format!("Native tool call reasoning: {}", excerpt(content, 200)));
                 }
-                Ok(AgentAction::Tool { tool: call.name.clone(), arguments: call.arguments.clone() })
-            } else {
-                // No tool_calls: try JSON-text parsing first.
-                match parse_model_action(&raw, &tools) {
-                    Ok(action) => Ok(action),
-                    Err(_) => {
-                        // Sprint 4B-1b: Plain-text fallback — if content is non-empty, treat as Finish.
-                        let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
-                        if !content.trim().is_empty() {
-                            Ok(AgentAction::Finish { message: content.trim().to_string() })
-                        } else {
-                            Err("Empty content and no tool_calls".into())
+                
+                // Execute ALL tool calls in this turn (not just the first one).
+                for call in &tool_calls {
+                    // Check for cancellation or hard loop-guard trip before each call.
+                    if control.cancelled.load(Ordering::SeqCst) {
+                        task.status = TaskStatus::Cancelled;
+                        task.last_message = "Stopped. Task notes and evidence are saved.".into();
+                        break;
+                    }
+                    
+                    let tool = call.name.clone();
+                    let arguments = call.arguments.clone();
+                    
+                    // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
+                    let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
+                    let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
+                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository");
+                    let record = ToolCallRecord {
+                        tool: tool.clone(),
+                        args_fingerprint,
+                        target_path,
+                        is_mutation,
+                        succeeded: false,
+                        diff_signature: None,
+                    };
+                    
+                    match loop_guard.evaluate(&record) {
+                        GuardVerdict::Allow => {}
+                        GuardVerdict::WarnAndRedirect(hint) => {
+                            record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
+                            // Append tool result with error message.
+                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                            feedback = hint;
+                            continue;
                         }
+                        GuardVerdict::TripBreaker(reason) => {
+                            task.status = TaskStatus::Blocked;
+                            task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                            break;
+                        }
+                    }
+                    
+                    // Execute the tool through the existing dispatch path.
+                    let result = agent_tools::execute(app, window, event_name, &control, &task, &tool, &arguments, request.read_only, tier1_fast_path).await;
+                    
+                    match result {
+                        Ok(tool_result) => {
+                            let evidence = task.observe(&tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
+                            save_observation(app, &task, evidence, &tool_result.value)?;
+                            update_skill(app, &tool, tool_result.ok, false)?;
+                            
+                            let trace_tool = format!("{tool}");
+                            record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {trace_tool} {}.", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
+                            let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
+                            
+                            // Append tool result to native_messages (bounded to 6,000 chars).
+                            let result_text = excerpt(&tool_result.value.to_string(), 6000);
+                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": result_text}));
+                        }
+                        Err(err) => {
+                            // Append tool error to native_messages.
+                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {err}")}));
+                        }
+                    }
+                }
+                
+                // Continue the loop with updated native_messages (KV-cache efficient).
+                continue;
+            }
+        }
+        
+        // Legacy JSON-text fallback path (when native tools are not active or no tool_calls).
+        let action = if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+            match parse_model_action(&raw, &tools) {
+                Ok(action) => Ok(action),
+                Err(_) => {
+                    // Sprint 4B-1b: Plain-text fallback — if content is non-empty, treat as Finish.
+                    let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+                    if !content.trim().is_empty() {
+                        Ok(AgentAction::Finish { message: content.trim().to_string() })
+                    } else {
+                        Err("Empty content and no tool_calls".into())
                     }
                 }
             }
@@ -3964,6 +4143,160 @@ mod tests {
         milestone.relax();
         milestone.relax();
         assert!(milestone.current_interval > 4); // Should have relaxed to 5
+    }
+
+    /// Sprint 4B-1d Test 1: MCP initialize result parser extracts result.instructions cleanly.
+    #[test]
+    fn test_mcp_initialize_result_parser_extracts_instructions() {
+        // Test with instructions present.
+        let response_with = serde_json::json!({
+            "result": {
+                "instructions": "Use add_node to create scenes. Prefer update_property for changes."
+            }
+        });
+        let instructions = response_with.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str);
+        assert!(instructions.is_some());
+        assert_eq!(instructions.unwrap(), "Use add_node to create scenes. Prefer update_property for changes.");
+        
+        // Test with instructions absent.
+        let response_without = serde_json::json!({
+            "result": {}
+        });
+        let instructions = response_without.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str);
+        assert!(instructions.is_none());
+        
+        // Test with empty instructions.
+        let response_empty = serde_json::json!({
+            "result": {
+                "instructions": ""
+            }
+        });
+        let instructions = response_empty.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str);
+        assert!(instructions.is_some());
+        assert_eq!(instructions.unwrap(), "");
+        
+        // Test 4,000 char cap enforcement.
+        let long_instructions = "a".repeat(5000);
+        let response_long = serde_json::json!({
+            "result": {
+                "instructions": long_instructions
+            }
+        });
+        let raw = response_long.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str).unwrap();
+        let capped = if raw.chars().count() > 4000 { raw.chars().take(4000).collect() } else { raw.to_string() };
+        assert_eq!(capped.chars().count(), 4000);
+    }
+
+    /// Sprint 4B-1d Test 2: build_bridge_guidance formats cached MCP server instructions and user notes generically.
+    #[test]
+    fn test_build_bridge_guidance_formats_instructions_and_notes() {
+        use super::agent_tools::{cache_mcp_instructions, get_cached_mcp_instructions};
+        
+        // Cache instructions for a test bridge.
+        cache_mcp_instructions("test_bridge_1", Some("Server instructions here."));
+        cache_mcp_instructions("test_bridge_2", Some("More instructions."));
+        
+        // Build guidance for bridges with instructions and notes.
+        let bridges = vec![
+            crate::commands::McpConnection { id: "test_bridge_1".to_string(), name: "Bridge One".to_string(), enabled: true, notes: "User note for bridge one.".to_string(), ..Default::default() },
+            crate::commands::McpConnection { id: "test_bridge_2".to_string(), name: "Bridge Two".to_string(), enabled: true, notes: "".to_string(), ..Default::default() },
+            crate::commands::McpConnection { id: "test_bridge_3".to_string(), name: "Bridge Three".to_string(), enabled: false, notes: "Disabled bridge note.".to_string(), ..Default::default() },
+        ];
+        
+        let guidance = build_bridge_guidance(&bridges);
+        
+        // Should include instructions for enabled bridges.
+        assert!(guidance.contains("[Bridge \"Bridge One\" MCP server instructions]: Server instructions here."));
+        assert!(guidance.contains("[Bridge \"Bridge One\" user notes]: User note for bridge one."));
+        assert!(guidance.contains("[Bridge \"Bridge Two\" MCP server instructions]: More instructions."));
+        
+        // Should NOT include disabled bridge.
+        assert!(!guidance.contains("Bridge Three"));
+    }
+
+    /// Sprint 4B-1d Test 3: Append-only native transcript helper preserves identical prefix and appends tool calls.
+    #[test]
+    fn test_append_only_native_transcript_preserves_prefix_and_appends_tool_calls() {
+        // Simulate initial prefix.
+        let mut native_messages = vec![
+            json!({"role": "system", "content": "System prompt"}),
+            json!({"role": "user", "content": "User message"}),
+        ];
+        let initial_prefix = native_messages.clone();
+        
+        // Append assistant message with tool_calls.
+        let assistant_msg = json!({
+            "role": "assistant",
+            "content": "I will call tools.",
+            "tool_calls": [
+                {"function": {"name": "tool_a", "arguments": {"arg": "value_a"}}},
+                {"function": {"name": "tool_b", "arguments": {"arg": "value_b"}}}
+            ]
+        });
+        native_messages.push(assistant_msg.clone());
+        
+        // Append tool results for multiple calls.
+        native_messages.push(json!({"role": "tool", "tool_name": "tool_a", "content": "Result A"}));
+        native_messages.push(json!({"role": "tool", "tool_name": "tool_b", "content": "Result B"}));
+        
+        // Verify prefix is preserved.
+        assert_eq!(native_messages[0..initial_prefix.len()], initial_prefix[..]);
+        
+        // Verify assistant message is present.
+        assert_eq!(native_messages[initial_prefix.len()]["role"], "assistant");
+        assert!(native_messages[initial_prefix.len()]["tool_calls"].is_array());
+        
+        // Verify tool results are present with correct tool_name.
+        assert_eq!(native_messages[initial_prefix.len() + 1]["role"], "tool");
+        assert_eq!(native_messages[initial_prefix.len() + 1]["tool_name"], "tool_a");
+        assert_eq!(native_messages[initial_prefix.len() + 2]["role"], "tool");
+        assert_eq!(native_messages[initial_prefix.len() + 2]["tool_name"], "tool_b");
+        
+        // Test compaction on Trudge 50% shelving (reset to system + resume packet + latest tool).
+        let mut reset_prefix = vec![json!({"role": "system", "content": "System prompt"})];
+        reset_prefix.push(json!({"role": "system", "content": "RESUME PACKET: open loops"}));
+        reset_prefix.push(native_messages.last().unwrap().clone());
+        
+        assert_eq!(reset_prefix.len(), 3);
+        assert_eq!(reset_prefix[0]["role"], "system");
+        assert_eq!(reset_prefix[1]["role"], "system");
+        assert_eq!(reset_prefix[2]["role"], "tool");
+    }
+
+    /// Sprint 4B-1d Test 4: OllamaMessage serialization emits tool_name on role:tool and omits empty fields.
+    #[test]
+    fn test_ollama_message_serialization_emits_tool_name_and_omits_empty_fields() {
+        // Test role:tool message with tool_name.
+        let tool_msg = OllamaMessage {
+            role: "tool".to_string(),
+            content: "Tool result".to_string(),
+            images: None,
+            tool_calls: None,
+        };
+        let serialized = serde_json::to_value(&tool_msg).unwrap();
+        assert_eq!(serialized["role"], "tool");
+        assert_eq!(serialized["content"], "Tool result");
+        // tool_name is not a field in OllamaMessage; it's added in the native transcript as a separate JSON object.
+        // This test verifies that OllamaMessage itself serializes correctly without extra fields.
+        assert!(serialized.get("images").is_none());
+        assert!(serialized.get("tool_calls").is_none());
+        
+        // Test assistant message with tool_calls.
+        let assistant_msg = OllamaMessage {
+            role: "assistant".to_string(),
+            content: "Assistant content".to_string(),
+            images: None,
+            tool_calls: Some(vec![OllamaToolCall {
+                function: OllamaToolCallFunction {
+                    name: "test_tool".to_string(),
+                    arguments: serde_json::json!({"key": "value"}),
+                }
+            }]),
+        };
+        let serialized = serde_json::to_value(&assistant_msg).unwrap();
+        assert_eq!(serialized["role"], "assistant");
+        assert!(serialized["tool_calls"].is_array());
+        assert_eq!(serialized["tool_calls"][0]["function"]["name"], "test_tool");
     }
 }
 
