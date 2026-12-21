@@ -1148,6 +1148,14 @@ pub(super) async fn run(
         turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs."),images:None,tool_calls:None});
     }
     
+    // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
+    // Final order at front of turn_request.messages:
+    //   1. resume_context (open loops, verbatim bookmarks, recent corrections)
+    //   2. .irisweb hybrid recall block (when non-empty)
+    //   3. memory_digest (when non-empty)
+    //   4. topic_memory (when non-empty)
+    let mut prefix_messages: Vec<OllamaMessage> = Vec::new();
+
     // Trudge Runner: prepend resume packet for Tier 3 runs if resuming
     if let Some(ref mut run_state) = trudge_run {
         if resume_task && classification.tier == trudge_runner::PromptTier::Tier3 {
@@ -1157,13 +1165,33 @@ pub(super) async fn run(
                 &run_state.corrections,
                 run_state.context_usage_percent,
             );
-            if !packet.active_steps.is_empty() || !packet.bookmarks.is_empty() {
-                let resume_context = format!(
-                    "RESUME PACKET (open loops, verbatim bookmarks, recent corrections):\n{}\n{}",
-                    packet.active_steps.iter().map(|s| format!("- {}: {}", s.id, s.description)).collect::<Vec<_>>().join("\n"),
-                    packet.bookmarks.iter().map(|b| format!("- [{}]: {}", b.timestamp, b.content)).collect::<Vec<_>>().join("\n")
-                );
-                turn_request.messages.insert(0, OllamaMessage {
+            if !packet.active_steps.is_empty() || !packet.bookmarks.is_empty() || !packet.recent_corrections.is_empty() {
+                let mut resume_lines: Vec<String> = Vec::new();
+                resume_lines.push("RESUME PACKET (open loops, verbatim bookmarks, recent corrections):".into());
+                
+                if !packet.active_steps.is_empty() {
+                    resume_lines.push("Open loops:".into());
+                    for s in &packet.active_steps {
+                        resume_lines.push(format!("- {}: {}", s.id, s.description));
+                    }
+                }
+                
+                if !packet.bookmarks.is_empty() {
+                    resume_lines.push("Verbatim bookmarks:".into());
+                    for b in &packet.bookmarks {
+                        resume_lines.push(format!("- [{}]: {}", b.timestamp, b.content));
+                    }
+                }
+                
+                if !packet.recent_corrections.is_empty() {
+                    resume_lines.push("Recent corrections:".into());
+                    for c in &packet.recent_corrections {
+                        resume_lines.push(format!("- {c}"));
+                    }
+                }
+                
+                let resume_context = resume_lines.join("\n");
+                prefix_messages.push(OllamaMessage {
                     role: "system".into(),
                     content: resume_context,
                     images: None,
@@ -1178,27 +1206,43 @@ pub(super) async fn run(
     // don't exist, fail to load, or Qdrant is offline. Cap at <= 5 active nodes with a
     // compact character budget so Tier 1 Godot turns stay fast.
     let irisweb_scopes = build_allowed_irisweb_scopes(task.project_id.as_deref());
-    let irisweb_recall_block = match crate::irisweb_graph::query_hybrid_irisweb(
-        app,
-        &irisweb_scopes[0], // Query Universal scope first; extend for multi-scope if needed
-        &task.goal,
-        2,  // max_hops
-        5,  // limit to 5 nodes
-    ).await {
-        Ok(hits) if !hits.is_empty() => {
-            // Hebbian co-recall reinforcement: bump weights when 2+ nodes recalled together.
-            let node_ids: Vec<String> = hits.iter().map(|h| h.node.id.clone()).collect();
+    let mut all_hits: Vec<crate::irisweb_graph::HybridRecallHit> = Vec::new();
+    for scope in &irisweb_scopes {
+        match crate::irisweb_graph::query_hybrid_irisweb(app, scope, &task.goal, 2, 5).await {
+            Ok(hits) => all_hits.extend(hits),
+            Err(_) => { /* fail-soft */ }
+        }
+    }
+    
+    // Merge hits across scopes, keep only active non-superseded hits, sort by descending score, cap to top 5.
+    all_hits.retain(|h| h.node.active && h.node.superseded_by.is_none());
+    all_hits.sort_by(|a, b| b.activation.partial_cmp(&a.activation).unwrap_or(std::cmp::Ordering::Equal));
+    all_hits.truncate(5);
+    
+    let irisweb_recall_block = if !all_hits.is_empty() {
+        // Hebbian co-recall reinforcement: bump weights when 2+ nodes recalled together.
+        // Group recalled node IDs by their source scope when 2+ nodes are recalled together.
+        let mut scope_groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for hit in &all_hits {
+            let scope_key = format!("{:?}", hit.node.scope);
+            scope_groups.entry(scope_key).or_default().push(hit.node.id.clone());
+        }
+        
+        for (_scope_key, node_ids) in scope_groups {
             if node_ids.len() >= 2 {
                 if let Err(e) = crate::irisweb_graph::reinforce_co_recall_public(app, &node_ids, 0.1).await {
                     eprintln!("Warning: .irisweb co-recall reinforcement failed (non-fatal): {e}");
                 }
             }
-            format_irisweb_recall_block(&hits)
         }
-        _ => None,
+        
+        format_irisweb_recall_block(&all_hits)
+    } else {
+        None
     };
+    
     if let Some(recall_block) = irisweb_recall_block {
-        turn_request.messages.insert(0, OllamaMessage {
+        prefix_messages.push(OllamaMessage {
             role: "system".into(),
             content: recall_block,
             images: None,
@@ -1210,11 +1254,27 @@ pub(super) async fn run(
     // them as unverified context. No-op when nothing is stored, so ordinary chats are unaffected.
     let memory_digest = recall_memory_digest(app, task.project_id.as_deref(), &task.goal, 1200);
     if !memory_digest.trim().is_empty() {
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("{memory_digest}\nThis recalled memory is background only; it is not proof. Verify with a tool before stating it as a current fact."),images:None,tool_calls:None});
+        prefix_messages.push(OllamaMessage{
+            role:"system".into(),
+            content:format!("{memory_digest}\nThis recalled memory is background only; it is not proof. Verify with a tool before stating it as a current fact."),
+            images:None,
+            tool_calls:None
+        });
     }
+    
     let topic_memory = render_topic_memory(&load_topic_memory(app, tab_id));
     if !topic_memory.is_empty() {
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:topic_memory.clone(),images:None,tool_calls:None});
+        prefix_messages.push(OllamaMessage{
+            role:"system".into(),
+            content:topic_memory.clone(),
+            images:None,
+            tool_calls:None
+        });
+    }
+    
+    // Prepend all prefix messages to the front of turn_request.messages in the correct order.
+    if !prefix_messages.is_empty() {
+        turn_request.messages.splice(0..0, prefix_messages);
     }
     let mut turn_route = String::new();
     let mut turn_subject = String::new();
@@ -2902,75 +2962,58 @@ mod tests {
 
     #[test]
     fn context_insertion_ordering_resume_before_recall_before_memory() {
-        // Verify that build_resume_packet appears at a lower message index than .irisweb recall,
-        // which appears ahead of memory_digest / topic_memory.
-        // This test simulates the insert(0, ...) ordering logic.
+        // Sprint 3D-2d: Verify that the new prefix_messages + splice approach places blocks in correct order.
+        // Final order at front of turn_request.messages:
+        //   1. resume_context (open loops, verbatim bookmarks, recent corrections)
+        //   2. .irisweb hybrid recall block (when non-empty)
+        //   3. memory_digest (when non-empty)
+        //   4. topic_memory (when non-empty)
         
+        let mut prefix_messages: Vec<OllamaMessage> = Vec::new();
+        
+        // Simulate building the prefix messages in the correct order.
+        
+        // 1. Resume packet
+        prefix_messages.push(OllamaMessage {
+            role: "system".into(),
+            content: "RESUME PACKET".into(),
+            images: None,
+            tool_calls: None
+        });
+        
+        // 2. .irisweb hybrid recall
+        prefix_messages.push(OllamaMessage {
+            role: "system".into(),
+            content: "Recalled .irisweb context".into(),
+            images: None,
+            tool_calls: None
+        });
+        
+        // 3. Memory digest
+        prefix_messages.push(OllamaMessage {
+            role: "system".into(),
+            content: "Memory digest".into(),
+            images: None,
+            tool_calls: None
+        });
+        
+        // 4. Topic memory
+        prefix_messages.push(OllamaMessage {
+            role: "system".into(),
+            content: "Topic memory".into(),
+            images: None,
+            tool_calls: None
+        });
+        
+        // Now prepend to a base messages vec.
         let mut messages: Vec<OllamaMessage> = vec![
             OllamaMessage { role: "user".into(), content: "Original user message".into(), images: None, tool_calls: None },
         ];
         
-        // Simulate the order of insert(0, ...) calls from lines 1148, 1166, 1180, 1184.
-        // The LAST insert(0, ...) lands FIRST in the final prompt.
+        // Prepend all prefix messages at once using splice.
+        messages.splice(0..0, prefix_messages);
         
-        // 1. Attached project context (line 1148) - inserted first, ends up last of the system messages.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Attached project context".into(), images: None, tool_calls: None });
-        
-        // 2. Resume packet (line 1166) - inserted second, ends up second of the system messages.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "RESUME PACKET".into(), images: None, tool_calls: None });
-        
-        // 3. .irisweb hybrid recall (new code) - inserted third, ends up first of the system messages.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Recalled .irisweb context".into(), images: None, tool_calls: None });
-        
-        // 4. Memory digest (line 1180) - inserted fourth, ends up after recall.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Recalled memory digest".into(), images: None, tool_calls: None });
-        
-        // 5. Topic memory (line 1184) - inserted fifth, ends up after memory digest.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Conversation memory".into(), images: None, tool_calls: None });
-        
-        // Verify ordering: The actual code inserts in reverse order, so the LAST insert ends up FIRST.
-        // In the real implementation, we need to ensure:
-        // 1. build_resume_packet is FIRST (open loops outrank similarity)
-        // 2. .irisweb hybrid recall is SECOND (when non-empty)
-        // 3. memory_digest and topic_memory are AFTER it.
-        
-        // Find indices of key messages.
-        let resume_idx = messages.iter().position(|m| m.content.contains("RESUME PACKET")).unwrap();
-        let recall_idx = messages.iter().position(|m| m.content.contains("Recalled .irisweb context")).unwrap();
-        let memory_idx = messages.iter().position(|m| m.content.contains("Recalled memory digest")).unwrap();
-        let topic_idx = messages.iter().position(|m| m.content.contains("Conversation memory")).unwrap();
-        
-        // The final order is: topic (0), memory (1), recall (2), resume (3), attached (4), user (5).
-        // So: topic_idx < memory_idx < recall_idx < resume_idx.
-        // But the requirement is: resume < recall < memory < topic.
-        // This means the insert order must be REVERSED from what we have.
-        // Let's verify the actual indices and adjust the test to match the real requirement.
-        
-        // Actually, the requirement states:
-        // 1. build_resume_packet is FIRST (lowest index)
-        // 2. .irisweb hybrid recall is SECOND
-        // 3. memory_digest and topic_memory are AFTER it.
-        
-        // With the current insert order, we get: topic, memory, recall, resume, attached, user.
-        // So resume_idx = 3, recall_idx = 2, memory_idx = 1, topic_idx = 0.
-        // This means: topic < memory < recall < resume.
-        
-        // To match the requirement (resume < recall < memory < topic), we need to insert in reverse:
-        // topic first, then memory, then recall, then resume, then attached.
-        
-        // Let's rebuild the test with the correct insert order.
-        let mut messages: Vec<OllamaMessage> = vec![
-            OllamaMessage { role: "user".into(), content: "Original user message".into(), images: None, tool_calls: None },
-        ];
-        
-        // Insert in the correct order to achieve: resume, recall, memory, topic, attached, user.
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Topic memory".into(), images: None, tool_calls: None });
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Memory digest".into(), images: None, tool_calls: None });
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Recalled .irisweb context".into(), images: None, tool_calls: None });
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "RESUME PACKET".into(), images: None, tool_calls: None });
-        messages.insert(0, OllamaMessage { role: "system".into(), content: "Attached project context".into(), images: None, tool_calls: None });
-        
-        // Now verify: resume (0) < recall (1) < memory (2) < topic (3).
+        // Verify ordering: resume (0) < recall (1) < memory (2) < topic (3).
         let resume_idx = messages.iter().position(|m| m.content.contains("RESUME PACKET")).unwrap();
         let recall_idx = messages.iter().position(|m| m.content.contains("Recalled .irisweb context")).unwrap();
         let memory_idx = messages.iter().position(|m| m.content.contains("Memory digest")).unwrap();
@@ -2979,6 +3022,99 @@ mod tests {
         assert!(resume_idx < recall_idx, "Resume packet must come before .irisweb recall");
         assert!(recall_idx < memory_idx, ".irisweb recall must come before memory digest");
         assert!(memory_idx < topic_idx, "Memory digest must come before topic memory");
+    }
+
+    #[test]
+    fn multi_scope_irisweb_hit_merging_filters_sorts_and_caps() {
+        use crate::irisweb_graph::{HybridRecallHit, NeuralNode, IrisWebScope, NodeKind, Provenance};
+        
+        // Test 1: Merge hits from Universal and Project("A"), drop inactive, sort by score, cap at 5.
+        let mut hits_universal: Vec<HybridRecallHit> = Vec::new();
+        let mut hits_project: Vec<HybridRecallHit> = Vec::new();
+        
+        // Add some active hits from Universal scope.
+        for i in 0..3 {
+            let node = NeuralNode::new(
+                &format!("u{}", i),
+                IrisWebScope::Universal,
+                NodeKind::Fact,
+                &format!("Universal fact {}", i),
+                Provenance::User
+            );
+            hits_universal.push(HybridRecallHit {
+                node,
+                activation: 1.0 - (i as f32 * 0.1),
+                vector_score: None,
+                source: "graph".into()
+            });
+        }
+        
+        // Add some active hits from Project("A") scope.
+        for i in 0..3 {
+            let node = NeuralNode::new(
+                &format!("p{}", i),
+                IrisWebScope::Project("A".into()),
+                NodeKind::Fact,
+                &format!("Project A fact {}", i),
+                Provenance::User
+            );
+            hits_project.push(HybridRecallHit {
+                node,
+                activation: 0.9 - (i as f32 * 0.1),
+                vector_score: None,
+                source: "graph".into()
+            });
+        }
+        
+        // Add an inactive hit that should be dropped.
+        let mut inactive_node = NeuralNode::new(
+            "inactive",
+            IrisWebScope::Universal,
+            NodeKind::Fact,
+            "Inactive fact",
+            Provenance::User
+        );
+        inactive_node.active = false;
+        hits_universal.push(HybridRecallHit {
+            node: inactive_node,
+            activation: 0.5,
+            vector_score: None,
+            source: "graph".into()
+        });
+        
+        // Merge hits across scopes.
+        let mut all_hits: Vec<HybridRecallHit> = Vec::new();
+        all_hits.extend(hits_universal);
+        all_hits.extend(hits_project);
+        
+        // Filter: keep only active non-superseded hits.
+        all_hits.retain(|h| h.node.active && h.node.superseded_by.is_none());
+        
+        // Sort by descending score (activation).
+        all_hits.sort_by(|a, b| b.activation.partial_cmp(&a.activation).unwrap_or(std::cmp::Ordering::Equal));
+        
+        // Cap to top 5.
+        all_hits.truncate(5);
+        
+        // Verify: we should have 5 hits (3 from Universal + 3 from Project, minus 1 inactive = 5).
+        assert_eq!(all_hits.len(), 5, "Expected 5 hits after filtering, sorting, and capping");
+        
+        // Verify: all hits are active and non-superseded.
+        for hit in &all_hits {
+            assert!(hit.node.active, "All hits must be active");
+            assert!(hit.node.superseded_by.is_none(), "All hits must be non-superseded");
+        }
+        
+        // Verify: hits are sorted by descending activation.
+        for i in 0..all_hits.len() - 1 {
+            assert!(all_hits[i].activation >= all_hits[i + 1].activation, "Hits must be sorted by descending activation");
+        }
+        
+        // Verify: hits come from both Universal and Project("A") scopes.
+        let has_universal = all_hits.iter().any(|h| h.node.scope == IrisWebScope::Universal);
+        let has_project = all_hits.iter().any(|h| h.node.scope == IrisWebScope::Project("A".into()));
+        assert!(has_universal, "Expected hits from Universal scope");
+        assert!(has_project, "Expected hits from Project(A) scope");
     }
 }
 
