@@ -148,7 +148,7 @@ async fn plan_queries(
         focus_line, if tried.is_empty() { "none".to_string() } else { tried.join(" | ") }, time::OffsetDateTime::now_utc().date(), excerpt(memory, 600));
     let messages = vec![json!({"role":"system","content":system}), json!({"role":"user","content":user})];
     // A higher temperature than structured steps: diverse phrasings surface diverse sources.
-    let raw = super::chat_once(client, model, messages, &plan_budget, control, Some(schema), 0.7, Some(false), |_| {}).await.unwrap_or_default();
+    let raw = super::chat_once(client, model, messages, &plan_budget, control, Some(schema), 0.7, Some(false), |_| {}, None).await.unwrap_or_default();
     let mut queries: Vec<String> = serde_json::from_str::<Value>(&raw).ok()
         .and_then(|value| value["queries"].as_array().cloned()).unwrap_or_default()
         .iter().filter_map(Value::as_str).map(|query| query.trim().trim_matches('"').to_string()).filter(|query| query.len() >= 2).collect();
@@ -303,7 +303,7 @@ impl Fanout {
         let outcome = super::chat_once(client, model, messages, budget, control, None, 0.4, Some(false), |delta| {
             displayed.push_str(delta);
             let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
-        }).await;
+        }, None).await;
         let body = match outcome {
             Ok(raw) => if displayed.trim().is_empty() { super::agent_stream::visible_answer(&raw) } else { displayed.clone() },
             Err(error) if !displayed.trim().is_empty() && error.contains("length limit") => displayed.clone(),

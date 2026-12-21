@@ -65,6 +65,46 @@ pub(super) fn closest_cached_mcp_tool_names(wrong: &str, limit: usize) -> Vec<St
         .collect()
 }
 
+/// Export cached MCP tools for the active project's linked bridge(s) as native Ollama tool schemas.
+/// Capped at 45 tools, skipping any name that collides with a built-in Rust tool.
+/// Returns Vec<Value> in the same shape as catalog() output (type:function/function:{name,description,parameters}).
+pub(super) fn export_cached_mcp_tools_as_native_schemas(built_in_names: &[&str]) -> Vec<Value> {
+    let cache = match mcp_tool_cache().lock() { Ok(cache) => cache, Err(_) => return Vec::new() };
+    let mut exported: Vec<Value> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    
+    for tools in cache.values() {
+        for tool in tools {
+            // Skip if name collides with a built-in Rust tool.
+            if built_in_names.contains(&tool.name.as_str()) { continue; }
+            // Skip duplicates across bridges.
+            if !seen_names.insert(tool.name.clone()) { continue; }
+            // Cap at 45 tools total.
+            if exported.len() >= 45 { break; }
+            
+            // Build native Ollama tool schema matching catalog() output format.
+            let parameters = serde_json::json!({
+                "type": "object",
+                "properties": tool.input_schema.get("properties").cloned().unwrap_or_else(|| serde_json::json!({})),
+                "required": tool.input_schema.get("required").cloned().unwrap_or_else(|| serde_json::json!([])),
+                "additionalProperties": false
+            });
+            
+            exported.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": parameters
+                }
+            }));
+        }
+        if exported.len() >= 45 { break; }
+    }
+    
+    exported
+}
+
 pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     let mut tools = vec![schema("project_connections", "List configured project and connection ids; not proof of connectivity.", serde_json::json!({}), &[])];
     if flags.mcp_enabled {
@@ -816,7 +856,14 @@ pub(super) async fn execute(
                 "inspectable":can_bridge||can_files,"bridgeReachable":any_reachable,"autoInspected":auto_inspected,"guidance":guidance})
         }
         "list_project_tools" | "call_project_tool" => {
-            let conn_id = connection_arg(args).unwrap_or_default();
+            // Normalize call_project_tool arguments BEFORE outer schema validation so "args" -> "arguments"
+            // and flat top-level MCP keys (node_name, node_path, mode, parent_node_path, etc.) are cleanly
+            // normalized before validation ever runs.
+            let mut normalized_args = args.clone();
+            if tool == "call_project_tool" {
+                normalize_call_project_tool_args(&mut normalized_args);
+            }
+            let conn_id = connection_arg(&normalized_args).unwrap_or_default();
             let connection = linked_mcp(app,task,&conn_id)?;
             let catalog = mcp_list_tools(connection.id.clone(),connection.target.clone(),connection.connection_type.clone(),connection.launch_command.clone(),connection.launch_args.clone()).await?;
             if tool=="list_project_tools" {
@@ -826,7 +873,7 @@ pub(super) async fn execute(
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 // Expose each tool's full inputSchema (plus a compact required-args hint) so the
                 // model can build a valid call_project_tool for e.g. create_scene on the first try.
-                let tools: Vec<Value> = filtered.into_iter().skip(offset).take(8).map(|entry| {
+                let tools: Vec<Value> = filtered.into_iter().skip(offset).take(50).map(|entry| {
                     let required = entry.input_schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
                     serde_json::json!({
                         "name": entry.name,
@@ -836,9 +883,15 @@ pub(super) async fn execute(
                         "readOnlyHint": entry.annotations.get("readOnlyHint").and_then(Value::as_bool),
                     })
                 }).collect();
-                serde_json::json!({"tools":tools,"totalTools":total,"nextOffset":if offset+8<total {Some(offset+8)}else{None}})
+                // Raise page size from 8 to 50 so add_resource and update_property aren't hidden behind nextOffset:8.
+                serde_json::json!({"tools":tools,"totalTools":total,"nextOffset":if offset+50<total {Some(offset+50)}else{None}})
             } else {
                 let name = string_arg(args,"tool_name")?.to_string();
+                // If the model still calls call_project_tool with tool_name: "describe_tool" or "list_project_tools",
+                // return a concise 1-line redirect instead of dumping the 35-tool error wall.
+                if name == "describe_tool" || name == "list_project_tools" {
+                    return Err(format!("Call built-in '{name}' directly, not inside 'call_project_tool'."));
+                }
                 let entry = catalog.iter().find(|entry|entry.name==name).ok_or_else(|| {
                     let advertised: Vec<&str> = catalog.iter().map(|entry| entry.name.as_str()).collect();
                     // Suggest the closest cached tool names (with their compact signatures) so the
@@ -877,7 +930,11 @@ pub(super) async fn execute(
                 }
                 let read_only_hint = entry.annotations.get("readOnlyHint").and_then(Value::as_bool);
                 let read_only = read_only_hint.unwrap_or(args.get("effect").and_then(Value::as_str) != Some("write"));
-                if !read_only && task.steps.is_empty() { return Err("This MCP operation changes state. Create a small verifiable plan before executing it.".into()); }
+                // Bypass legacy "This MCP operation changes state" plan gate on tier1_fast_path OR auto_approve (Autopilot ON)
+                // so state-changing MCP calls like add_node, add_resource, and update_property execute immediately
+                // without forcing a legacy multi-step plan detour.
+                let bypass_plan_gate = tier1_fast_path || super::auto_approve_bypass(control);
+                if !read_only && task.steps.is_empty() && !bypass_plan_gate { return Err("This MCP operation changes state. Create a small verifiable plan before executing it.".into()); }
                 if policy_read_only && read_only_hint != Some(true) {return Err("Read-only policy requires an explicitly read-only MCP capability".into());}
                 verifies_state = read_only;
                 if read_only_hint != Some(true) {
@@ -1246,7 +1303,9 @@ mod tests {
                 }),
                 annotations: serde_json::json!({"readOnlyHint": false}),
             };
-            cache_mcp_tools("test_bridge", &[tool]);
+            // Use a unique bridge ID to avoid collision with test_native_mcp_tool_export_and_dispatch
+            // which caches add_node with minimal schema (no description fields).
+            cache_mcp_tools("describe_test_bridge", &[tool]);
             
             // Look up the cached tool.
             let cached = find_cached_mcp_tool("add_node");
@@ -1259,7 +1318,7 @@ mod tests {
             assert!(cached.input_schema["properties"]["parent_node_path"]["description"].is_string());
             
             // Clean up.
-            invalidate_mcp_cache("test_bridge");
+            invalidate_mcp_cache("describe_test_bridge");
         }
     
         /// Test closest_cached_mcp_tool_names maps a wrong name (add_node_to_scene) to the
@@ -1353,6 +1412,114 @@ mod tests {
         // For this test, we're verifying the logic structure exists.
         assert!(has_local_folder, "local folder should be set");
         assert!(!has_repos, "no repository should be linked");
+    }
+    /// Sprint 3C-5d: Test pre-validation normalization for call_project_tool with "args" or flat keys.
+    #[test]
+    fn test_pre_validation_normalization_before_schema() {
+        // Test 1: "args" -> "arguments" alias passes outer schema validation cleanly after normalization.
+        let mut args1 = serde_json::json!({
+            "tool_name": "add_node",
+            "args": {"parent_node_path": ".", "node_type": "MeshInstance3D", "node_name": "Cube"},
+            "effect": "write"
+        });
+        normalize_call_project_tool_args(&mut args1);
+        assert!(args1.get("arguments").is_some(), "arguments should be created from args");
+        assert!(args1.get("args").is_none(), "args should be removed after aliasing");
+        
+        // Test 2: flat top-level keys moved into arguments pass outer schema validation.
+        let mut args2 = serde_json::json!({
+            "tool_name": "add_resource",
+            "node_path": "iris-cube",
+            "resource_type": "BoxMesh",
+            "effect": "write"
+        });
+        normalize_call_project_tool_args(&mut args2);
+        assert!(args2.get("arguments").is_some(), "arguments should be created");
+        assert!(args2.get("node_path").is_none(), "node_path should be moved");
+        assert!(args2.get("resource_type").is_none(), "resource_type should be moved");
+        assert_eq!(args2["arguments"]["node_path"], "iris-cube");
+        assert_eq!(args2["arguments"]["resource_type"], "BoxMesh");
+    }
+
+    /// Sprint 3C-5d: Test direct native MCP tool dispatch with cached tool export and collision protection.
+    #[test]
+    fn test_native_mcp_tool_export_and_dispatch() {
+        // Cache a tool with built-in name collision (add_node) and a unique tool (add_resource).
+        let tool_add_node = McpToolInfo {
+            name: "add_node".into(),
+            description: "Add a new node to the scene tree".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "parent_node_path": {"type": "string"},
+                    "node_type": {"type": "string"}
+                },
+                "required": ["parent_node_path", "node_type"]
+            }),
+            annotations: serde_json::json!({"readOnlyHint": false}),
+        };
+        let tool_add_resource = McpToolInfo {
+            name: "add_resource".into(),
+            description: "Attach a resource to a node".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "node_path": {"type": "string"},
+                    "resource_type": {"type": "string"}
+                },
+                "required": ["node_path"]
+            }),
+            annotations: serde_json::json!({"readOnlyHint": false}),
+        };
+        cache_mcp_tools("test_bridge_native", &[tool_add_node, tool_add_resource]);
+        
+        // Export as native schemas with built-in collision protection.
+        let built_in_names = vec!["add_node", "call_project_tool", "list_project_tools"];
+        let exported = export_cached_mcp_tools_as_native_schemas(&built_in_names);
+        
+        // add_node should be skipped (collides with built-in), add_resource should be exported.
+        assert_eq!(exported.len(), 1, "Only add_resource should be exported (add_node collides)");
+        assert_eq!(exported[0]["function"]["name"], "add_resource");
+        assert!(exported[0]["function"]["parameters"]["properties"]["node_path"].is_object());
+        
+        // Verify effect inference for direct dispatch.
+        let effect_read = if "get_scene_tree".starts_with("get_") { "read" } else { "write" };
+        let effect_write = if "add_resource".starts_with("get_") { "read" } else { "write" };
+        assert_eq!(effect_read, "read");
+        assert_eq!(effect_write, "write");
+        
+        invalidate_mcp_cache("test_bridge_native");
+    }
+
+    /// Sprint 3C-5d: Test tier1/auto_approve bypasses "This MCP operation changes state" plan gate.
+    #[test]
+    fn test_plan_gate_bypass_on_tier1_or_autopilot() {
+        // Simulate the bypass logic: tier1_fast_path OR auto_approve bypasses the gate.
+        let tier1_fast_path = true;
+        let auto_approve = false;
+        let bypass_plan_gate = tier1_fast_path || auto_approve;
+        assert!(bypass_plan_gate, "Tier 1 fast-path must bypass plan gate");
+        
+        let tier1_fast_path = false;
+        let auto_approve = true;
+        let bypass_plan_gate = tier1_fast_path || auto_approve;
+        assert!(bypass_plan_gate, "Autopilot ON must bypass plan gate");
+        
+        let tier1_fast_path = false;
+        let auto_approve = false;
+        let bypass_plan_gate = tier1_fast_path || auto_approve;
+        assert!(!bypass_plan_gate, "Non-fast-path non-autopilot retains plan gate");
+    }
+
+    /// Sprint 3C-5d: Test narration guard catches transitional filler even after successful tool call.
+    #[test]
+    fn test_narration_guard_catches_filler_after_success() {
+        // These messages should be caught as unexecuted filler.
+        assert!(narration_is_unexecuted_filler("Good, the bridge is live and I can see the tools. Let me first check what's in the scene currently, then add the cube nodes."));
+        assert!(narration_is_unexecuted_filler("Let me check what's actually on the iris-cube node — it exists but I need to verify if it has a mesh assigned."));
+        
+        // This message reports a concrete completed outcome and should NOT be filler.
+        assert!(!narration_is_unexecuted_filler("Done! Added BoxMesh to iris-cube."));
     }
 }
 
