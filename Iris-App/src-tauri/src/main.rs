@@ -14,6 +14,7 @@ mod qdrant_memory;
 mod qdrant_codebase;
 mod trudge_runner;
 mod irisweb_graph;
+mod self_edit_sandbox;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -217,6 +218,10 @@ fn main() {
                     irisweb_graph::irisweb_import_snapshot,
                     irisweb_graph::irisweb_rebuild_qdrant_index,
                     irisweb_graph::irisweb_hybrid_query,
+                    self_edit_sandbox::self_edit_create_worktree,
+                    self_edit_sandbox::self_edit_inspect_diff,
+                    self_edit_sandbox::self_edit_run_gates,
+                    self_edit_sandbox::self_edit_cleanup_worktree,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
