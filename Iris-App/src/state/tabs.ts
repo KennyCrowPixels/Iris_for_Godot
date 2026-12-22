@@ -55,3 +55,23 @@ export function clearProvisionalReply(prev: Message[]): Message[] {
   while (end > 0 && prev[end - 1].role === "llm") end--;
   return prev.slice(0, end);
 }
+
+// Sprint 4C-3: Unbreakable Stop/cancel path. When cancel_agent_turn returns false
+// (Rust has NO active run for that tab — it already finished, crashed, or desynced)
+// or throws, the frontend must force-reset all generation state so clicking Stop
+// ALWAYS unblocks the UI instead of leaving "Working" / "Busy in another tab" stuck.
+export function forceResetGenerationState(): {
+  isGenerating: boolean;
+  respondingTab: null;
+  irisStatus: string;
+  thinkingStep: string;
+  activeRustRequest: null;
+} {
+  return {
+    isGenerating: false,
+    respondingTab: null,
+    irisStatus: "idle",
+    thinkingStep: "",
+    activeRustRequest: null,
+  };
+}

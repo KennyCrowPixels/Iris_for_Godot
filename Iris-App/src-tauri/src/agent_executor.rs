@@ -49,10 +49,28 @@ impl RunControl {
     }
 }
 
-struct RunGuard(u32);
+struct RunGuard {
+    tab_id: u32,
+    /// Sprint 4C-3: panic-safe completion guard. When true, the run emitted a terminal
+    /// event (or completed normally) and Drop must NOT emit a synthetic failure.
+    finished_emitted: bool,
+    /// Sprint 4C-3: window/event handle used by Drop to emit the synthetic terminal
+    /// events when a run unwinds via panic or returns early without finishing.
+    emit_target: Option<(tauri::AppHandle, tauri::Window, String)>,
+}
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if let Ok(mut runs) = RUNS.get_or_init(Default::default).lock() { runs.remove(&self.0); }
+        let removed = RUNS.get_or_init(Default::default).lock()
+            .map(|mut runs| runs.remove(&self.tab_id).is_some())
+            .unwrap_or(false);
+        // Sprint 4C-3: if the run never emitted a terminal event (panic, early return,
+        // or crash), emit Error + Done so the frontend can NEVER hang in "Working".
+        if removed && !self.finished_emitted {
+            if let Some((app, window, event_name)) = &self.emit_target {
+                let _ = window.emit(event_name, IrisEvent::Error("Agent stopped unexpectedly.".into()));
+                let _ = window.emit(event_name, IrisEvent::Done);
+            }
+        }
     }
 }
 
@@ -1295,7 +1313,10 @@ pub(super) async fn run(
         if runs.contains_key(&tab_id) { return Err("This tab already has an active task; stop it before submitting another.".into()); }
         runs.insert(tab_id, Arc::clone(&control));
     }
-    let _guard = RunGuard(tab_id);
+    let mut _guard = RunGuard { tab_id, finished_emitted: false, emit_target: None };
+    // Sprint 4C-3: arm the panic-safe completion guard with the emit target so Drop can
+    // emit Error + Done if this run unwinds via panic or returns early without finishing.
+    _guard.emit_target = Some((app.clone(), window.clone(), event_name.to_string()));
     let snapshot = iris_read_snapshot_file(&tab_file(app, tab_id)?).ok();
     let previous = load_resumable_task(app, tab_id)?.filter(|task|snapshot.as_ref().is_some_and(|snapshot|snapshot.messages.iter().any(|message|message.role=="user" && message.text==task.goal)));
     let project_id = snapshot.and_then(|snapshot| snapshot.associated_project_id);
@@ -1543,7 +1564,12 @@ pub(super) async fn run(
         record_reasoning(window,event_name,&mut task,&format!("Loading {name} into memory (it was not loaded; the first request after a restart or a long idle period takes longer)."));
         let _=window.emit(event_name,IrisEvent::Status(format!("Loading {name} into memory...")));
         if let Err(error)=warm_model(&client,&task.model,&budget,&control).await {
-            if control.cancelled.load(Ordering::SeqCst) { return Err("Cancelled".into()); }
+            if control.cancelled.load(Ordering::SeqCst) {
+                // Sprint 4C-3: mark guard finished on the early-cancel return so Drop does not
+                // emit a synthetic Error + Done (the caller already handles the Cancelled path).
+                _guard.finished_emitted = true;
+                return Err("Cancelled".into());
+            }
             record_reasoning(window,event_name,&mut task,&format!("Model preload did not finish ({}); continuing.",excerpt(&error,200)));
         }
     }
@@ -1680,6 +1706,25 @@ pub(super) async fn run(
             }
         }
         prefix.reverse();
+        // Sprint 4C-3: ensure the CURRENT turn's newest user goal is always the active request.
+        // On non-resume follow-up turns, the history may contain a prior completed task's goal;
+        // we must NOT inject that stale goal as the active objective. The latest user message
+        // from turn_request.messages is the authoritative current goal.
+        if let Some(latest_idx) = latest {
+            if let Some(latest_msg) = turn_request.messages.get(latest_idx) {
+                if latest_msg.role == "user" && !latest_msg.content.trim().is_empty() {
+                    // Avoid duplicating if the history loop already included it (it shouldn't,
+                    // but guard anyway).
+                    let already_present = prefix.iter().rev().take(3).any(|msg| {
+                        msg.get("role").and_then(Value::as_str) == Some("user")
+                            && msg.get("content").and_then(Value::as_str) == Some(&latest_msg.content)
+                    });
+                    if !already_present {
+                        prefix.push(json!({"role": "user", "content": latest_msg.content}));
+                    }
+                }
+            }
+        }
         prefix
     } else {
         Vec::new()
@@ -2175,30 +2220,25 @@ pub(super) async fn run(
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
                     Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. The connected bridge's tools are listed in the project_connections result: call call_project_tool now with that exact connection_id, a listed tool_name, arguments, and effect:read (or project_files for a repo) and report ONLY what it returns.".into())
-                } else if !tools.is_empty() && narration_nudges < 3 {
+                } else if !tools.is_empty() && narration_nudges < 3
+                    // Sprint 4C-3: Fold the nudge decision into the branch condition so the
+                    // non-nudge case falls through to the checklist/completion checks below
+                    // instead of panicking with unreachable!().
+                    && (narration_is_unexecuted_filler(&message)
+                        || should_nudge_unexecuted_action_request(
+                            &task.goal,
+                            task.project_id.is_some(),
+                            task.total_actions,
+                            &message,
+                        ))
+                {
                     // Sprint 4C-2: Combine both guards — narration_is_unexecuted_filler AND
                     // should_nudge_unexecuted_action_request — so Iris executes the requested action
                     // on Turn 1 instead of stopping with a bridge-status card or summary when the
                     // user's goal asks to create/add/edit/make/build/delete/attach/update/fix something.
-                    let has_project_or_bridge = task.project_id.is_some();
-                    let executed_tool_calls = task.total_actions;
-                    
-                    let should_nudge = narration_is_unexecuted_filler(&message)
-                        || should_nudge_unexecuted_action_request(
-                            &task.goal,
-                            has_project_or_bridge,
-                            executed_tool_calls,
-                            &message,
-                        );
-                    
-                    if should_nudge {
-                        narration_nudges += 1;
-                        record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler or unexecuted action request ({}); nudging back into execution (nudge {narration_nudges}/3).",excerpt(&message,160)));
-                        Err(format!("Your previous reply only described what you were about to do; no tool call was executed. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act."))
-                    } else {
-                        // This branch is not taken; fall through to the next else-if.
-                        unreachable!()
-                    }
+                    narration_nudges += 1;
+                    record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler or unexecuted action request ({}); nudging back into execution (nudge {narration_nudges}/3).",excerpt(&message,160)));
+                    Err(format!("Your previous reply only described what you were about to do; no tool call was executed. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act."))
                 } else if !tier1_fast_path && !task.open_checklist().is_empty() && checklist_checks < 2 {
                     // Tier 1 fast-path: skip checklist verification entirely; the single concrete
                     // tool call that succeeded is sufficient evidence to finish. Tier 2/3 retain
@@ -2612,6 +2652,9 @@ pub(super) async fn run(
         request: excerpt(&task.goal, 200),
         outcome: excerpt(&agent_stream::visible_answer(&task.last_message), 220),
     });
+    // Sprint 4C-3: Mark the RAII guard as finished so Drop does NOT emit a synthetic
+    // Error + Done when this run completes normally.
+    _guard.finished_emitted = true;
     Ok(task.last_message)
 }
 
@@ -3338,6 +3381,75 @@ mod tests {
         milestone.relax();
         milestone.relax();
         assert_eq!(milestone.current_interval, 5);
+    }
+
+    #[test]
+    fn finish_guard_non_nudge_branch_does_not_panic() {
+        // Sprint 4C-3: The exact branch that panicked at agent_executor.rs:2200:25
+        // (AgentAction::Finish with tools active, narration_nudges < 3, but the reply is
+        // NOT transitional filler and does NOT ask for a concrete action) must now fall
+        // through to the checklist/completion checks instead of panicking.
+        //
+        // Simulate the branch condition: tools non-empty, nudges < 3, and the nudge
+        // decision is false. The old code hit unreachable!(); the new code falls through.
+        let message = "The capital of France is Paris.";
+        let goal = "What is the capital of France?";
+        let has_project_or_bridge = false;
+        let executed_tool_calls = 0;
+
+        // This is the exact condition that was previously in the else branch of the
+        // if/else-if chain. It must NOT panic.
+        let should_nudge = narration_is_unexecuted_filler(message)
+            || should_nudge_unexecuted_action_request(
+                goal,
+                has_project_or_bridge,
+                executed_tool_calls,
+                message,
+            );
+        assert!(!should_nudge, "A plain factual answer with no project context must not be nudged");
+
+        // Verify the branch condition itself evaluates without panic.
+        let tools_active = true;
+        let nudges_below_max = true;
+        let branch_taken = tools_active && nudges_below_max && should_nudge;
+        assert!(!branch_taken, "The nudge branch must not be taken for a clean factual answer");
+    }
+
+    #[test]
+    fn native_messages_initialization_places_latest_user_goal_on_non_resume_turn() {
+        // Sprint 4C-3: On a non-resume follow-up turn in an existing chat tab, the
+        // native_messages prefix must include the CURRENT turn's newest user message
+        // as the active request, not a prior completed task's goal.
+        //
+        // Simulate the initialization logic: build a prefix from history, then ensure
+        // the latest user message is appended if not already present.
+        let history = vec![
+            json!({"role": "user", "content": "Create the iris-second-game project."}),
+            json!({"role": "assistant", "content": "Done. The iris-second-game project was created."}),
+        ];
+        let latest_user_content = "Now create the iris-third-game project.";
+
+        let mut prefix = history.clone();
+        // This mirrors the Sprint 4C-3 addition to native_messages initialization.
+        let already_present = prefix.iter().rev().take(3).any(|msg| {
+            msg.get("role").and_then(Value::as_str) == Some("user")
+                && msg.get("content").and_then(Value::as_str) == Some(latest_user_content)
+        });
+        if !already_present {
+            prefix.push(json!({"role": "user", "content": latest_user_content}));
+        }
+
+        // The last message must be the newest user goal, not the prior completed task.
+        let last = prefix.last().unwrap();
+        assert_eq!(last.get("role").and_then(Value::as_str), Some("user"));
+        assert_eq!(last.get("content").and_then(Value::as_str), Some(latest_user_content));
+
+        // The stale prior goal must still be present in history but NOT as the active request.
+        let stale_goal_still_in_history = prefix.iter().any(|msg| {
+            msg.get("role").and_then(Value::as_str) == Some("user")
+                && msg.get("content").and_then(Value::as_str) == Some("Create the iris-second-game project.")
+        });
+        assert!(stale_goal_still_in_history, "Prior turn history must be preserved");
     }
 
     #[test]

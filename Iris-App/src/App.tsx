@@ -5749,7 +5749,27 @@ function App() {
   async function runRuntimeControl(action: "pause" | "resume" | "reset_idle"): Promise<boolean> {
     if (runtimeControlBusy) return false;
     if (useRustEngine && action === "pause" && activeRustRequestRef.current !== null) {
-      return invoke<boolean>("cancel_agent_turn", { tabId: activeRustRequestRef.current });
+      const tabId = activeRustRequestRef.current;
+      try {
+        const cancelled = await invoke<boolean>("cancel_agent_turn", { tabId });
+        if (!cancelled) {
+          // Sprint 4C-3: Rust had NO active run — force-reset so UI never hangs.
+          setIsGenerating(false);
+          setRespondingTab(null);
+          setIrisStatus("idle");
+          setThinkingStep("");
+          activeRustRequestRef.current = null;
+        }
+        return cancelled;
+      } catch (error) {
+        // Sprint 4C-3: cancel threw — force-reset so UI never hangs.
+        setIsGenerating(false);
+        setRespondingTab(null);
+        setIrisStatus("idle");
+        setThinkingStep("");
+        activeRustRequestRef.current = null;
+        return false;
+      }
     }
     if (useRustEngine && action === "resume") {
       if (activeRustRequestRef.current !== null) return false;
@@ -9175,7 +9195,31 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     e.preventDefault();
     if (useRustEngine && activeRustRequestRef.current !== null) {
       setRustEngineStatus("Stopping agent; saving progress...");
-      void invoke("cancel_agent_turn", { tabId: activeRustRequestRef.current });
+      const tabId = activeRustRequestRef.current;
+      // Sprint 4C-3: Unbreakable Stop — always call cancel_agent_turn, and if it
+      // returns false (no active run in Rust) or throws, force-reset frontend state
+      // so clicking Stop ALWAYS unblocks the UI.
+      invoke<boolean>("cancel_agent_turn", { tabId })
+        .then((cancelled) => {
+          if (!cancelled) {
+            // Rust had NO active run for this tab — force-reset so UI never hangs.
+            setRustEngineStatus("Agent had no active run; resetting UI.");
+            setIsGenerating(false);
+            setRespondingTab(null);
+            setIrisStatus("idle");
+            setThinkingStep("");
+            activeRustRequestRef.current = null;
+          }
+        })
+        .catch((error) => {
+          // cancel_agent_turn threw — force-reset so UI never hangs.
+          setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
+          setIsGenerating(false);
+          setRespondingTab(null);
+          setIrisStatus("idle");
+          setThinkingStep("");
+          activeRustRequestRef.current = null;
+        });
       return;
     }
     // mark stopped so in-flight async work can bail early
@@ -9782,6 +9826,22 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         return newTabs;
       });
       return;
+    }
+
+    // Sprint 4C-3: If closing a tab that currently matches respondingTab, cancel that
+    // tab's agent run and reset generation state cleanly instead of leaving "Busy in
+    // another tab" stuck forever.
+    if (useRustEngine && respondingTab === tabId && activeRustRequestRef.current === tabId) {
+      try {
+        await invoke("cancel_agent_turn", { tabId });
+      } catch {
+        // Ignore cancel errors on tab close — we are force-resetting anyway.
+      }
+      setIsGenerating(false);
+      setRespondingTab(null);
+      setIrisStatus("idle");
+      setThinkingStep("");
+      activeRustRequestRef.current = null;
     }
 
     let backendOk = false;
@@ -15472,7 +15532,29 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {running ? (
               <button type="button" className="agent-task-control" title="Pause and save progress" aria-label="Pause and save progress" onClick={() => {
                 if (task) void toggleAutonomousPause(task.id);
-                else void invoke("cancel_agent_turn", { tabId: activeTab }).catch((error) => showRuntimeToast(String(error)));
+                else {
+                  // Sprint 4C-3: Unbreakable Stop — always call cancel_agent_turn, and if it
+                  // returns false or throws, force-reset frontend state so the UI never hangs.
+                  invoke<boolean>("cancel_agent_turn", { tabId: activeTab })
+                    .then((cancelled) => {
+                      if (!cancelled) {
+                        setRustEngineStatus("Agent had no active run; resetting UI.");
+                        setIsGenerating(false);
+                        setRespondingTab(null);
+                        setIrisStatus("idle");
+                        setThinkingStep("");
+                        activeRustRequestRef.current = null;
+                      }
+                    })
+                    .catch((error) => {
+                      setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
+                      setIsGenerating(false);
+                      setRespondingTab(null);
+                      setIrisStatus("idle");
+                      setThinkingStep("");
+                      activeRustRequestRef.current = null;
+                    });
+                }
               }}><Pause size={18} /> Pause</button>
             ) : progress.status !== "completed" ? (
               <button type="button" className="agent-task-control resume" title="Resume saved task" aria-label="Resume saved task" disabled={isGenerating} onClick={() => {

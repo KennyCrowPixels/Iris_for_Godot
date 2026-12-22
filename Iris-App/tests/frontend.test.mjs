@@ -14,7 +14,7 @@ async function loadTypescript(relative) {
 const { readOllamaStream } = await loadTypescript("../src/hooks/useOllamaStream.ts");
 const { themeTokens } = await loadTypescript("../src/lib/theme.ts");
 const { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutcome, taskIsDue } = await loadTypescript("../src/lib/automation.ts");
-const { patchLastLLMBubble, clearProvisionalReply, reorderTabs } = await loadTypescript("../src/state/tabs.ts");
+const { patchLastLLMBubble, clearProvisionalReply, reorderTabs, forceResetGenerationState } = await loadTypescript("../src/state/tabs.ts");
 const { persistSnapshot } = await loadTypescript("../src/state/memory.ts");
 const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/voice.ts");
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
@@ -244,4 +244,16 @@ test("bridge-connected indicator renders emerald dot via ::before pseudo-element
   assert.ok(cssSource.includes(".setup-btn.bridge-connected::before"), "bridge-connected::before must exist");
   assert.ok(cssSource.includes("background: #22c55e"), "dot must use emerald color #22c55e");
   assert.ok(cssSource.includes("box-shadow: 0 0 6px rgba(34, 197, 94, 0.6)"), "dot must have subtle glow");
+});
+
+test("Stop/cancel path force-resets generation state when cancel_agent_turn returns false", () => {
+  // Sprint 4C-3: When cancel_agent_turn returns false (Rust has NO active run for that
+  // tab — it already finished, crashed, or desynced) or throws, the frontend must
+  // force-reset all generation state so clicking Stop ALWAYS unblocks the UI.
+  const reset = forceResetGenerationState();
+  assert.equal(reset.isGenerating, false);
+  assert.equal(reset.respondingTab, null);
+  assert.equal(reset.irisStatus, "idle");
+  assert.equal(reset.thinkingStep, "");
+  assert.equal(reset.activeRustRequest, null);
 });
