@@ -5,8 +5,11 @@ import ts from "typescript";
 
 async function loadTypescript(relative) {
   const source = await readFile(new URL(relative, import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
-  return import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText;
+  // Strip bare-module imports (react, lucide-react) so pure helper modules can be
+  // transpiled and evaluated in a plain Node test without a bundler.
+  const stripped = compiled.replace(/^import\s+\{[^}]*\}\s+from\s+["'][^."'][^"']*["'];?\s*$/gm, "");
+  return import(`data:text/javascript;base64,${Buffer.from(stripped).toString("base64")}`);
 }
 const { readOllamaStream } = await loadTypescript("../src/hooks/useOllamaStream.ts");
 const { themeTokens } = await loadTypescript("../src/lib/theme.ts");
@@ -194,4 +197,35 @@ test("light mode surfaces are theme-tinted off-white, never harsh pure white", (
   const pink = themeTokens("Pink", "#000000", true)["--app-surface"];
   const blue = themeTokens("Blue", "#000000", true)["--app-surface"];
   assert.notEqual(pink, blue);
+});
+
+// --- Sprint 4C-UI: settings tab split, popover right-align, permission mode helper ---
+
+test("settings tab bar includes the new Permissions, Memory, and Identity tabs", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(appSource.includes('"General", "Permissions", "Memory", "Identity", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"'), "subtab bar must list all 10 tabs");
+  assert.ok(appSource.includes('settingsTab === "Permissions"'), "Permissions tab section must exist");
+  assert.ok(appSource.includes('settingsTab === "Memory"'), "Memory tab section must exist");
+  assert.ok(appSource.includes('settingsTab === "Identity"'), "Identity tab section must exist");
+});
+
+test("auto-approve popover is right-aligned and clamped to the viewport", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  const rule = css.match(/\.auto-approve-popover \{[^}]*\}/);
+  assert.ok(rule, "auto-approve-popover rule must exist");
+  assert.ok(rule[0].includes("right: 0"), "popover must anchor right so it opens leftward");
+  assert.ok(rule[0].includes("left: auto"), "popover must cancel the old left anchor");
+  assert.ok(rule[0].includes("max-width: calc(100vw - 24px)"), "popover must clamp to the viewport");
+});
+
+test("permission mode helper highlights Autopilot only when autoApproveEnabled is true", async () => {
+  const { permissionModeIsActive } = await loadTypescript("../src/components/AutoApprovePopover.tsx");
+  // Autopilot is active only when the master flag is on — never for a bare "testing" mode.
+  assert.equal(permissionModeIsActive({ mode: "testing", autoApproveEnabled: false }, "autopilot"), false);
+  assert.equal(permissionModeIsActive({ mode: "testing", autoApproveEnabled: true }, "autopilot"), true);
+  // Balanced and Ask Often are mutually exclusive and only shown while Autopilot is off.
+  assert.equal(permissionModeIsActive({ mode: "balanced", autoApproveEnabled: false }, "balanced"), true);
+  assert.equal(permissionModeIsActive({ mode: "always_ask", autoApproveEnabled: false }, "balanced"), false);
+  assert.equal(permissionModeIsActive({ mode: "always_ask", autoApproveEnabled: false }, "always_ask"), true);
+  assert.equal(permissionModeIsActive({ mode: "balanced", autoApproveEnabled: true }, "always_ask"), false);
 });

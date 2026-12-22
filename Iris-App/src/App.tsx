@@ -41,7 +41,7 @@ import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import RoutingPanel from "./components/RoutingPanel";
-import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, type AutoApproveState } from "./components/AutoApprovePopover";
+import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
@@ -3346,6 +3346,7 @@ function App() {
   const [bridgeCapabilityBusy, setBridgeCapabilityBusy] = useState(false);
   const [sshConnectStatus, setSshConnectStatus] = useState<Record<string, { connected: boolean; checking: boolean; message?: string }>>({});
   const [chatBridgePanelOpen, setChatBridgePanelOpen] = useState(false);
+  const chatBridgeRef = useRef<HTMLDivElement>(null);
   const [actionTraceByTab, setActionTraceByTab] = useState<Record<number, IrisActionTrace[]>>({});
   const [flowAdjustmentsByTab, setFlowAdjustmentsByTab] = useState<Record<number, string[]>>({});
   // Routine execution state
@@ -5469,6 +5470,25 @@ function App() {
     if (!activeProjectId) return;
     void refreshBridgeCapabilities(false);
   }, [chatBridgePanelOpen, currentTab?.type, activeProjectId, activeTab]);
+
+  // Sprint 4C-UI: close the Bridge Servers panel when clicking outside it or pressing Escape.
+  useEffect(() => {
+    if (!chatBridgePanelOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (chatBridgeRef.current && !chatBridgeRef.current.contains(event.target as Node)) {
+        setChatBridgePanelOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setChatBridgePanelOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [chatBridgePanelOpen]);
 
   useEffect(() => {
     setBridgeCapabilitySnapshot(null);
@@ -9215,7 +9235,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     } catch {}
   }
 
-  const [settingsTab, setSettingsTab] = useState<"General" | "Projects" | "Repos" | "Bridges" | "LLMs" | "Network" | "Server">("General");
+  const [settingsTab, setSettingsTab] = useState<"General" | "Permissions" | "Memory" | "Identity" | "Projects" | "Repos" | "Bridges" | "LLMs" | "Network" | "Server">("General");
 
   // Load codebase index status when the Repos settings tab is open.
   useEffect(() => {
@@ -11774,7 +11794,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         {currentTab?.type === "chat" && (
           <div style={{ marginLeft: "auto", paddingRight: 12, display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
             {showChatBridgeControls && (
-              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+              <div ref={chatBridgeRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <button
                   className={`setup-btn${chatBridgePanelOpen ? " primary" : ""}`}
                   onClick={() => setChatBridgePanelOpen((v) => !v)}
@@ -11981,7 +12001,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         </h2>
         {currentTab?.type === "settings" && (
           <div className="settings-subtab-bar">
-            {["General", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"].map(subtab => {
+            {["General", "Permissions", "Memory", "Identity", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"].map(subtab => {
               return (
                 <button
                   key={subtab}
@@ -13075,23 +13095,30 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </p>
               </div>}
 
+            </div>
+          )}
+          {settingsTab === "Permissions" && (
+            <div className="llm-settings-card">
+              <h3>Permissions</h3>
+              <p>Control how Iris asks for approval before acting. These settings sync 1:1 with the chat-footer Auto-approve popover.</p>
+
               <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Permissions</label>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "balanced" && !permissionSettings.autoApproveEnabled ? " primary" : ""}`}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "balanced") ? " primary" : ""}`}
                     onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "balanced", autoApproveEnabled: false })}
                   >
                     Balanced
                   </button>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "always_ask" ? " primary" : ""}`}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "always_ask") ? " primary" : ""}`}
                     onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "always_ask", autoApproveEnabled: false })}
                   >
                     Ask Often
                   </button>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "testing" || permissionSettings.autoApproveEnabled ? " primary" : ""}`}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "autopilot") ? " primary" : ""}`}
                     onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "testing", autoApproveEnabled: true })}
                   >
                     Autopilot
@@ -13164,6 +13191,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   Autopilot runs tasks to completion on its own and only stops for a real permission approval or a genuine blocker — it will not pause just to ask you to continue. It still asks permission when confidence drops below the threshold below.
                 </p>
               </div>
+            </div>
+          )}
+          {settingsTab === "Memory" && (
+            <div className="llm-settings-card">
+              <h3>Memory</h3>
+              <p>Universal cross-project memory, the IrisWeb inspector, and the Cognitive Doc transparency editor.</p>
 
               <div style={{ marginBottom: 14 }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Universal dataweb</label>
@@ -13283,8 +13316,13 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+          {settingsTab === "Identity" && (
+            <div className="llm-settings-card">
+              <h3>Identity</h3>
+              <p>Core persona, user persona overlay, and companion identity wiring for this app instance.</p>
 
-              <hr style={{ opacity: 0.2, margin: "12px 0" }} />
               <div style={{ marginBottom: 8, fontSize: 13, color: "var(--app-text)" }}>Core persona prompt</div>
               <textarea
                 value={corePersonaPrompt}
@@ -15413,9 +15451,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
             <span className="agent-network-state">{networkEnabled && (!task || task.networkAllowed) ? "Network on" : "Offline"}</span>
             <AutoApprovePopover
-              state={{ enabled: permissionSettings.autoApproveEnabled || permissionSettings.mode === "testing", categories: permissionSettings.autoApproveCategories }}
+              state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories }}
               onChange={updateAutoApproveState}
-              onOpenSettings={() => { handleSettings(); setSettingsTab("General"); }}
+              onOpenSettings={() => { handleSettings(); setSettingsTab("Permissions"); }}
             />
             {progress && <>
             <button type="button" className="icon-button" title="Open saved task notes" aria-label="Open saved task notes" onClick={async () => {

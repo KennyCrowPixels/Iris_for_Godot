@@ -1873,7 +1873,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .inline-permission-card { border-radius: 6px; border-color: var(--app-accent); flex-shrink: 0; }
 .inline-permission-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-progress-strip { display: flex; align-items: center; gap: 9px; padding: 5px 20px; min-height: 34px; background: transparent; color: var(--app-muted); font-size: 11px; flex-shrink: 0; }
-.agent-status-area { flex-shrink: 0; border-top: 1px solid var(--app-border); background: var(--app-panel-bg); }
+/* Sprint 4C-UI: Working strip + Reasoning log share one cohesive card, split by a subtle hairline. */
+.agent-status-area { flex-shrink: 0; margin: 8px 12px 10px; border: 1px solid var(--app-border); border-radius: 10px; background: var(--app-panel-bg); overflow: hidden; }
 .runtime-notice { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; box-sizing: border-box; width: 100%; min-height: 34px; padding: 4px 20px; border-top: 1px solid var(--app-border); background: var(--app-panel-bg); color: var(--app-muted); font-size: 12px; }
 .runtime-notice > svg { color: var(--app-accent); flex-shrink: 0; }
 .runtime-notice > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -1884,7 +1885,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .auto-approve-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
 .auto-approve-pill.on { border-color: var(--app-accent); color: var(--app-accent); background: rgba(var(--app-accent-rgb), 0.1); }
 .auto-approve-pill:hover { border-color: var(--app-accent); }
-.auto-approve-popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 200; width: 300px; padding: 10px 12px; border: 1px solid var(--app-border); border-radius: 8px; background: var(--app-panel-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
+.auto-approve-popover { position: absolute; bottom: calc(100% + 8px); right: 0; left: auto; z-index: 200; width: 300px; max-width: calc(100vw - 24px); padding: 10px 12px; border: 1px solid var(--app-border); border-radius: 8px; background: var(--app-panel-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
 .auto-approve-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 700; color: var(--app-text); }
 .auto-approve-gear { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--app-border); border-radius: 5px; background: transparent; color: var(--app-text); padding: 0; }
 .auto-approve-gear:hover { background: rgba(var(--app-accent-rgb), 0.1); border-color: var(--app-accent); }
@@ -1895,7 +1896,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .auto-approve-foot .mini-btn { padding: 3px 9px; border: 1px solid var(--app-border); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 11px; font-weight: 650; }
 .auto-approve-foot .mini-btn:hover { border-color: var(--app-accent); }
 .auto-approve-master { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
-.agent-activity { border-top: 1px solid var(--app-border); padding: 4px 20px; font-size: 11px; color: var(--app-muted); }
+.agent-activity { border-top: 1px solid rgba(128, 148, 176, 0.18); padding: 3px 20px; font-size: 11px; color: var(--app-muted); }
 .agent-activity summary { cursor: pointer; }
 .agent-activity ol { max-height: 120px; overflow: auto; margin: 8px 0; padding-left: 18px; }
 .agent-step-duration { margin-left: 8px; padding: 0 5px; border-radius: 6px; background: var(--app-border); font-variant-numeric: tabular-nums; white-space: nowrap; }

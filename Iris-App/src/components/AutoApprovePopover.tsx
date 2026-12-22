@@ -30,6 +30,22 @@ export function autoApproveGrantedCount(state: AutoApproveState): number {
   return AUTO_APPROVE_CATEGORIES.filter((category) => state.categories[category.key]).length;
 }
 
+/**
+ * Sprint 4C-UI: single source of truth for which permission mode button is active.
+ * - "autopilot" is active ONLY when the master autoApproveEnabled flag is true.
+ * - "balanced" is active when Autopilot is off and the mode is not "always_ask".
+ * - "always_ask" is active when Autopilot is off and the mode is "always_ask".
+ */
+export function permissionModeIsActive(
+  settings: { mode: string; autoApproveEnabled: boolean },
+  button: "balanced" | "always_ask" | "autopilot",
+): boolean {
+  if (button === "autopilot") return settings.autoApproveEnabled === true;
+  if (settings.autoApproveEnabled) return false;
+  if (button === "always_ask") return settings.mode === "always_ask";
+  return settings.mode !== "always_ask";
+}
+
 type AutoApprovePopoverProps = {
   state: AutoApproveState;
   /** Called with the full next state whenever a toggle changes; the parent persists it. */
