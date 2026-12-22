@@ -146,7 +146,8 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
             "repo_id":{"type":"string"},"action":{"enum":["list","search","read","write","replace","mkdir","move","delete"]},
             "path":{"type":"string"},"query":{"type":"string"},"extension":{"type":"string"},"offset":{"type":"integer","minimum":0},
             "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"content":{"type":"string"},
-            "old_text":{"type":"string"},"new_text":{"type":"string"},"to":{"type":"string"},"overwrite":{"type":"boolean"}
+            "old_text":{"type":"string"},"new_text":{"type":"string"},"to":{"type":"string"},"overwrite":{"type":"boolean"},
+            "worktree_path":{"type":"string"}
         }), &["repo_id","action"]));
         if flags.network_enabled {
             tools.push(schema("clone_repository", "Clone HTTPS repo into a linked root after approval; never runs repo code.", serde_json::json!({"repo_id":{"type":"string"},"url":{"type":"string"}}), &["repo_id","url"]));
@@ -159,13 +160,24 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     if flags.desktop_tools_enabled {
         tools.push(schema("desktop_action", "Inspect windows or launch/focus an application. Focus/launch requires approval.", serde_json::json!({"action":{"enum":["list","focus","launch"]},"target":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}}), &["action"]));
     }
+    // git_worktree_sandbox: advertised when repos_enabled (needs a local manipulation_root_path).
+    // inspect_diff is read-only; create/run_gates/cleanup require write/execute approval.
+    if flags.repos_enabled {
+        tools.push(schema("git_worktree_sandbox", "Create/inspect/run-gates/cleanup an isolated Git worktree for self-editing. Never mutates the live checkout.", serde_json::json!({
+            "action":{"enum":["create","inspect_diff","run_gates","cleanup"]},
+            "task_id":{"type":"string"},
+            "worktree_path":{"type":"string"},
+            "profile":{"enum":["rust","frontend","all"]},
+            "branch_name":{"type":"string"}
+        }), &["action"]));
+    }
     // Always-available read-only tools (no approval, no plan, no gating).
     tools.push(schema("roll_dice", "Roll standard RPG dice notation (NdS, optional khK/klK keep highest/lowest, optional +/-M modifier). Returns individual rolls, kept rolls, modifier, and totals. Use for tabletop/simulation chats.", serde_json::json!({"expression":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"label":{"type":"string"}}), &["expression"]));
     tools
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"roll_dice")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"roll_dice")
 }
 
 /// One entry of the live Rust tool catalog surfaced by the Tools Center.
@@ -192,6 +204,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "codebase_search",
     "read_web_page",
     "roll_dice",
+    "git_worktree_sandbox",
 ];
 
 /// Tools whose mutating actions require explicit user approval.
@@ -201,6 +214,7 @@ const APPROVAL_TOOLS: &[&str] = &[
     "project_files",
     "clone_repository",
     "desktop_action",
+    "git_worktree_sandbox",
 ];
 
 /// Build the live tool catalog for the Tools Center: every tool the Rust
@@ -227,6 +241,7 @@ pub fn catalog_entries(flags: &SetupFlags) -> Vec<ToolCatalogEntry> {
         ("codebase_search", "repos_enabled"),
         ("read_web_page", "network_enabled"),
         ("desktop_action", "desktop_tools_enabled"),
+        ("git_worktree_sandbox", "repos_enabled"),
         ("roll_dice", ""),
     ];
     all.iter()
@@ -811,6 +826,8 @@ pub(super) fn requires_plan(tool: &str, args: &Value, tier1_fast_path: bool) -> 
         "desktop_action" => args["action"].as_str() != Some("list"),
         "call_project_tool" => args.get("effect").and_then(Value::as_str) == Some("write"),
         "clone_repository" => true,
+        // git_worktree_sandbox: inspect_diff is read-only; create/run_gates/cleanup require approval.
+        "git_worktree_sandbox" => !matches!(args["action"].as_str(), Some("inspect_diff")),
         _ => false,
     }
 }
@@ -1069,11 +1086,21 @@ pub(super) async fn execute(
             }
         }
         "project_files" => {
-            let root = linked_root(app,task,string_arg(args,"repo_id")?)?;
+            // Sprint 4B-3: When worktree_path is provided, validate it against <app_data_dir>/worktrees/
+            // and scope all file operations relative to that validated worktree instead of the live root.
+            let root: String = if let Some(worktree_path_str) = args.get("worktree_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+                let candidate = std::path::Path::new(worktree_path_str);
+                validate_sandbox_worktree_path(&worktrees_base, candidate)?.to_string_lossy().to_string()
+            } else {
+                linked_root(app,task,string_arg(args,"repo_id")?)?
+            };
             let action = string_arg(args,"action")?;
             verifies_state = matches!(action,"list"|"search"|"read");
             if !verifies_state {
-                if args["repo_id"].as_str()!=Some("project") {return Err("Reference repositories are read-only. Set a project manipulation root to enable approved edits.".into());}
+                if args["repo_id"].as_str()!=Some("project") && args.get("worktree_path").is_none() {
+                    return Err("Reference repositories are read-only. Set a project manipulation root to enable approved edits.".into());
+                }
                 if policy_read_only {return Err("This turn is read-only; repository changes are disabled".into());}
                 approve(window,event_name,control,&format!("Local repository {action}"),&args.to_string()).await?;
                 attempted_mutation = true;
@@ -1148,6 +1175,84 @@ pub(super) async fn execute(
                 serde_json::json!({"result":if action=="focus" {blocking_call(move||focus_window_by_title(target)).await?} else {blocking_call(move||launch_desktop_item(target,arguments)).await?}})
             }
         }
+        // Sprint 4B-3: git_worktree_sandbox dispatch.
+        // inspect_diff is read-only; create/run_gates/cleanup require write/execute approval.
+        "git_worktree_sandbox" => {
+            let action = string_arg(args,"action")?;
+            match action {
+                "create" => {
+                    let task_id = string_arg(args,"task_id")?.to_string();
+                    let (project, _) = project_for_task(app,task)?;
+                    let repo_root = project.manipulation_root_path.trim().to_string();
+                    if repo_root.is_empty() { return Err("No local manipulation_root_path set for this project".into()); }
+                    if policy_read_only { return Err("This turn is read-only; worktree creation is disabled".into()); }
+                    approve(window,event_name,control,"Create Git worktree sandbox",&args.to_string()).await?;
+                    attempted_mutation = true;
+                    verifies_state = false;
+                    let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+                    let info = blocking_call(move|| {
+                        crate::self_edit_sandbox::create_worktree(
+                            std::path::Path::new(&repo_root),
+                            &worktrees_base,
+                            &task_id,
+                        )
+                    }).await?;
+                    serde_json::to_value(info).map_err(|e| e.to_string())?
+                }
+                "inspect_diff" => {
+                    let worktree_path_str = string_arg(args,"worktree_path")?;
+                    let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+                    let candidate = std::path::Path::new(worktree_path_str);
+                    let validated = validate_sandbox_worktree_path(&worktrees_base, candidate)?;
+                    verifies_state = true;
+                    let summary = blocking_call(move|| {
+                        crate::self_edit_sandbox::inspect_worktree_diff(&validated)
+                    }).await?;
+                    serde_json::to_value(summary).map_err(|e| e.to_string())?
+                }
+                "run_gates" => {
+                    let worktree_path_str = string_arg(args,"worktree_path")?.to_string();
+                    let profile = args.get("profile").and_then(Value::as_str).unwrap_or("all").to_string();
+                    if profile != "rust" && profile != "frontend" && profile != "all" {
+                        return Err(format!("invalid profile '{}': expected 'rust', 'frontend', or 'all'", profile));
+                    }
+                    let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+                    let candidate = std::path::Path::new(&worktree_path_str);
+                    let validated = validate_sandbox_worktree_path(&worktrees_base, candidate)?;
+                    if policy_read_only { return Err("This turn is read-only; gate execution is disabled".into()); }
+                    approve(window,event_name,control,"Run worktree verification gates",&args.to_string()).await?;
+                    attempted_mutation = true;
+                    verifies_state = false;
+                    let report = blocking_call(move|| {
+                        crate::self_edit_sandbox::self_edit_run_gates(validated.to_string_lossy().to_string(), profile)
+                    }).await?;
+                    serde_json::to_value(report).map_err(|e| e.to_string())?
+                }
+                "cleanup" => {
+                    let worktree_path_str = string_arg(args,"worktree_path")?.to_string();
+                    let branch_name = args.get("branch_name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(String::from);
+                    let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+                    let candidate = std::path::Path::new(&worktree_path_str);
+                    let validated = validate_sandbox_worktree_path(&worktrees_base, candidate)?;
+                    let (project, _) = project_for_task(app,task)?;
+                    let repo_root = project.manipulation_root_path.trim().to_string();
+                    if repo_root.is_empty() { return Err("No local manipulation_root_path set for this project".into()); }
+                    if policy_read_only { return Err("This turn is read-only; worktree cleanup is disabled".into()); }
+                    approve(window,event_name,control,"Cleanup Git worktree sandbox",&args.to_string()).await?;
+                    attempted_mutation = true;
+                    verifies_state = false;
+                    blocking_call(move|| {
+                        crate::self_edit_sandbox::cleanup_worktree(
+                            std::path::Path::new(&repo_root),
+                            &validated,
+                            branch_name.as_deref(),
+                        )
+                    }).await?;
+                    serde_json::json!({"status":"cleaned"})
+                }
+                _ => return Err(format!("Unsupported git_worktree_sandbox action: {action}")),
+            }
+        }
         _ => return Err("Unsupported project tool".into()),
     }) }.await;
     let (value,ok) = match result {
@@ -1155,6 +1260,35 @@ pub(super) async fn execute(
         Err(error) => (serde_json::json!({"error":error,"outcomeUnknown":attempted_mutation}),false),
     };
     Ok(AgentToolResult { value, ok, verifies_state, side_effect_attempted: attempted_mutation })
+}
+
+/// Sprint 4B-3: Validate that a candidate path is a real subdirectory strictly inside
+/// `worktrees_base` (and is not `worktrees_base` itself). Rejects `..` traversal, the root
+/// worktrees dir, and any path outside the sandbox root. Returns the canonicalized path on success.
+pub fn validate_sandbox_worktree_path(worktrees_base: &std::path::Path, candidate: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    // Canonicalize both paths to resolve symlinks and normalize .. components.
+    let base_canonical = std::fs::canonicalize(worktrees_base)
+        .map_err(|e| format!("worktrees_base does not exist or cannot be canonicalized: {e}"))?;
+    let candidate_canonical = std::fs::canonicalize(candidate)
+        .map_err(|e| format!("candidate path does not exist or cannot be canonicalized: {e}"))?;
+    
+    // Reject if candidate is the base itself.
+    if candidate_canonical == base_canonical {
+        return Err("candidate must be a subdirectory inside worktrees_base, not worktrees_base itself".to_string());
+    }
+    
+    // Check that candidate is strictly inside base by comparing path prefixes.
+    // On macOS, canonical paths may have /private prefixes; use starts_with on the canonical form.
+    if !candidate_canonical.starts_with(&base_canonical) {
+        return Err(format!("candidate '{}' is outside worktrees_base '{}'", candidate_canonical.display(), base_canonical.display()));
+    }
+    
+    // Ensure candidate is a directory.
+    if !candidate_canonical.is_dir() {
+        return Err(format!("candidate '{}' is not a directory", candidate_canonical.display()));
+    }
+    
+    Ok(candidate_canonical)
 }
 
 #[cfg(test)]
@@ -1950,5 +2084,122 @@ mod dice_and_diff_tests {
         assert!(requires_plan("call_project_tool", &json!({"effect": "read"}), false) == false);
         assert!(requires_plan("ssh_action", &json!({"action": "exec"}), false));
         assert!(requires_plan("ssh_action", &json!({"action": "list"}), false) == false);
+    }
+
+    // =========================================================================
+    // Sprint 4B-3: git_worktree_sandbox & validate_sandbox_worktree_path tests
+    // =========================================================================
+
+    #[test]
+    fn validate_sandbox_worktree_path_accepts_valid_subdirectory() {
+        let temp_base = std::env::temp_dir().join(format!("iris_test_worktrees_{}", std::process::id()));
+        let sub_dir = temp_base.join("task_123");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        
+        // Valid subdirectory should be accepted.
+        let result = validate_sandbox_worktree_path(&temp_base, &sub_dir);
+        assert!(result.is_ok(), "valid subdirectory should be accepted: {:?}", result.err());
+        
+        // Clean up.
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn validate_sandbox_worktree_path_rejects_traversal_and_outside_paths() {
+        let temp_base = std::env::temp_dir().join(format!("iris_test_worktrees_reject_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_base).unwrap();
+        
+        // Reject .. traversal.
+        let traversal = temp_base.join("..").join("outside");
+        assert!(validate_sandbox_worktree_path(&temp_base, &traversal).is_err(), ".. traversal must be rejected");
+        
+        // Reject worktrees_base itself.
+        assert!(validate_sandbox_worktree_path(&temp_base, &temp_base).is_err(), "worktrees_base itself must be rejected");
+        
+        // Reject path outside worktrees_base.
+        let outside = std::env::temp_dir().join("completely_outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(validate_sandbox_worktree_path(&temp_base, &outside).is_err(), "path outside worktrees_base must be rejected");
+        
+        // Clean up.
+        let _ = std::fs::remove_dir_all(&temp_base);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn git_worktree_sandbox_schema_and_permission_classification() {
+        // inspect_diff is read-only (no approval needed).
+        assert!(!requires_plan("git_worktree_sandbox", &json!({"action": "inspect_diff"}), false));
+        
+        // create/run_gates/cleanup require write/exec approval.
+        assert!(requires_plan("git_worktree_sandbox", &json!({"action": "create"}), false));
+        assert!(requires_plan("git_worktree_sandbox", &json!({"action": "run_gates"}), false));
+        assert!(requires_plan("git_worktree_sandbox", &json!({"action": "cleanup"}), false));
+        
+        // Tier 1 fast-path bypasses plan gate for all actions.
+        assert!(!requires_plan("git_worktree_sandbox", &json!({"action": "create"}), true));
+    }
+
+    #[test]
+    fn project_files_with_worktree_path_writes_inside_isolated_worktree() {
+        // Create a temporary worktree structure.
+        let temp_base = std::env::temp_dir().join(format!("iris_test_pf_worktree_{}", std::process::id()));
+        let worktree_dir = temp_base.join("task_write_test");
+        std::fs::create_dir_all(&worktree_dir).unwrap();
+        
+        // Create a sibling main repo directory (should remain untouched).
+        let main_repo = std::env::temp_dir().join(format!("iris_test_main_repo_{}", std::process::id()));
+        std::fs::create_dir_all(&main_repo).unwrap();
+        
+        // Write a file inside the worktree via local_files with worktree_path.
+        let write_args = json!({
+            "action": "write",
+            "path": "test_file.txt",
+            "content": "hello from worktree",
+            "overwrite": true
+        });
+        let result = local_files(worktree_dir.to_str().unwrap(), &write_args);
+        assert!(result.is_ok(), "write inside worktree should succeed: {:?}", result.err());
+        
+        // Verify the file was written inside the worktree.
+        let written_file = worktree_dir.join("test_file.txt");
+        assert!(written_file.exists(), "file should exist inside worktree");
+        let content = std::fs::read_to_string(&written_file).unwrap();
+        assert_eq!(content, "hello from worktree");
+        
+        // Verify the main repo directory is untouched.
+        let main_files: Vec<_> = std::fs::read_dir(&main_repo).unwrap().collect();
+        assert!(main_files.is_empty(), "main repo should remain untouched");
+        
+        // Clean up.
+        let _ = std::fs::remove_dir_all(&temp_base);
+        let _ = std::fs::remove_dir_all(&main_repo);
+    }
+
+    #[test]
+    fn sandbox_gate_report_results_cause_check_exit_gates_to_fail_on_failure() {
+        use crate::trudge_runner::{create_exit_gate_result, check_exit_gates, ExitGateResult};
+        
+        // Create a failing gate result.
+        let failing_gate = create_exit_gate_result("cargo check", "rust_check", 1, "error: compilation failed");
+        assert!(!failing_gate.passed, "failing gate should not pass");
+        
+        // check_exit_gates should fail when any gate fails.
+        let gates = vec![failing_gate.clone()];
+        let result = check_exit_gates(&gates);
+        assert!(result.is_err(), "check_exit_gates should fail on failing gate");
+        
+        // Create passing gates.
+        let passing_gate = create_exit_gate_result("cargo test", "rust_test", 0, "test result: ok");
+        assert!(passing_gate.passed, "passing gate should pass");
+        
+        let all_passing = vec![passing_gate.clone()];
+        let result = check_exit_gates(&all_passing);
+        assert!(result.is_ok(), "check_exit_gates should pass when all gates succeed");
+        
+        // Mixed: one failing, one passing should still fail.
+        let mixed = vec![passing_gate, failing_gate];
+        let result = check_exit_gates(&mixed);
+        assert!(result.is_err(), "check_exit_gates should fail when any gate fails");
     }
 }

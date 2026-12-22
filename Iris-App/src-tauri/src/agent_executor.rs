@@ -2045,7 +2045,9 @@ pub(super) async fn run(
                     // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
                     let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
-                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository");
+                    // Sprint 4B-3: git_worktree_sandbox create/cleanup are mutations; inspect_diff/run_gates are read/verify-only.
+                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository")
+                        || (tool == "git_worktree_sandbox" && matches!(arguments.get("action").and_then(Value::as_str), Some("create" | "cleanup")));
                     let record = ToolCallRecord {
                         tool: tool.clone(),
                         args_fingerprint,
@@ -2422,7 +2424,9 @@ pub(super) async fn run(
                     // call that was actually executed (never re-evaluate the same call).
                     let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
-                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository");
+                    // Sprint 4B-3: git_worktree_sandbox create/cleanup are mutations; inspect_diff/run_gates are read/verify-only.
+                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository")
+                        || (tool == "git_worktree_sandbox" && matches!(arguments.get("action").and_then(Value::as_str), Some("create" | "cleanup")));
                     let record = ToolCallRecord {
                         tool: tool.clone(),
                         args_fingerprint,
@@ -2545,8 +2549,28 @@ pub(super) async fn run(
                                 
                                 // Sprint 4B-1c: Record exit gates for Tier 3 verification/check/test commands.
                                 // Store gate results in run_state.exit_gates for later check_exit_gates validation.
+                                // Sprint 4B-3: git_worktree_sandbox(run_gates) feeds real compiler/test results into exit_gates.
                                 if let Some(ref mut run_state) = trudge_run {
-                                    if matches!(run_state.tier, trudge_runner::PromptTier::Tier3) {
+                                    if matches!(run_state.tier, trudge_runner::PromptTier::Tier2 | trudge_runner::PromptTier::Tier3) {
+                                        // Sprint 4B-3: When git_worktree_sandbox completes with action == "run_gates",
+                                        // parse the returned results and append them onto run_state.exit_gates.
+                                        if tool == "git_worktree_sandbox" && arguments.get("action").and_then(Value::as_str) == Some("run_gates") && result.ok {
+                                            if let Some(report) = result.value.get("results").and_then(Value::as_array) {
+                                                for gate_value in report {
+                                                    if let Ok(gate_result) = serde_json::from_value::<trudge_runner::ExitGateResult>(gate_value.clone()) {
+                                                        run_state.exit_gates.push(gate_result.clone());
+                                                        if !gate_result.passed {
+                                                            record_reasoning(window, event_name, &mut task, &format!("Exit gate '{}' failed: {}", gate_result.check_name, gate_result.error_lines.join("; ")));
+                                                        }
+                                                    }
+                                                }
+                                                // Persist the updated exit_gates via TrudgeRunState::save.
+                                                if let Err(e) = run_state.save(app) {
+                                                    eprintln!("Warning: Failed to save Trudge run state after run_gates: {}", e);
+                                                }
+                                            }
+                                        }
+                                        
                                         // Record exit gate for verification/check/test commands or mutating steps.
                                         let is_verification = tool.contains("verify") || tool.contains("check") || tool.contains("test") || is_mutation;
                                         if is_verification {
