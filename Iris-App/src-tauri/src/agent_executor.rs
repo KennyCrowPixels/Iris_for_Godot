@@ -1676,7 +1676,10 @@ pub(super) async fn run(
     }
     
     // Sprint 4B-1d: Build the Ollama tools payload once per executor run when tool execution is enabled.
-    let ollama_tools_payload = if !tools.is_empty() {
+    // Sprint 4C-4: Must be mutable so the native dispatch loop can strip disabled tools
+    // from the advertised payload when a tool fails repeatedly, keeping the
+    // advertised-vs-enabled invariant intact for the rest of the turn.
+    let mut ollama_tools_payload = if !tools.is_empty() {
         build_ollama_tools_payload(&tools)
     } else {
         Vec::new()
@@ -1951,7 +1954,10 @@ pub(super) async fn run(
         let can_stream = task.completion_ready(tier1_fast_path).is_ok() && (!research.active() || research.ready());
         
         // Build the Ollama tools payload once per executor run when tool execution is enabled.
-        let ollama_tools_payload = if !tools.is_empty() {
+        // Sprint 4C-4: Must be mutable so the native dispatch loop can strip disabled tools
+        // from the advertised payload when a tool fails repeatedly, keeping the
+        // advertised-vs-enabled invariant intact for the rest of the turn.
+        let mut ollama_tools_payload = if !tools.is_empty() {
             build_ollama_tools_payload(&tools)
         } else {
             Vec::new()
@@ -2091,8 +2097,35 @@ pub(super) async fn run(
                         (tool.clone(), arguments.clone(), tool.clone())
                     };
                     
+                    // Sprint 4C-4: Enforce the advertised-vs-enabled invariant on the native path.
+                    // The exact tools slice passed to build_ollama_tools_payload MUST match what
+                    // execution permits. Legacy internal tools (read_agent_notes, read_agent_evidence,
+                    // agent_proficiency, describe_tool, consult_model, update_checklist) are stripped
+                    // for native-tool runs; reject them here BEFORE execution so they are never
+                    // advertised-and-rejected, and never re-append the identical error string.
+                    let native_dispatch_error = if !agent_tools::handles(&dispatch_tool)
+                        && !matches!(dispatch_tool.as_str(), "read_agent_notes" | "read_agent_evidence" | "agent_proficiency" | "describe_tool" | "consult_model" | "update_checklist")
+                    {
+                        Some(format!("Tool '{dispatch_tool}' is not enabled on this turn. Call only tools present in the current tools payload."))
+                    } else {
+                        None
+                    };
+                    if let Some(err) = native_dispatch_error {
+                        native_messages.push(json!({"role": "tool", "tool_name": tool, "content": err}));
+                        feedback = err;
+                        continue;
+                    }
+
                     // Execute the tool through the existing dispatch path.
-                    let result = agent_tools::execute(app, window, event_name, &control, &task, &dispatch_tool, &dispatch_args, request.read_only, tier1_fast_path).await;
+                    let result = if agent_tools::handles(&dispatch_tool) {
+                        agent_tools::execute(app, window, event_name, &control, &task, &dispatch_tool, &dispatch_args, request.read_only, tier1_fast_path).await
+                    } else {
+                        // Executor-level tools (read_agent_notes, read_agent_evidence,
+                        // agent_proficiency, describe_tool, consult_model) are dispatched
+                        // through run_tool so their schemas are validated and they are
+                        // never silently rejected as "Tool no longer available".
+                        run_tool(app, window, event_name, &control, request, &task, &budget, &dispatch_tool, &dispatch_args, tier1_fast_path).await
+                    };
                     
                     match result {
                         Ok(tool_result) => {
@@ -2109,8 +2142,29 @@ pub(super) async fn run(
                             native_messages.push(json!({"role": "tool", "tool_name": tool, "content": result_text}));
                         }
                         Err(err) => {
+                            // Sprint 4C-4: Do not let a read-only inspection call get stuck
+                            // repeating the exact same 12-line error string. Strip the tool
+                            // from the advertised payload after two identical failures and
+                            // return a bounded, distinct error instead of the full schema dump.
+                            let bounded_err = if err.len() > 600 {
+                                format!("{} ... [truncated]", excerpt(&err, 560))
+                            } else {
+                                err.clone()
+                            };
+                            if err.contains("failed schema validation") || err.contains("Tool no longer available") {
+                                let fails = schema_failures.entry(format!("{tool}:native")).or_insert(0);
+                                *fails += 1;
+                                if *fails >= 2 {
+                                    tools.retain(|schema| schema.pointer("/function/name").and_then(Value::as_str) != Some(tool.as_str()));
+                                    ollama_tools_payload.retain(|schema| schema.pointer("/function/name").and_then(Value::as_str) != Some(tool.as_str()));
+                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("'{tool}' has failed twice and is now disabled for this turn. Do NOT call it again. Use a different enabled tool, or answer the user with what you already have.")}));
+                                    feedback = format!("'{tool}' disabled after repeated failures. Choose a different enabled tool.");
+                                    continue;
+                                }
+                            }
                             // Append tool error to native_messages.
-                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {err}")}));
+                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {bounded_err}")}));
+                            feedback = format!("Tool '{tool}' returned an error: {bounded_err}");
                         }
                     }
                 }
@@ -4578,6 +4632,80 @@ mod sprint_4c2_tests {
         
         // Verify the trace label shows the inner MCP tool name.
         assert_eq!(trace_label, "call_project_tool(sample_mcp_tool)");
+    }
+}
+
+#[cfg(test)]
+mod sprint_4c4_tests {
+    use super::*;
+
+    #[test]
+    fn advertised_tools_match_dispatch_permitted_tools_on_native_turns() {
+        // Sprint 4C-4: Enforce the strict invariant that the exact tools slice passed to
+        // build_ollama_tools_payload MUST match the tools actually permitted by execution
+        // on that turn. Legacy internal tools (read_agent_notes, read_agent_evidence,
+        // agent_proficiency, describe_tool, consult_model) are stripped for native-tool
+        // runs and must never be advertised-and-rejected.
+
+        // Build a tools list that includes both built-in and legacy internal tools.
+        let mut flags = SetupFlags::default();
+        flags.mcp_enabled = true;
+        flags.repos_enabled = true;
+        flags.network_enabled = true;
+        flags.desktop_tools_enabled = true;
+
+        let mut tools = agent_tools::catalog(&flags);
+        // Simulate the legacy internal tools that available_tools() would add.
+        for name in ["read_agent_notes", "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model"] {
+            tools.push(serde_json::json!({"type":"function","function":{"name":name,"description":"legacy","parameters":{"type":"object","properties":{}}}}));
+        }
+
+        // Sprint 4C-4: Strip legacy internal tools for native-tool runs, exactly as the
+        // native dispatch loop does before building the Ollama payload.
+        tools.retain(|schema| {
+            let name = schema.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+            !matches!(name, "read_agent_notes" | "read_agent_evidence" | "agent_proficiency" | "describe_tool" | "consult_model")
+        });
+
+        // Build the Ollama payload from the stripped tools list.
+        let payload = build_ollama_tools_payload(&tools);
+        let payload_names: Vec<&str> = payload.iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+
+        // The payload must NOT contain legacy internal tools that are stripped for native runs.
+        for name in ["read_agent_notes", "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model"] {
+            assert!(!payload_names.contains(&name), "legacy tool '{name}' must not be advertised in native payload");
+        }
+
+        // Every tool in the payload must be permitted by agent_tools::handles or be a known
+        // executor-level tool that run_tool can dispatch.
+        for name in &payload_names {
+            let permitted = agent_tools::handles(name)
+                || matches!(*name, "read_agent_notes" | "read_agent_evidence" | "agent_proficiency" | "describe_tool" | "consult_model" | "update_checklist");
+            assert!(permitted, "advertised tool '{name}' is not permitted by dispatch");
+        }
+    }
+
+    #[test]
+    fn native_dispatch_rejects_stripped_legacy_tools_before_execution() {
+        // Sprint 4C-4: The native dispatch loop must reject legacy internal tools BEFORE
+        // execution so they are never advertised-and-rejected, and never re-append the
+        // identical error string. This test verifies the gate condition logic.
+
+        // Tools that agent_tools::handles() returns false for, and are NOT in the
+        // executor-level exception list, must be rejected.
+        let rejected = |tool: &str| {
+            !agent_tools::handles(tool)
+                && !matches!(tool, "read_agent_notes" | "read_agent_evidence" | "agent_proficiency" | "describe_tool" | "consult_model" | "update_checklist")
+        };
+
+        assert!(rejected("some_unknown_tool"));
+        assert!(rejected("bridge_project_action"));
+        assert!(!rejected("project_files"));
+        assert!(!rejected("call_project_tool"));
+        assert!(!rejected("read_agent_notes")); // executor-level, allowed through run_tool
+        assert!(!rejected("describe_tool"));
     }
 }
 

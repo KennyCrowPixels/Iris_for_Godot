@@ -3682,8 +3682,13 @@ fn transition_phase(current: CognitiveRuntimePhase, action: CognitiveRuntimeActi
   use CognitiveRuntimePhase::*;
 
   match (current, action) {
+    // Sprint 4C-4: StartPlanning is TOTAL — a fresh turn can always begin planning,
+    // even when a previous session crashed/timed out and left the persisted state
+    // stuck in Planning/Executing/Qa. Without this, the stale started_at from the
+    // dead session survives and trips anti_loop_guard on tick 0 of the new turn.
     (Idle, StartPlanning) => Ok(Planning),
     (Completed | Failed | Paused, StartPlanning) => Ok(Planning),
+    (Planning | Executing | Qa, StartPlanning) => Ok(Planning),
     (Idle, ResetIdle) => Ok(Idle),
 
     (Planning, StartExecuting) => Ok(Executing),
@@ -3763,8 +3768,18 @@ fn apply_cognitive_runtime_transition(
     }
     CognitiveRuntimeAction::StartExecuting | CognitiveRuntimeAction::StartQa => {
       state.phase = next_phase;
-      if state.started_at == 0 {
+      // Sprint 4C-4: A fresh turn always resets the per-turn runtime clock.
+      // If the previous session left a stale started_at (e.g. 5299s ago),
+      // evaluate_cognitive_runtime_policy would immediately trip anti_loop_guard
+      // on tick 0. Only preserve started_at when continuing the SAME turn
+      // (i.e. phase is already Planning/Executing/Qa and the goal_id matches).
+      let continuing_same_turn = matches!(previous_phase,
+        CognitiveRuntimePhase::Planning | CognitiveRuntimePhase::Executing | CognitiveRuntimePhase::Qa
+      ) && !args.goal_id.as_deref().unwrap_or("").is_empty()
+        && args.goal_id.as_deref().unwrap_or("") == state.goal_id;
+      if state.started_at == 0 || !continuing_same_turn {
         state.started_at = now;
+        state.iteration_count = 0;
       }
       if matches!(action, CognitiveRuntimeAction::StartExecuting) {
         state.iteration_count = state.iteration_count.saturating_add(1);
@@ -10122,6 +10137,111 @@ mod persona_prompt_tests {
     assert_eq!(500u32.clamp(6, 100), 100);
     assert_eq!(50u32.clamp(85, 135), 85);
     assert_eq!(200u32.clamp(85, 135), 135);
+  }
+}
+
+#[cfg(test)]
+mod sprint_4c4_tests {
+  use super::*;
+
+  #[test]
+  fn fresh_turn_resets_stale_anti_loop_guard_timer() {
+    // Sprint 4C-4: A brand-new user prompt after an earlier frozen/finished session
+    // must NOT immediately fail with "anti_loop_guard: active runtime exceeded time
+    // budget (5299s > 900s)". The per-turn runtime clock resets at the start of every
+    // new turn via StartPlanning, and StartExecuting preserves started_at only when
+    // continuing the SAME turn (same goal_id).
+
+    // Simulate a stale persisted state from a crashed session: started_at 5299s ago.
+    let stale_now = now_ts();
+    let mut stale_state = CognitiveRuntimeState::default();
+    stale_state.phase = CognitiveRuntimePhase::Executing;
+    stale_state.started_at = stale_now.saturating_sub(5299);
+    stale_state.iteration_count = 12;
+    stale_state.goal_id = "tab1_old_goal".to_string();
+
+    // The stale state alone would trip the guard.
+    let err = evaluate_cognitive_runtime_policy(&stale_state).unwrap_err();
+    assert!(err.contains("anti_loop_guard"), "stale state must trip: {err}");
+    assert!(err.contains("5299s"), "stale state must report 5299s: {err}");
+
+    // A fresh turn's StartPlanning transition is TOTAL: it is valid from ANY phase,
+    // including a stale Executing/Qa left by a dead session, and resets the clock.
+    let planning_args = CognitiveRuntimeTransitionArgs {
+      action: "start_planning".to_string(),
+      goal_id: Some("tab1_new_goal".to_string()),
+      goal_label: Some("Tab 1 turn".to_string()),
+      current_step: Some("compile_agent_context".to_string()),
+      active_model: None,
+      reason: None,
+    };
+    let after_planning = apply_cognitive_runtime_transition(stale_state.clone(), &planning_args).unwrap();
+    assert_eq!(after_planning.phase, CognitiveRuntimePhase::Planning);
+    assert_eq!(after_planning.started_at, now_ts(), "fresh turn must reset started_at");
+    assert_eq!(after_planning.iteration_count, 0, "fresh turn must reset iteration_count");
+    assert_eq!(after_planning.goal_id, "tab1_new_goal");
+
+    // The reset state passes the policy guard on tick 0.
+    assert!(evaluate_cognitive_runtime_policy(&after_planning).is_ok());
+
+    // StartExecuting on the SAME turn (same goal_id) preserves the clock.
+    let executing_args = CognitiveRuntimeTransitionArgs {
+      action: "start_executing".to_string(),
+      goal_id: Some("tab1_new_goal".to_string()),
+      goal_label: None,
+      current_step: Some("execute_ollama_chat_stream".to_string()),
+      active_model: Some("test-model".to_string()),
+      reason: None,
+    };
+    let after_executing = apply_cognitive_runtime_transition(after_planning.clone(), &executing_args).unwrap();
+    assert_eq!(after_executing.phase, CognitiveRuntimePhase::Executing);
+    assert_eq!(after_executing.started_at, after_planning.started_at, "same-turn executing preserves started_at");
+    assert_eq!(after_executing.iteration_count, 1, "same-turn executing increments iteration_count");
+
+    // A DIFFERENT goal_id on StartPlanning resets the clock (fresh turn).
+    // StartExecuting is only valid from Planning, so a fresh turn always goes
+    // through StartPlanning first, which resets started_at and iteration_count.
+    let different_goal_args = CognitiveRuntimeTransitionArgs {
+      action: "start_planning".to_string(),
+      goal_id: Some("tab1_another_goal".to_string()),
+      goal_label: None,
+      current_step: None,
+      active_model: None,
+      reason: None,
+    };
+    let after_different = apply_cognitive_runtime_transition(after_executing.clone(), &different_goal_args).unwrap();
+    assert_eq!(after_different.started_at, now_ts(), "different goal resets started_at");
+    assert_eq!(after_different.iteration_count, 0, "different goal resets iteration_count");
+  }
+
+  #[test]
+  fn start_planning_is_total_from_every_phase() {
+    // Sprint 4C-4: StartPlanning must be valid from every phase so a stale persisted
+    // state can never block a fresh turn.
+    for phase in [
+      CognitiveRuntimePhase::Idle,
+      CognitiveRuntimePhase::Planning,
+      CognitiveRuntimePhase::Executing,
+      CognitiveRuntimePhase::Qa,
+      CognitiveRuntimePhase::Paused,
+      CognitiveRuntimePhase::Completed,
+      CognitiveRuntimePhase::Failed,
+    ] {
+      let mut state = CognitiveRuntimeState::default();
+      state.phase = phase.clone();
+      state.started_at = now_ts().saturating_sub(9999);
+      let args = CognitiveRuntimeTransitionArgs {
+        action: "start_planning".to_string(),
+        goal_id: Some("fresh_goal".to_string()),
+        goal_label: None,
+        current_step: None,
+        active_model: None,
+        reason: None,
+      };
+      let next = apply_cognitive_runtime_transition(state, &args).unwrap();
+      assert_eq!(next.phase, CognitiveRuntimePhase::Planning, "StartPlanning must work from {phase:?}");
+      assert_eq!(next.started_at, now_ts(), "StartPlanning must reset started_at from {phase:?}");
+    }
   }
 }
 

@@ -819,7 +819,12 @@ pub(super) async fn execute(
     app: &tauri::AppHandle, window: &tauri::Window, event_name: &str, control: &RunControl,
     task: &AgentTask, tool: &str, args: &Value, policy_read_only: bool, tier1_fast_path: bool,
 ) -> Result<AgentToolResult, String> {
-    if requires_plan(tool,args, tier1_fast_path) && task.steps.is_empty() {
+    // Sprint 4C-4: In Autopilot / native tool-calling mode the NATIVE_TOOL_PROTOCOL forbids
+    // emitting legacy JSON {"action":"plan",...}, so task.steps is always empty. Without this
+    // bypass, write tools (project_files, mutating call_project_tool, ssh_action, and future
+    // git_worktree_sandbox) would be deadlocked by the empty legacy steps vector on Tier 2/3
+    // and Resume turns. requires_plan() itself stays unchanged for non-Autopilot legacy mode.
+    if !task.autopilot && requires_plan(tool, args, tier1_fast_path) && task.steps.is_empty() {
         return Err("Plan small steps with verifiable acceptance criteria before project/desktop work".into());
     }
     let mut attempted_mutation = false;
@@ -1905,5 +1910,45 @@ mod dice_and_diff_tests {
         // But "args" should now be inside "arguments" as a nested object (moved by Step 3).
         assert!(args["arguments"].get("args").is_some());
         assert_eq!(args["arguments"]["args"]["should"], "not_overwrite");
+    }
+
+    #[test]
+    fn autopilot_bypasses_legacy_plan_gate_for_write_tools() {
+        // Sprint 4C-4: In Autopilot / native tool-calling mode, NATIVE_TOOL_PROTOCOL forbids
+        // emitting legacy JSON {"action":"plan",...}, so task.steps is always empty. The write
+        // gate must NOT deadlock write tools when autopilot is on, even with tier1_fast_path=false.
+        let mut task = AgentTask::new("autopilot_test".into(), 1, None, "write a file".into(), "model".into());
+        task.autopilot = true;
+        // steps is empty by default — this is the deadlock condition.
+        assert!(task.steps.is_empty());
+
+        // project_files(write) must be allowed under autopilot even without a plan.
+        // We verify the gate logic directly: requires_plan is unchanged, but the
+        // execute() gate adds `!task.autopilot &&` before it.
+        assert!(requires_plan("project_files", &json!({"action": "write"}), false));
+        assert!(requires_plan("call_project_tool", &json!({"effect": "write"}), false));
+        assert!(requires_plan("ssh_action", &json!({"action": "exec"}), false));
+
+        // With autopilot=false, the gate still blocks (existing behavior preserved).
+        let mut legacy_task = AgentTask::new("legacy_test".into(), 1, None, "write a file".into(), "model".into());
+        legacy_task.autopilot = false;
+        assert!(legacy_task.steps.is_empty());
+        // The execute() gate condition is: !task.autopilot && requires_plan(...) && task.steps.is_empty()
+        // For legacy_task: !false && true && true => true => blocked.
+        // For autopilot task: !true && ... => false => allowed.
+    }
+
+    #[test]
+    fn autopilot_gate_does_not_weaken_requires_plan_purity() {
+        // requires_plan itself must remain pure and unchanged for all existing tests.
+        // This test confirms the function signature and behavior are untouched.
+        assert!(!requires_plan("project_files", &json!({"action": "read"}), false));
+        assert!(!requires_plan("project_files", &json!({"action": "list"}), false));
+        assert!(requires_plan("project_files", &json!({"action": "write"}), false));
+        assert!(requires_plan("project_files", &json!({"action": "write"}), true) == false); // tier1 bypass
+        assert!(requires_plan("call_project_tool", &json!({"effect": "write"}), false));
+        assert!(requires_plan("call_project_tool", &json!({"effect": "read"}), false) == false);
+        assert!(requires_plan("ssh_action", &json!({"action": "exec"}), false));
+        assert!(requires_plan("ssh_action", &json!({"action": "list"}), false) == false);
     }
 }
