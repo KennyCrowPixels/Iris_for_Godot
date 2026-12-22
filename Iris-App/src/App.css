@@ -2439,3 +2439,38 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   color: var(--app-text);
   line-height: 1.4;
 }
+
+/* ── Sprint 4C-2: Theme-Universal Connected Bridge Indicator ─────────────── */
+/* Semantic class applied to the Bridge Servers trigger button when 1+ bridges are connected.
+   Uses color-mix with var(--app-accent) for universal theme compatibility (dark, light, custom). */
+.setup-btn.bridge-connected {
+  background: color-mix(in srgb, var(--app-accent) 14%, transparent) !important;
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border)) !important;
+  position: relative;
+}
+
+.setup-btn.bridge-connected::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.6);
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+/* Muted/hollow dot when 0 connected (no bridge-connected class, but still show a subtle indicator) */
+.setup-btn:not(.bridge-connected):not(.primary)::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--app-border);
+  background: transparent;
+  margin-left: 6px;
+  vertical-align: middle;
+  opacity: 0.5;
+}

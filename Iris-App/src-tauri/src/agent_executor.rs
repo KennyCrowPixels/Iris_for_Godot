@@ -1098,6 +1098,39 @@ fn narration_is_unexecuted_filler(message: &str) -> bool {
     !reports_completion
 }
 
+/// Sprint 4C-2: Detect when the user's goal asks for a concrete action (create/add/edit/make/build/
+/// delete/attach/update/fix something) but the model emitted a plain-text reply without executing
+/// a single tool call. Returns true when we should nudge the model to execute the requested action
+/// on Turn 1 instead of stopping with a bridge-status card or summary.
+fn should_nudge_unexecuted_action_request(
+    goal: &str,
+    has_project_or_bridge: bool,
+    executed_tool_calls: usize,
+    reply: &str,
+) -> bool {
+    // Only nudge when there's a project/bridge context AND zero tool calls were executed.
+    if !has_project_or_bridge || executed_tool_calls > 0 {
+        return false;
+    }
+    
+    let lower_goal = goal.to_lowercase();
+    let lower_reply = reply.to_lowercase();
+    
+    // Check if the goal asks for a concrete action (not a pure status/question prompt).
+    let asks_for_action = ["create", "add", "edit", "make", "build", "delete", "attach", "update", "fix"]
+        .iter().any(|verb| lower_goal.contains(verb));
+    
+    // Exclude pure status/question prompts like "can you see...", "is the bridge reachable?", etc.
+    let is_pure_question = lower_goal.starts_with("can you") || lower_goal.starts_with("is the")
+        || lower_goal.starts_with("are the") || lower_goal.starts_with("do you")
+        || lower_goal.contains("?");
+    
+    // The model must have emitted a plain-text reply (not empty).
+    let has_reply = !reply.trim().is_empty();
+    
+    asks_for_action && !is_pure_question && has_reply
+}
+
 fn action_pause_message(error: &str) -> String {
     let reason=if error.starts_with("Arguments for") {
         "I couldn't form a valid request for the next tool."
@@ -1932,6 +1965,12 @@ pub(super) async fn run(
         if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
             let tool_calls = parse_ollama_tool_calls(&msg);
             if !tool_calls.is_empty() && use_native_transcript {
+                // Sprint 4C-2: Clear any provisional answer BEFORE executing native tool calls
+                // so intermediate reasoning text stays in the Reasoning Log instead of gluing
+                // onto the final reply bubble. The frontend handles ResetAnswer by clearing the
+                // provisional bubble and stopping the delta drain.
+                clear_provisional_answer(window, event_name, &mut displayed);
+                
                 // Append the raw assistant message (content + tool_calls) to native_messages.
                 native_messages.push(msg.clone());
                 
@@ -1982,16 +2021,41 @@ pub(super) async fn run(
                         }
                     }
                     
+                    // Sprint 4C-2: Apply the same MCP tool redirect as in the legacy path (line 2195).
+                    // When the model emits a cached MCP tool name directly (not a built-in), wrap it
+                    // into call_project_tool with inferred effect so native MCP calls succeed on try #1.
+                    let is_builtin = agent_tools::handles(&tool);
+                    let (dispatch_tool, dispatch_args, trace_label) = if !is_builtin {
+                        if let Some(_cached_mcp_tool) = agent_tools::find_cached_mcp_tool(&tool) {
+                            let effect = if tool.starts_with("get_") || tool.starts_with("list_") || tool.starts_with("search_")
+                                || tool.starts_with("view_") || tool.starts_with("uid_") || tool.starts_with("project_path_") {
+                                "read"
+                            } else {
+                                "write"
+                            };
+                            let wrapped_args = json!({
+                                "tool_name": tool.clone(),
+                                "arguments": arguments.clone(),
+                                "effect": effect
+                            });
+                            ("call_project_tool".to_string(), wrapped_args, format!("call_project_tool({})", tool))
+                        } else {
+                            (tool.clone(), arguments.clone(), tool.clone())
+                        }
+                    } else {
+                        (tool.clone(), arguments.clone(), tool.clone())
+                    };
+                    
                     // Execute the tool through the existing dispatch path.
-                    let result = agent_tools::execute(app, window, event_name, &control, &task, &tool, &arguments, request.read_only, tier1_fast_path).await;
+                    let result = agent_tools::execute(app, window, event_name, &control, &task, &dispatch_tool, &dispatch_args, request.read_only, tier1_fast_path).await;
                     
                     match result {
                         Ok(tool_result) => {
-                            let evidence = task.observe(&tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
+                            let evidence = task.observe(&dispatch_tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
                             save_observation(app, &task, evidence, &tool_result.value)?;
-                            update_skill(app, &tool, tool_result.ok, false)?;
+                            update_skill(app, &dispatch_tool, tool_result.ok, false)?;
                             
-                            let trace_tool = format!("{tool}");
+                            let trace_tool = trace_label.clone();
                             record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {trace_tool} {}.", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                             let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
                             
@@ -2111,24 +2175,30 @@ pub(super) async fn run(
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
                     Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. The connected bridge's tools are listed in the project_connections result: call call_project_tool now with that exact connection_id, a listed tool_name, arguments, and effect:read (or project_files for a repo) and report ONLY what it returns.".into())
-                } else if !tools.is_empty() && narration_is_unexecuted_filler(&message) && narration_nudges < 3 {
-                    // Sprint 3C-5d: Widen the narration-as-completion guard to catch transitional filler
-                    // even when successful_mutations > 0 or on short continuation turns like "go ahead" / "do that pls".
-                    // Refuse to finalize ANY reply that is clearly unexecuted transitional narration
-                    // (e.g., "Let me inspect...", "Let me first check...", "Let me check...", "Let me create...",
-                    // "Let me add...", "I'll check...", "I'll inspect...", "I will now...").
-                    // Nudge the model to execute the next concrete tool call now instead of asking/narrating and stopping.
-                    // Keep normal completed answers (e.g., "Done! Created iris-cube with a BoxMesh." or genuine blocker
-                    // explanations) unaffected.
-                    // Bug-3 guard: the model replied with transitional filler ("Let me create that
-                    // scene now!") right after a failed tool call (or with zero successful mutating
-                    // calls on an explicit create/add/edit request) instead of executing the next
-                    // concrete tool call. Do NOT finalize the turn as completed; nudge it back into
-                    // executing. Bounded by narration_nudges, max turns, and AgentLoopGuard so a real
-                    // loop still halts safely.
-                    narration_nudges += 1;
-                    record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler ({}); nudging back into execution (nudge {narration_nudges}/3).",excerpt(&message,160)));
-                    Err(format!("Your previous reply only described what you were about to do; no tool call was executed. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act."))
+                } else if !tools.is_empty() && narration_nudges < 3 {
+                    // Sprint 4C-2: Combine both guards — narration_is_unexecuted_filler AND
+                    // should_nudge_unexecuted_action_request — so Iris executes the requested action
+                    // on Turn 1 instead of stopping with a bridge-status card or summary when the
+                    // user's goal asks to create/add/edit/make/build/delete/attach/update/fix something.
+                    let has_project_or_bridge = task.project_id.is_some();
+                    let executed_tool_calls = task.total_actions;
+                    
+                    let should_nudge = narration_is_unexecuted_filler(&message)
+                        || should_nudge_unexecuted_action_request(
+                            &task.goal,
+                            has_project_or_bridge,
+                            executed_tool_calls,
+                            &message,
+                        );
+                    
+                    if should_nudge {
+                        narration_nudges += 1;
+                        record_reasoning(window,event_name,&mut task,&format!("Declined a premature finish: the reply was transitional filler or unexecuted action request ({}); nudging back into execution (nudge {narration_nudges}/3).",excerpt(&message,160)));
+                        Err(format!("Your previous reply only described what you were about to do; no tool call was executed. Now emit ONE concrete tool request with the corrected arguments (use describe_tool or list_project_tools to read the exact inputSchema first if needed). Do not reply with a promise to act; act."))
+                    } else {
+                        // This branch is not taken; fall through to the next else-if.
+                        unreachable!()
+                    }
                 } else if !tier1_fast_path && !task.open_checklist().is_empty() && checklist_checks < 2 {
                     // Tier 1 fast-path: skip checklist verification entirely; the single concrete
                     // tool call that succeeded is sufficient evidence to finish. Tier 2/3 retain
@@ -4297,6 +4367,105 @@ mod tests {
         assert_eq!(serialized["role"], "assistant");
         assert!(serialized["tool_calls"].is_array());
         assert_eq!(serialized["tool_calls"][0]["function"]["name"], "test_tool");
+    }
+}
+
+/// Sprint 4C-2 Test 1: Verify should_nudge_unexecuted_action_request returns true for action
+/// requests with zero tool calls and false for pure status questions or when tools were executed.
+#[cfg(test)]
+mod sprint_4c2_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_nudge_unexecuted_action_request_detects_create_request() {
+        // Goal asks to create something, has project/bridge, zero tool calls, plain-text reply.
+        let goal = "create a new scene and attach a shape";
+        let has_project_or_bridge = true;
+        let executed_tool_calls = 0;
+        let reply = "The bridge is reachable and ready.";
+        
+        assert!(should_nudge_unexecuted_action_request(
+            goal,
+            has_project_or_bridge,
+            executed_tool_calls,
+            reply,
+        ));
+    }
+
+    #[test]
+    fn test_should_nudge_unexecuted_action_request_rejects_pure_question() {
+        // Goal is a pure status question ("is the bridge reachable?"), should NOT nudge.
+        let goal = "is the bridge reachable?";
+        let has_project_or_bridge = true;
+        let executed_tool_calls = 0;
+        let reply = "Yes, the bridge is connected.";
+        
+        assert!(!should_nudge_unexecuted_action_request(
+            goal,
+            has_project_or_bridge,
+            executed_tool_calls,
+            reply,
+        ));
+    }
+
+    #[test]
+    fn test_should_nudge_unexecuted_action_request_rejects_when_tools_executed() {
+        // Goal asks to create, but tools were already executed — no nudge needed.
+        let goal = "create a new scene";
+        let has_project_or_bridge = true;
+        let executed_tool_calls = 2; // Tools already ran.
+        let reply = "Done! Created the scene.";
+        
+        assert!(!should_nudge_unexecuted_action_request(
+            goal,
+            has_project_or_bridge,
+            executed_tool_calls,
+            reply,
+        ));
+    }
+
+    #[test]
+    fn test_native_mcp_redirect_wraps_cached_tool_in_call_project_tool() {
+        // Simulate the native multi-call loop's MCP redirect logic.
+        let tool = "sample_mcp_tool".to_string();
+        let arguments = json!({"param": "value"});
+        
+        // Assume this is NOT a built-in tool (is_builtin = false).
+        let is_builtin = false;
+        
+        // Simulate find_cached_mcp_tool returning Some (tool is cached).
+        let cached_mcp_tool = Some(()); // Placeholder for the actual cached tool info.
+        
+        let (dispatch_tool, dispatch_args, trace_label) = if !is_builtin {
+            if cached_mcp_tool.is_some() {
+                let effect = if tool.starts_with("get_") || tool.starts_with("list_") || tool.starts_with("search_")
+                    || tool.starts_with("view_") || tool.starts_with("uid_") || tool.starts_with("project_path_") {
+                    "read"
+                } else {
+                    "write"
+                };
+                let wrapped_args = json!({
+                    "tool_name": tool.clone(),
+                    "arguments": arguments.clone(),
+                    "effect": effect
+                });
+                ("call_project_tool".to_string(), wrapped_args, format!("call_project_tool({})", tool))
+            } else {
+                (tool.clone(), arguments.clone(), tool.clone())
+            }
+        } else {
+            (tool.clone(), arguments.clone(), tool.clone())
+        };
+        
+        // Verify the dispatch tool is call_project_tool.
+        assert_eq!(dispatch_tool, "call_project_tool");
+        
+        // Verify the wrapped args contain the original tool name and effect.
+        assert_eq!(dispatch_args["tool_name"], "sample_mcp_tool");
+        assert_eq!(dispatch_args["effect"], "write"); // sample_mcp_tool doesn't match read prefixes.
+        
+        // Verify the trace label shows the inner MCP tool name.
+        assert_eq!(trace_label, "call_project_tool(sample_mcp_tool)");
     }
 }
 

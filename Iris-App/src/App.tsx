@@ -11796,11 +11796,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {showChatBridgeControls && (
               <div ref={chatBridgeRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <button
-                  className={`setup-btn${chatBridgePanelOpen ? " primary" : ""}`}
+                  className={`setup-btn${chatBridgePanelOpen ? " primary" : ""}${isProjectBridgeConnected(activeProject) ? " bridge-connected" : ""}`}
                   onClick={() => setChatBridgePanelOpen((v) => !v)}
                   disabled={menuLocked}
+                  title={isProjectBridgeConnected(activeProject)
+                    ? `Bridge connected${activeProject?.mcpIds?.length ? ` (${activeProject.mcpIds.length} MCP)` : ""}${activeProject?.sshIds?.length ? ` (${activeProject.sshIds.length} SSH)` : ""}`
+                    : "No bridges connected"}
                 >
-                  Bridge Servers
+                  Bridge Servers{isProjectBridgeConnected(activeProject) && activeProject?.mcpIds?.length ? ` · ${activeProject.mcpIds.length}` : ""}
                 </button>
                 {chatBridgePanelOpen && (
                   <div style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 320, maxWidth: 460, maxHeight: 420, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8, background: "var(--app-panel-bg)", display: "flex", flexDirection: "column", gap: 6, boxShadow: "0 6px 18px rgba(0,0,0,0.35)", zIndex: 280 }}>

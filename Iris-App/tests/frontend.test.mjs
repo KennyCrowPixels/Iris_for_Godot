@@ -229,3 +229,19 @@ test("permission mode helper highlights Autopilot only when autoApproveEnabled i
   assert.equal(permissionModeIsActive({ mode: "always_ask", autoApproveEnabled: false }, "always_ask"), true);
   assert.equal(permissionModeIsActive({ mode: "balanced", autoApproveEnabled: true }, "always_ask"), false);
 });
+
+test("bridge-connected CSS rule uses var(--app-accent) and color-mix for theme universality", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Verify the bridge-connected class exists and uses color-mix with var(--app-accent).
+  assert.ok(cssSource.includes(".setup-btn.bridge-connected"), "bridge-connected class must exist in App.css");
+  assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent)"), "bridge-connected must use color-mix with var(--app-accent)");
+  assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent) 55%, var(--app-border))"), "border must mix accent 55% with border");
+});
+
+test("bridge-connected indicator renders emerald dot via ::before pseudo-element", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Verify the ::before pseudo-element exists for the connected state dot.
+  assert.ok(cssSource.includes(".setup-btn.bridge-connected::before"), "bridge-connected::before must exist");
+  assert.ok(cssSource.includes("background: #22c55e"), "dot must use emerald color #22c55e");
+  assert.ok(cssSource.includes("box-shadow: 0 0 6px rgba(34, 197, 94, 0.6)"), "dot must have subtle glow");
+});
