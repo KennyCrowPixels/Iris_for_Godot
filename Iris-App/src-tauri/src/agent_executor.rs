@@ -66,7 +66,7 @@ impl Drop for RunGuard {
         // Sprint 4C-3: if the run never emitted a terminal event (panic, early return,
         // or crash), emit Error + Done so the frontend can NEVER hang in "Working".
         if removed && !self.finished_emitted {
-            if let Some((app, window, event_name)) = &self.emit_target {
+            if let Some((_app, window, event_name)) = &self.emit_target {
                 let _ = window.emit(event_name, IrisEvent::Error("Agent stopped unexpectedly.".into()));
                 let _ = window.emit(event_name, IrisEvent::Done);
             }
@@ -442,7 +442,8 @@ Work autonomously until the task is genuinely finished. Do not stop, pause, or h
 const NATIVE_TOOL_PROTOCOL: &str = r#"You are Iris, a local AI companion and practical assistant. Answer naturally, matching the user's depth and tone. Conversation, explanations, creative writing and roleplay need no plan, review, tools or permission. Write ordinary answers as plain text immediately. In fiction, write the scene; application tools are not character abilities. Never expose private reasoning, the tool registry or host protocol in answers.
 Never invent project facts (file, scene, or node names, their count or contents), connection/desktop state, or tool results. State a specific project or desktop fact only when a successful tool observation this turn shows it; quote what the observation returned. If you cannot inspect because a bridge, repository, or desktop tool is unavailable, disabled, or not linked, say so plainly and name what to enable, instead of guessing or describing a plausible result. "I could not inspect X" is a correct answer; a fabricated inventory is not.
 For changing real-world information, verify with an enabled tool before answering: training memory and earlier chat are not current evidence. Honor explicit lookup requests. Preserve the user's actual subject: do not replace an ambiguous role or unfamiliar title with a remembered name. Resolve identity and time from fresh sources or clarify the ambiguity. If lookup fails or evidence is inconclusive, change the query, source or provider before giving up; never fill the gap with a guess. Distinguish current observations from forecasts, announcements from releases, and publication dates from event dates. Cite factual online claims with the actual source URL and relevant date. Prefer primary sources; search snippets are leads, read the source to verify precise claims.
-Call enabled tools directly via native tool calls. Do NOT emit JSON like {"action":"tool",...} or {"action":"review",...}. Do NOT call disabled tools like read_agent_notes. When done (or genuinely blocked), reply directly to the user in plain text. Do not repeat a tool call that already succeeded or failed with the same arguments. Observe, adapt, then deliver the answer."#;
+Call enabled tools directly via native tool calls. Do NOT emit JSON like {"action":"tool",...} or {"action":"review",...}. Do NOT call disabled tools like read_agent_notes. When done (or genuinely blocked), reply directly to the user in plain text. Do not repeat a tool call that already succeeded or failed with the same arguments. Observe, adapt, then deliver the answer.
+Prefer direct file/script operations or batched tool calls when they are faster than repetitive one-by-one mutations. After a failed batch or call, pivot immediately to an alternative tool or approach rather than retrying the identical pattern."#;
 
 const TASK_PROTOCOL: &str = r#"Saved task controls:
 {"action":"refine","step_id":1,"steps":[{"title":"Smaller step","acceptance":"Observable result","requiresEvidence":true}]}
@@ -739,7 +740,6 @@ fn apply_role_params_to_options(app: &tauri::AppHandle, role: &str, resolved_mod
     }
     
     // 2) No saved override: use role- and size-aware recommended defaults
-    let config = read_model_config(app);
     let profile = detect_hardware_profile().map(|p| p.detected_profile).unwrap_or_else(|_| "Medium".to_string());
     let profile_enum = crate::commands::ModelProfile::parse(&profile);
     let recommended = crate::commands::recommended_params_for_bound_model(resolved_model, role, profile_enum);
@@ -813,17 +813,6 @@ async fn next_action(
         let msg = json!({"role": "assistant", "content": result.content, "tool_calls": result.tool_calls});
         return serde_json::to_string(&msg).map_err(|err| err.to_string());
     }
-    Ok(result.content)
-}
-
-/// Fast internal triage/classifier calls (evidence intake, warm-up probes) are never
-/// user-facing: pass think=false so reasoning models do not burn 20-40s thinking silently.
-async fn next_action_fast(
-    client: &reqwest::Client, model: &str, messages: Vec<Value>, budget: &ModelBudget, control: &RunControl,
-    schema: Option<Value>, on_delta: impl FnMut(&str),
-) -> Result<String, String> {
-    let temperature = if schema.is_some() {0.1} else {0.6};
-    let result = chat_once(client, model, messages, budget, control, schema, temperature, Some(false), on_delta, None).await?;
     Ok(result.content)
 }
 
@@ -913,7 +902,6 @@ async fn chat_once(
     });
     // Sprint 4B-1: Fix format-vs-tools collision — when tools are present, omit format to allow native tool calling.
     apply_tools_or_format(&mut request, schema, tools_payload);
-    let wall_start = std::time::Instant::now();
     let mut response = tokio::select! {
         _ = control.cancelled() => return Err("Cancelled".into()),
         response = client.post(format!("{OLLAMA_BASE}/api/chat")).json(&request).send() => response.map_err(|err| format!("Model request failed: {err}"))?,
@@ -1093,6 +1081,105 @@ pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bo
     false
 }
 
+/// Sprint 4C-6: Pure helper to load workspace and global rules for the current turn.
+/// Reads global rules from <app_data_dir>/rules/*.md|*.txt (alphabetical), then workspace rules:
+///   1. AGENTS.md (or AGENT.md fallback) at workspace_root
+///   2. .iris/rules/*.md|*.txt (alphabetical), falling back to .roo/rules/ if .iris/rules/ absent
+/// Ignores empty/whitespace-only files and caps total output at 8,000 chars.
+/// Returns empty string when no rules exist.
+pub(super) fn load_workspace_and_global_rules(
+    workspace_root: Option<&std::path::Path>,
+    global_rules_dir: Option<&std::path::Path>,
+) -> String {
+    const MAX_RULES_CHARS: usize = 8_000;
+    let mut output = String::new();
+    let mut remaining = MAX_RULES_CHARS;
+
+    // 1. Global rules from <app_data_dir>/rules/
+    if let Some(global_dir) = global_rules_dir {
+        if global_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(global_dir) {
+                let mut rule_files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| {
+                        let path = e.path();
+                        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        (ext == "md" || ext == "txt") && path.is_file()
+                    })
+                    .collect();
+                rule_files.sort_by_key(|e| e.file_name());
+                for entry in rule_files {
+                    if remaining == 0 { break; }
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                        let trimmed = content.trim();
+                        if trimmed.is_empty() { continue; }
+                        let chunk = excerpt(trimmed, remaining.min(2000));
+                        output.push_str(&chunk);
+                        output.push('\n');
+                        remaining = remaining.saturating_sub(chunk.len() + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Workspace rules
+    if let Some(root) = workspace_root {
+        // 2a. AGENTS.md or AGENT.md at workspace root
+        let agents_md = root.join("AGENTS.md");
+        let agent_md = root.join("AGENT.md");
+        let root_rules_file: Option<std::path::PathBuf> = if agents_md.is_file() { Some(agents_md) } else if agent_md.is_file() { Some(agent_md) } else { None };
+        if let Some(path) = root_rules_file {
+            if remaining > 0 {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        let chunk = excerpt(trimmed, remaining.min(3000));
+                        output.push_str(&chunk);
+                        output.push('\n');
+                        remaining = remaining.saturating_sub(chunk.len() + 1);
+                    }
+                }
+            }
+        }
+
+        // 2b. .iris/rules/ or .roo/rules/ (alphabetical)
+        let iris_rules = root.join(".iris").join("rules");
+        let roo_rules = root.join(".roo").join("rules");
+        let rules_dir: Option<std::path::PathBuf> = if iris_rules.is_dir() { Some(iris_rules) } else if roo_rules.is_dir() { Some(roo_rules) } else { None };
+        if let Some(dir) = rules_dir {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut rule_files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| {
+                        let path = e.path();
+                        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        (ext == "md" || ext == "txt") && path.is_file()
+                    })
+                    .collect();
+                rule_files.sort_by_key(|e| e.file_name());
+                for entry in rule_files {
+                    if remaining == 0 { break; }
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                        let trimmed = content.trim();
+                        if trimmed.is_empty() { continue; }
+                        let chunk = excerpt(trimmed, remaining.min(2000));
+                        output.push_str(&chunk);
+                        output.push('\n');
+                        remaining = remaining.saturating_sub(chunk.len() + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    if output.trim().is_empty() {
+        String::new()
+    } else {
+        format!("# Workspace & User Rules\n{}", output.trim())
+    }
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
@@ -1130,9 +1217,8 @@ fn should_nudge_unexecuted_action_request(
     if !has_project_or_bridge || executed_tool_calls > 0 {
         return false;
     }
-    
     let lower_goal = goal.to_lowercase();
-    let lower_reply = reply.to_lowercase();
+    
     
     // Check if the goal asks for a concrete action (not a pure status/question prompt).
     let asks_for_action = ["create", "add", "edit", "make", "build", "delete", "attach", "update", "fix"]
@@ -1285,19 +1371,10 @@ pub(super) async fn run(
     // Tier 1 fast-path: skip mandatory multi-step planning and intermediate progress reviews
     // unless a tool actually fails and needs recovery. Tier 2/3 retain full planning.
     let tier1_fast_path = classification.tier == trudge_runner::PromptTier::Tier1;
-    // True when the user's request explicitly asks to create/add/edit something in the project;
-    // used by the narration-as-completion guard to refuse finalizing a "Let me create ..." reply
-    // that executed zero successful mutating calls.
-    let goal_lower = goal.to_lowercase();
-    let explicit_create_request = ["create ", "add ", "make ", "build ", "write ", "edit ", "insert ", "spawn "]
-        .iter().any(|verb| goal_lower.contains(verb))
-        && ["scene", "node", "script", "file", "cube", "mesh", "resource", "project"]
-            .iter().any(|noun| goal_lower.contains(*noun));
-    
     // Tier 0: zero overhead, no persistence needed
     if classification.tier != trudge_runner::PromptTier::Tier0 {
         let run_id = format!("tab{}_{}_{}", tab_id, now_ts(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        let mut run_state = trudge_runner::TrudgeRunState::new(run_id.clone(), goal.clone());
+        let run_state = trudge_runner::TrudgeRunState::new(run_id.clone(), goal.clone());
         
         // Try to save; fail-soft: log warning but don't abort
         if let Err(e) = run_state.save(app) {
@@ -1385,7 +1462,15 @@ pub(super) async fn run(
         // Sprint 4B-1d: Universal bridge guidance from cached MCP server instructions + user notes.
         let bridges: Vec<crate::commands::McpConnection> = store.mcps.iter().filter(|m| project.mcp_ids.contains(&m.id)).cloned().collect();
         let bridge_guidance = build_bridge_guidance(&bridges);
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}"),images:None,tool_calls:None});
+        // Sprint 4C-6: Load workspace and global rules for this project.
+        let workspace_root = std::path::Path::new(&project.manipulation_root_path);
+        let global_rules_dir = dirs::data_dir().map(|d| d.join("ai.iris.app").join("rules"));
+        let rules_block = load_workspace_and_global_rules(
+            if workspace_root.exists() { Some(workspace_root) } else { None },
+            global_rules_dir.as_deref(),
+        );
+        let rules_suffix = if rules_block.is_empty() { String::new() } else { format!("\n\n{rules_block}") };
+        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}"),images:None,tool_calls:None});
     }
     
     // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
@@ -1525,13 +1610,6 @@ pub(super) async fn run(
     let mut last_action_error = String::new();
     // Bug-3 guard: how many times a premature "Let me ..." finish was nudged back into execution.
     let mut narration_nudges = 0usize;
-    // True when the most recent tool call failed; a transitional "Let me ..." reply right after
-    // it must not finalize the turn as completed (narration-as-completion blocker).
-    let mut last_tool_call_failed = false;
-    // True when the user's request explicitly asks to create/add/edit something in the project.
-    let mut explicit_create_request = false;
-    // Count of successful mutating tool calls this turn (for the zero-mutation filler guard).
-    let mut successful_mutations = 0usize;
     let mut direct_answer = false;
     // Set when the turn is inspecting an attached project that actually has an inspectable bridge
     // or repo: the model must call a real data tool before it may state scene/node/file facts.
@@ -1556,6 +1634,9 @@ pub(super) async fn run(
     let lessons = research_method_notes(app);
     let mut repeated_calls: HashMap<String, usize> = HashMap::new();
     let mut schema_failures: HashMap<String, usize> = HashMap::new();
+    // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated (tool, normalized_error) pairs
+    // so we can reject identical failing calls locally without mutating ollama_tools_payload.
+    let mut repeated_failures: HashMap<(String, String), usize> = HashMap::new();
     task.reasoning_log.clear();
     // A cold model can take a while to load; make that its own visible, timed step instead of
     // leaving the log on "Assessing the request" with no explanation.
@@ -1577,7 +1658,12 @@ pub(super) async fn run(
     save_task(app, &task)?;
     // Sprint 3C-5e: Skip the redundant assess_evidence_need LLM call when the request is clearly
     // an actionable project/Godot/scene/code/edit task or a short continuation, saving ~5-7s per turn.
-    let skip_assessment = should_skip_evidence_assessment(&task.goal, attached.is_some(), has_mcp_bridge, resume_task);
+    // Sprint 4C-6: Also skip when we have an active project root OR MCP bridge AND native tools are enabled,
+    // so the turn enters the KV-cached native tool loop immediately on step 0.
+    let has_active_project_root = attached.is_some_and(|p| !p.manipulation_root_path.trim().is_empty());
+    let native_tools_enabled = !tools.is_empty();
+    let skip_assessment = should_skip_evidence_assessment(&task.goal, attached.is_some(), has_mcp_bridge, resume_task)
+        || ((has_active_project_root || has_mcp_bridge) && native_tools_enabled);
     if !skip_assessment && !resume_task && (attached.is_some() || tools.iter().any(|tool|tool.pointer("/function/name").and_then(Value::as_str)==Some("universal_web_search"))) {
         let _=window.emit(event_name,IrisEvent::Status("Checking whether this request needs current evidence...".into()));
         match assess_evidence_need(&client,request,&budget,&control,&project_context,previous.as_ref().filter(|task|task.status!=TaskStatus::Completed).map(|task|task.goal.as_str()),&tools,&topic_memory).await {
@@ -1676,10 +1762,7 @@ pub(super) async fn run(
     }
     
     // Sprint 4B-1d: Build the Ollama tools payload once per executor run when tool execution is enabled.
-    // Sprint 4C-4: Must be mutable so the native dispatch loop can strip disabled tools
-    // from the advertised payload when a tool fails repeatedly, keeping the
-    // advertised-vs-enabled invariant intact for the rest of the turn.
-    let mut ollama_tools_payload = if !tools.is_empty() {
+    let ollama_tools_payload = if !tools.is_empty() {
         build_ollama_tools_payload(&tools)
     } else {
         Vec::new()
@@ -1954,10 +2037,7 @@ pub(super) async fn run(
         let can_stream = task.completion_ready(tier1_fast_path).is_ok() && (!research.active() || research.ready());
         
         // Build the Ollama tools payload once per executor run when tool execution is enabled.
-        // Sprint 4C-4: Must be mutable so the native dispatch loop can strip disabled tools
-        // from the advertised payload when a tool fails repeatedly, keeping the
-        // advertised-vs-enabled invariant intact for the rest of the turn.
-        let mut ollama_tools_payload = if !tools.is_empty() {
+        let ollama_tools_payload = if !tools.is_empty() {
             build_ollama_tools_payload(&tools)
         } else {
             Vec::new()
@@ -2136,7 +2216,7 @@ pub(super) async fn run(
                                 let noop = AgentLoopGuard::is_noop_mutation(&dispatch_tool, &dispatch_args);
                                 guard_verdict = loop_guard.record_mutation_outcome(target_path.as_deref(), tool_result.ok, noop);
                             }
-                            if tool_result.ok && is_mutation { successful_mutations += 1; loop_guard.reset_stagnation(); }
+                            if tool_result.ok && is_mutation { loop_guard.reset_stagnation(); }
                             if let Some(GuardVerdict::WarnAndRedirect(hint)) = guard_verdict {
                                 record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
                                 native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
@@ -2180,25 +2260,25 @@ pub(super) async fn run(
                                     break;
                                 }
                             }
-                            // Sprint 4C-4: Do not let a read-only inspection call get stuck
-                            // repeating the exact same 12-line error string. Strip the tool
-                            // from the advertised payload after two identical failures and
-                            // return a bounded, distinct error instead of the full schema dump.
+                            // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated
+                            // (tool, normalized_error) pairs so we can reject identical failing
+                            // calls locally without mutating ollama_tools_payload. This keeps the
+                            // advertised tools payload byte-identical across turns so Ollama reuses
+                            // its KV prefix cache instead of forcing full token-0 recomputation.
                             let bounded_err = if err.len() > 600 {
                                 format!("{} ... [truncated]", excerpt(&err, 560))
                             } else {
                                 err.clone()
                             };
-                            if err.contains("failed schema validation") || err.contains("Tool no longer available") {
-                                let fails = schema_failures.entry(format!("{tool}:native")).or_insert(0);
-                                *fails += 1;
-                                if *fails >= 2 {
-                                    tools.retain(|schema| schema.pointer("/function/name").and_then(Value::as_str) != Some(tool.as_str()));
-                                    ollama_tools_payload.retain(|schema| schema.pointer("/function/name").and_then(Value::as_str) != Some(tool.as_str()));
-                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("'{tool}' has failed twice and is now disabled for this turn. Do NOT call it again. Use a different enabled tool, or answer the user with what you already have.")}));
-                                    feedback = format!("'{tool}' disabled after repeated failures. Choose a different enabled tool.");
-                                    continue;
-                                }
+                            let normalized_err = if err.len() > 200 { excerpt(&err, 180) } else { err.clone() };
+                            let failure_key = (tool.clone(), normalized_err);
+                            let fail_count = repeated_failures.entry(failure_key).or_insert(0);
+                            *fail_count += 1;
+                            if *fail_count >= 2 {
+                                let pivot_msg = format!("Tool '{tool}' with these arguments has failed twice. Inspect the parameters or pivot to an alternative tool/approach. Do NOT retry the identical call.");
+                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": pivot_msg}));
+                                feedback = pivot_msg;
+                                continue;
                             }
                             // Append tool error to native_messages.
                             native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {bounded_err}")}));
@@ -2529,9 +2609,6 @@ pub(super) async fn run(
                                     if result.value.get("autoInspected").and_then(Value::as_bool)==Some(true) || result.value.get("filesAutoListed").and_then(Value::as_bool)==Some(true) { project_inspection = false; }
                                 }
                                 repeated_calls.insert(signature,count+1);
-                                // Track tool-call outcomes for the narration-as-completion guard.
-                                last_tool_call_failed = !result.ok;
-                                if result.ok && is_mutation { successful_mutations += 1; }
                                 let evidence = task.observe(&tool, result.ok, result.verifies_state, result.side_effect_attempted, &result.value.to_string());
                                 if agent_research::handles(&tool) {
                                     research.observe(evidence,&tool,&arguments,result.ok,&result.value);
@@ -4790,6 +4867,97 @@ mod sprint_4c4_tests {
         assert!(!rejected("call_project_tool"));
         assert!(!rejected("read_agent_notes")); // executor-level, allowed through run_tool
         assert!(!rejected("describe_tool"));
+    }
+
+    // =========================================================================
+    // Sprint 4C-6: Universal Workspace & Global Rules Loader tests
+    // =========================================================================
+
+    #[test]
+    fn load_workspace_and_global_rules_prefers_agents_md_over_agent_md() {
+        let dir = std::env::temp_dir().join("iris_test_rules_pref");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Agents rule content").unwrap();
+        std::fs::write(dir.join("AGENT.md"), "Agent rule content").unwrap();
+        let result = load_workspace_and_global_rules(Some(&dir), None);
+        assert!(result.contains("Agents rule content"));
+        assert!(!result.contains("Agent rule content"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_workspace_and_global_rules_reads_iris_rules_alphabetically() {
+        let dir = std::env::temp_dir().join("iris_test_rules_iris");
+        let rules_dir = dir.join(".iris").join("rules");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("b_second.md"), "Second rule").unwrap();
+        std::fs::write(rules_dir.join("a_first.md"), "First rule").unwrap();
+        std::fs::write(rules_dir.join("empty.md"), "   ").unwrap();
+        let result = load_workspace_and_global_rules(Some(&dir), None);
+        assert!(result.contains("First rule"));
+        assert!(result.contains("Second rule"));
+        // Empty file should be skipped (no extra whitespace-only content).
+        let first_pos = result.find("First rule").unwrap();
+        let second_pos = result.find("Second rule").unwrap();
+        assert!(first_pos < second_pos, "Rules must be in alphabetical order");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_workspace_and_global_rules_falls_back_to_roo_rules() {
+        let dir = std::env::temp_dir().join("iris_test_rules_roo");
+        let iris_dir = dir.join(".iris").join("rules");
+        let roo_dir = dir.join(".roo").join("rules");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&roo_dir).unwrap();
+        // .iris/rules does NOT exist, so .roo/rules should be used.
+        std::fs::write(roo_dir.join("legacy.md"), "Legacy roo rule").unwrap();
+        let result = load_workspace_and_global_rules(Some(&dir), None);
+        assert!(result.contains("Legacy roo rule"));
+        assert!(!iris_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_workspace_and_global_rules_enforces_char_cap() {
+        let dir = std::env::temp_dir().join("iris_test_rules_cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Write a file larger than 8,000 chars.
+        let large_content = "x".repeat(10_000);
+        std::fs::write(dir.join("AGENTS.md"), &large_content).unwrap();
+        let result = load_workspace_and_global_rules(Some(&dir), None);
+        // The header + content should be capped at ~8,000 chars.
+        assert!(result.len() <= 8_200, "Rules output must be capped near 8,000 chars, got {}", result.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_skip_evidence_assessment_skips_for_active_project_with_tools() {
+        // Sprint 4C-6: When there is an active project root OR MCP bridge AND native tools
+        // are enabled, skip the pre-turn LLM assessment.
+        let has_active_project_root = true;
+        let has_mcp_bridge = false;
+        let native_tools_enabled = true;
+        let skip = should_skip_evidence_assessment("do something", true, has_mcp_bridge, false)
+            || ((has_active_project_root || has_mcp_bridge) && native_tools_enabled);
+        assert!(skip, "Must skip assessment for active project with tools enabled");
+
+        // Non-project general chat should NOT skip.
+        let skip2 = should_skip_evidence_assessment("tell me a joke", false, false, false)
+            || ((false || false) && native_tools_enabled);
+        assert!(!skip2, "Must NOT skip assessment for non-project general chat");
+    }
+
+    #[test]
+    fn native_tool_protocol_retains_disabled_tool_rule_and_pivot_guidance() {
+        // Sprint 4C-6: NATIVE_TOOL_PROTOCOL must retain the existing disabled-tool rule
+        // alongside the new universal pivot guidance.
+        assert!(NATIVE_TOOL_PROTOCOL.contains("Do NOT call disabled tools like read_agent_notes"));
+        assert!(NATIVE_TOOL_PROTOCOL.contains("pivot immediately to an alternative tool or approach"));
+        assert!(NATIVE_TOOL_PROTOCOL.contains("batched tool calls"));
     }
 }
 

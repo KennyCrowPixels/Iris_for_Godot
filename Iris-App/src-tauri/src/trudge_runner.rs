@@ -26,6 +26,7 @@ pub enum PromptTier {
 }
 
 impl PromptTier {
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             PromptTier::Tier0 => "tier0",
@@ -49,8 +50,6 @@ pub struct TierClassification {
 pub fn classify_prompt(prompt: &str) -> TierClassification {
     let lower = prompt.to_lowercase();
     let mut estimated_steps = 0;
-    let mut confidence = 0.5;
-    let mut rationale = String::new();
 
     // Check for explicit step counts
     if let Some(idx) = lower.find("step") {
@@ -135,19 +134,15 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     };
 
     // Adjust confidence based on clarity
-    if has_complex && (has_multi_step || has_multiple_deliverables) {
-        confidence = 0.85;
-        rationale = "Complex multi-step task detected".to_string();
+    let (confidence, rationale) = if has_complex && (has_multi_step || has_multiple_deliverables) {
+        (0.85, "Complex multi-step task detected".to_string())
     } else if has_single_tool && !has_multi_step && !has_multiple_deliverables {
-        confidence = 0.9;
-        rationale = "Single tool operation detected".to_string();
+        (0.9, "Single tool operation detected".to_string())
     } else if estimated_steps == 0 {
-        confidence = 0.95;
-        rationale = "Direct conversation, no planning needed".to_string();
+        (0.95, "Direct conversation, no planning needed".to_string())
     } else {
-        confidence = 0.7;
-        rationale = "Moderate complexity, standard execution".to_string();
-    }
+        (0.7, "Moderate complexity, standard execution".to_string())
+    };
 
     TierClassification {
         tier,

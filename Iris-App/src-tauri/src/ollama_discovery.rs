@@ -315,8 +315,6 @@ fn normalize_base_url(raw: &str) -> String {
 /// Returns a status string on success or a clear error message.
 #[tauri::command]
 pub async fn restart_ollama_server(app: tauri::AppHandle) -> Result<String, String> {
-    use tauri::Manager;
-
     let base = crate::commands::ollama_base_url(&app);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(2))

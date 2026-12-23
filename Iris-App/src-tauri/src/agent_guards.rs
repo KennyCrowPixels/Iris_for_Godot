@@ -88,6 +88,7 @@ impl ToolCallRecord {
     }
 
     /// Build a post-execution record with the real outcome recorded.
+    #[allow(dead_code)]
     pub fn post_execution(tool: &str, args_fingerprint: &str, target_path: Option<&str>, is_mutation: bool, succeeded: bool) -> Self {
         Self {
             tool: tool.to_string(),

@@ -570,7 +570,8 @@ fn paged_text(text: &str, offset: usize, limit: usize) -> Value {
 
 /// Parse and roll standard RPG dice notation (NdS, optional khK/klK, optional +/-M modifier).
 /// Returns individual rolls, kept rolls, modifier, and totals.
-fn roll_dice_tool(expression: &str, count: usize, label: Option<String>) -> Result<Value, String> {
+/// `count` is intentionally unused: the dice count is parsed from `expression` itself.
+fn roll_dice_tool(expression: &str, _count: usize, label: Option<String>) -> Result<Value, String> {
     // Parse expression: NdS[khK|klK][+M|-M]
     let expr = expression.trim();
     if expr.is_empty() {
@@ -850,10 +851,6 @@ pub(super) async fn execute(
         "project_connections" => {
             let (project,store) = project_for_task(app,task)?;
             let folder_set = !project.manipulation_root_path.trim().is_empty();
-            // When a project folder is set and ranked first (or no explicit order), do not probe the
-            // MCP bridge: reading files directly is more reliable and avoids launching the editor's
-            // debug instance on every call.
-            let folder_first = folder_set && (project.connection_priority.is_empty() || project.connection_priority.first().map(String::as_str) == Some("project"));
             let mut mcps = Vec::new();
             let mut any_reachable = false;
             let mut compact_signatures: Vec<String> = Vec::new();

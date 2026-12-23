@@ -301,6 +301,7 @@ fn run_checks_with_cwd(
 /// Run verification gates inside a worktree for the given profile
 /// (`"rust"` | `"frontend"` | `"all"`). Each check runs with a PATH that
 /// includes `/opt/homebrew/bin` and `$HOME/.cargo/bin`.
+#[allow(dead_code)]
 pub fn run_worktree_gates(
     worktree_path: &Path,
     checks: &[(&str, &str, &[&str])],
