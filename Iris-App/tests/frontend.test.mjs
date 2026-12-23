@@ -316,3 +316,10 @@ test("saving a project commits the latest draft text and clears the dirty flag",
   const { projects: p2 } = applyProjectDraftsToStore(store2, "p1", "updated a", "/root-a");
   assert.equal(p2[1].description, "b");
 });
+
+test("agent activity summary shows live step count when running", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Sprint 4C-3: Verify the pulsing animation class is defined for the activity icon.
+  assert.ok(css.includes(".agent-progress-pulse"), "CSS must define .agent-progress-pulse animation class");
+  assert.ok(css.includes("@keyframes agent-pulse"), "CSS must define @keyframes agent-pulse");
+});

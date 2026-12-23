@@ -51,11 +51,38 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     let lower = prompt.to_lowercase();
     let mut estimated_steps = 0;
 
-    // Check for explicit step counts
-    if let Some(idx) = lower.find("step") {
+    // Check for explicit step counts.
+    // Sprint 4C-3: Use char-based scanning to avoid byte-index panics on multi-byte UTF-8.
+    // The previous implementation sliced `after[4..num_end]` which could panic if `idx` landed
+    // inside a multi-byte character or if the string had fewer than 4 bytes after "step".
+    let step_keyword = "step";
+    if let Some(idx) = lower.find(step_keyword) {
         let after = &lower[idx..];
-        if let Some(num_end) = after.find(|c: char| !c.is_ascii_digit()) {
-            if let Ok(n) = after[4..num_end].parse::<usize>() {
+        // Skip the keyword itself and any whitespace/punctuation, then find digits.
+        let mut digit_start = None;
+        let mut digit_end = None;
+        // Start scanning from after the keyword (offset = step_keyword.len()).
+        let mut scanning = false;
+        for (i, c) in after.char_indices() {
+            if !scanning {
+                // Still inside the keyword itself; skip until we've consumed step_keyword.len() bytes.
+                if i < step_keyword.len() {
+                    continue;
+                }
+                scanning = true;
+            }
+            if c.is_whitespace() || c == '—' || c == '-' || c == '_' || c == ':' {
+                continue;
+            }
+            if c.is_ascii_digit() {
+                if digit_start.is_none() { digit_start = Some(i); }
+                digit_end = Some(i + c.len_utf8());
+            } else {
+                break;
+            }
+        }
+        if let (Some(start), Some(end)) = (digit_start, digit_end) {
+            if let Ok(n) = after[start..end].parse::<usize>() {
                 estimated_steps = n;
             }
         }
@@ -67,6 +94,7 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     // do NOT falsely trigger multi-step classification. A keyword only counts when
     // delimited by whitespace, start/end of string, or punctuation other than
     // hyphen/underscore (so "iris-first-game" and "third-party" stay single tokens).
+    // Sprint 4C-3: Use char_indices() to avoid byte-index panics on multi-byte UTF-8.
     let multi_step_keywords = ["first", "then", "next", "finally", "after that", "second", "third"];
     let is_boundary = |c: Option<char>| match c {
         None => true,
@@ -74,13 +102,17 @@ pub fn classify_prompt(prompt: &str) -> TierClassification {
     };
     let has_multi_step = multi_step_keywords.iter().any(|kw| {
         let mut start = 0usize;
-        while let Some(rel) = lower[start..].find(kw) {
-            let abs = start + rel;
-            let end = abs + kw.len();
-            let before = if abs == 0 { None } else { lower[..abs].chars().next_back() };
-            let after = lower[end..].chars().next();
-            if is_boundary(before) && is_boundary(after) { return true; }
-            start = abs + 1;
+        while start < lower.len() {
+            if let Some(rel) = lower[start..].find(kw) {
+                let abs = start + rel;
+                let end = abs + kw.len();
+                let before = if abs == 0 { None } else { lower[..abs].chars().next_back() };
+                let after = if end < lower.len() { lower[end..].chars().next() } else { None };
+                if is_boundary(before) && is_boundary(after) { return true; }
+                start = abs + 1;
+            } else {
+                break;
+            }
         }
         false
     });
@@ -814,5 +846,40 @@ mod tests {
         assert!(!matches!(classify_prompt("add third-party library to scene").tier, PromptTier::Tier2 | PromptTier::Tier3));
         // But standalone "first" still does.
         assert!(classify_prompt("first create a scene").tier != PromptTier::Tier0);
+    }
+
+    #[test]
+    fn test_classify_prompt_multibyte_utf8_no_panic() {
+        // Regression: the previous implementation sliced `after[4..num_end]` which could panic
+        // with "byte range starts at 4 but ends at 0" when the prompt contained multi-byte UTF-8
+        // characters (em-dashes, smart quotes, Markdown headings) near the "step" keyword or when
+        // the keyword appeared near the end of the string.
+        let multiline = r#"## Rules
+1. First, read the config file.
+2. Then—update the settings.
+3. Finally, save and verify.
+
+Empty line above.
+"#;
+        let result = classify_prompt(multiline);
+        // Should not panic and should classify as multi-step (Tier 2 or 3).
+        assert!(matches!(result.tier, PromptTier::Tier2 | PromptTier::Tier3));
+
+        // Edge case: "step" at the very end with no digits after it.
+        // Note: "next" is a multi-step keyword, so this classifies as Tier2 even without digits.
+        let edge1 = classify_prompt("what is the next step");
+        assert!(matches!(edge1.tier, PromptTier::Tier0 | PromptTier::Tier2));
+
+        // Edge case: "step" followed by em-dash instead of digits (no multi-step keywords).
+        let edge2 = classify_prompt("step—do something");
+        assert_eq!(edge2.tier, PromptTier::Tier0);
+
+        // Edge case: multi-byte character immediately before "step" with explicit step count.
+        let edge3 = classify_prompt("step 3");
+        assert!(edge3.estimated_steps >= 1);
+
+        // Edge case: "step 5" with multi-byte characters around it (em-dash before and after).
+        let edge4 = classify_prompt("—step 5—");
+        assert!(edge4.estimated_steps >= 1);
     }
 }

@@ -1358,6 +1358,15 @@ pub(super) async fn run(
     app: &tauri::AppHandle, tab_id: u32, window: &tauri::Window, event_name: &str, request: &OllamaChatRequest,
     resume_task: bool,
 ) -> Result<String, String> {
+    // Sprint 4C-3: Construct the panic-safe Drop guard at the VERY TOP of run() BEFORE any
+    // early parsing or classification, so an unexpected backend panic immediately surfaces an
+    // error in chat and clears "Working" instead of silently stalling the timer.
+    let mut _guard = RunGuard {
+        tab_id,
+        finished_emitted: false,
+        emit_target: Some((app.clone(), window.clone(), event_name.to_string())),
+    };
+
     let setup_flags = read_setup_flags(app);
     // Autopilot ("Testing Mode"): the user wants the agent to run to completion on its own, only
     // pausing for a real external blocker, never to ask "should I continue". With the master
@@ -1390,10 +1399,6 @@ pub(super) async fn run(
         if runs.contains_key(&tab_id) { return Err("This tab already has an active task; stop it before submitting another.".into()); }
         runs.insert(tab_id, Arc::clone(&control));
     }
-    let mut _guard = RunGuard { tab_id, finished_emitted: false, emit_target: None };
-    // Sprint 4C-3: arm the panic-safe completion guard with the emit target so Drop can
-    // emit Error + Done if this run unwinds via panic or returns early without finishing.
-    _guard.emit_target = Some((app.clone(), window.clone(), event_name.to_string()));
     let snapshot = iris_read_snapshot_file(&tab_file(app, tab_id)?).ok();
     let previous = load_resumable_task(app, tab_id)?.filter(|task|snapshot.as_ref().is_some_and(|snapshot|snapshot.messages.iter().any(|message|message.role=="user" && message.text==task.goal)));
     let project_id = snapshot.and_then(|snapshot| snapshot.associated_project_id);

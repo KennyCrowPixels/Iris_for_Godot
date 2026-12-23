@@ -15510,11 +15510,15 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           const elapsed = Math.max(0, Math.floor((runtimeNow - (agentStartedAtByTab[activeTab] || runtimeNow)) / 1000));
           const task = autonomousTasks.find((item) => autonomousRuntimeById[item.id]?.linkedTabId === activeTab);
           const activity = (workLogByTab[activeTab] || []).slice(-8);
+          // Sprint 4C-3: Live step visibility — show the current thinking step or latest activity entry prominently.
+          const liveStep = running ? (thinkingStep || activity[activity.length - 1]?.text || "Starting turn...") : null;
+          const showActivity = running || activity.length > 0;
           return <div className="agent-status-area">
           <div className={`agent-progress-strip${resumable ? " paused" : ""}`}>
-            <Activity size={15} aria-hidden="true" />
+            <Activity size={15} aria-hidden="true" className={running ? "agent-progress-pulse" : ""} />
             <span className="agent-progress-status" role="status" aria-live="polite">{status}</span>
-            <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{running ? agentStatusByTab[activeTab] || "Preparing" : progress?.currentStep || progress?.model || directBindings?.organizerModel || modelConfig.organizerModel || "Local agent"}</span>
+            {running && liveStep && <span className="agent-progress-step" title={liveStep}>{liveStep}</span>}
+            {!running && <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{progress?.currentStep || progress?.model || directBindings?.organizerModel || modelConfig.organizerModel || "Local agent"}</span>}
             {running && <span className="agent-progress-count">{elapsed}s</span>}
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
@@ -15570,9 +15574,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             ) : null}
             </>}
           </div>
-          {!!activity.length && (() => {
+          {showActivity && (() => {
             const durations = workLogDurations(activity);
-            return <details className="agent-activity"><summary>Reasoning log</summary><ol>{activity.map((entry, index) => {
+            const stepCount = activity.length;
+            const summaryText = running ? `Reasoning log (${stepCount > 0 ? `${stepCount} step${stepCount === 1 ? "" : "s"}` : "starting..."})` : "Reasoning log";
+            return <details className="agent-activity"><summary>{summaryText}</summary><ol>{activity.map((entry, index) => {
               const current = running && index === activity.length - 1;
               const took = current ? `${formatStepDuration(Math.max(0, runtimeNow - entry.ts))}…` : formatStepDuration(durations[index]);
               return <li key={`${entry.ts}_${index}`}>{entry.text}{took && <span className="agent-step-duration" title={current ? "Time on this step so far" : "Time this step took"}>{took}</span>}</li>;

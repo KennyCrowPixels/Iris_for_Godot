@@ -1959,6 +1959,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .setup-btn:disabled { opacity: 0.45; cursor: default; }
 .setup-btn.saving { opacity: 0.6; cursor: progress; }
 .agent-progress-strip > svg { color: var(--app-accent); flex-shrink: 0; }
+.agent-progress-strip > svg.agent-progress-pulse { animation: agent-pulse 1.5s ease-in-out infinite; }
+@keyframes agent-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 .agent-progress-status { text-transform: capitalize; color: var(--app-accent); font-weight: 650; }
 .agent-progress-strip.paused { background: rgba(var(--app-accent-rgb), 0.1); border-top-color: var(--app-accent); }
 .agent-task-control { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 38px; flex-shrink: 0; padding: 7px 12px; border: 1px solid var(--app-accent); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 12px; font-weight: 650; }
