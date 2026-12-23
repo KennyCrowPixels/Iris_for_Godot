@@ -2,7 +2,7 @@ use super::*;
 use crate::agent_runtime::{excerpt, AgentAction, AgentTask, ModelBudget, StepStatus, TaskStatus};
 use crate::trudge_runner;
 use crate::sidecars::active_fast_helper_model;
-use crate::agent_guards::{AgentLoopGuard, GuardVerdict, ToolCallRecord};
+use crate::agent_guards::{is_mutation_tool_call, AgentLoopGuard, GuardVerdict, ToolCallRecord};
 use crate::ollama_tools::{build_ollama_tools_payload, parse_ollama_tool_calls, is_tools_unsupported_error};
 use serde_json::json;
 use tokio::sync::{oneshot, Notify, Semaphore};
@@ -2045,17 +2045,13 @@ pub(super) async fn run(
                     // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
                     let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
-                    // Sprint 4B-3: git_worktree_sandbox create/cleanup are mutations; inspect_diff/run_gates are read/verify-only.
-                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository")
-                        || (tool == "git_worktree_sandbox" && matches!(arguments.get("action").and_then(Value::as_str), Some("create" | "cleanup")));
-                    let record = ToolCallRecord {
-                        tool: tool.clone(),
-                        args_fingerprint,
-                        target_path,
-                        is_mutation,
-                        succeeded: false,
-                        diff_signature: None,
-                    };
+                    // Sprint 4C-5: classify read vs mutation from tool name + arguments.
+                    // project_files(read/list/search) and call_project_tool(effect:"read")
+                    // are NOT mutations; only mutating actions count.
+                    let is_mutation = is_mutation_tool_call(&tool, &arguments);
+                    // Sprint 4C-5: pre-execution record — outcome not yet known, so the
+                    // stagnation breaker will not count this call until it actually runs.
+                    let record = ToolCallRecord::pre_execution(&tool, &args_fingerprint, target_path.as_deref(), is_mutation);
                     
                     match loop_guard.evaluate(&record) {
                         GuardVerdict::Allow => {}
@@ -2131,6 +2127,28 @@ pub(super) async fn run(
                     
                     match result {
                         Ok(tool_result) => {
+                            // Sprint 4C-5: record the EXECUTED mutation's outcome on the guard.
+                            // Successful mutations reset stagnation; failed/no-op mutations are
+                            // recorded against the target path so genuine repeated failed edits
+                            // still warn (2x) and halt (3x) cleanly.
+                            let mut guard_verdict = None;
+                            if is_mutation {
+                                let noop = AgentLoopGuard::is_noop_mutation(&dispatch_tool, &dispatch_args);
+                                guard_verdict = loop_guard.record_mutation_outcome(target_path.as_deref(), tool_result.ok, noop);
+                            }
+                            if tool_result.ok && is_mutation { successful_mutations += 1; loop_guard.reset_stagnation(); }
+                            if let Some(GuardVerdict::WarnAndRedirect(hint)) = guard_verdict {
+                                record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
+                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                                feedback = hint;
+                                continue;
+                            }
+                            if let Some(GuardVerdict::TripBreaker(reason)) = guard_verdict {
+                                task.status = TaskStatus::Blocked;
+                                task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                                break;
+                            }
                             let evidence = task.observe(&dispatch_tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
                             save_observation(app, &task, evidence, &tool_result.value)?;
                             update_skill(app, &dispatch_tool, tool_result.ok, false)?;
@@ -2144,6 +2162,24 @@ pub(super) async fn run(
                             native_messages.push(json!({"role": "tool", "tool_name": tool, "content": result_text}));
                         }
                         Err(err) => {
+                            // Sprint 4C-5: a dispatch error on a mutation is a failed
+                            // executed mutation — record it ONCE so genuine repeated
+                            // failed edits still warn (2x) and halt (3x) cleanly.
+                            if is_mutation {
+                                let verdict = loop_guard.record_mutation_outcome(target_path.as_deref(), false, false);
+                                if let Some(GuardVerdict::WarnAndRedirect(hint)) = verdict {
+                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
+                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                                    feedback = hint;
+                                    continue;
+                                }
+                                if let Some(GuardVerdict::TripBreaker(reason)) = verdict {
+                                    task.status = TaskStatus::Blocked;
+                                    task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                                    break;
+                                }
+                            }
                             // Sprint 4C-4: Do not let a read-only inspection call get stuck
                             // repeating the exact same 12-line error string. Strip the tool
                             // from the advertised payload after two identical failures and
@@ -2424,17 +2460,13 @@ pub(super) async fn run(
                     // call that was actually executed (never re-evaluate the same call).
                     let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
-                    // Sprint 4B-3: git_worktree_sandbox create/cleanup are mutations; inspect_diff/run_gates are read/verify-only.
-                    let is_mutation = matches!(tool.as_str(), "project_files" | "ssh_action" | "call_project_tool" | "desktop_action" | "clone_repository")
-                        || (tool == "git_worktree_sandbox" && matches!(arguments.get("action").and_then(Value::as_str), Some("create" | "cleanup")));
-                    let record = ToolCallRecord {
-                        tool: tool.clone(),
-                        args_fingerprint,
-                        target_path,
-                        is_mutation,
-                        succeeded: false, // Will be updated after execution.
-                        diff_signature: None,
-                    };
+                    // Sprint 4C-5: classify read vs mutation from tool name + arguments.
+                    // project_files(read/list/search) and call_project_tool(effect:"read")
+                    // are NOT mutations; only mutating actions count.
+                    let is_mutation = is_mutation_tool_call(&tool, &arguments);
+                    // Sprint 4C-5: pre-execution record — outcome not yet known, so the
+                    // stagnation breaker will not count this call until it actually runs.
+                    let record = ToolCallRecord::pre_execution(&tool, &args_fingerprint, target_path.as_deref(), is_mutation);
                     let mut executed_record = Some(record);
                     // Evaluate the guard BEFORE executing (the single evaluation for this call).
                     match loop_guard.evaluate(executed_record.as_ref().expect("record not yet moved")) {
@@ -2541,10 +2573,38 @@ pub(super) async fn run(
                                 // very first call of a turn.
                                 if let Some(record) = executed_record.as_mut() {
                                     record.succeeded = result.ok;
+                                    record.outcome_known = true;
                                 }
-                                // If this was a successful mutation, reset stagnation.
-                                if result.ok && is_mutation {
-                                    loop_guard.reset_stagnation();
+                                // Sprint 4C-5: record the EXECUTED mutation's outcome on the
+                                // guard. Successful mutations reset stagnation; failed/no-op
+                                // mutations are recorded against the target path so genuine
+                                // repeated failed edits still warn (2x) and halt (3x) cleanly.
+                                if is_mutation {
+                                    let noop = AgentLoopGuard::is_noop_mutation(&tool, &arguments);
+                                    if let Some(verdict) = loop_guard.record_mutation_outcome(target_path.as_deref(), result.ok, noop) {
+                                        match verdict {
+                                            GuardVerdict::WarnAndRedirect(hint) => {
+                                                record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
+                                                feedback = hint;
+                                                continue;
+                                            }
+                                            GuardVerdict::TripBreaker(reason) => {
+                                                task.status = TaskStatus::Blocked;
+                                                task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
+                                                
+                                                // Trudge Runner: tighten milestone cadence on guard trip
+                                                if let Some(ref mut run_state) = trudge_run {
+                                                    run_state.milestone_state.tighten(&reason);
+                                                    if let Err(e) = run_state.save(app) {
+                                                        eprintln!("Warning: Failed to save tightened Trudge run state: {}", e);
+                                                    }
+                                                }
+                                                
+                                                break;
+                                            }
+                                            GuardVerdict::Allow => {}
+                                        }
+                                    }
                                 }
                                 
                                 // Sprint 4B-1c: Record exit gates for Tier 3 verification/check/test commands.

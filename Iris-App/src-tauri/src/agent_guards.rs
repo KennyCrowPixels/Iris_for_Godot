@@ -5,6 +5,40 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Sprint 4C-5: Classify whether a tool call mutates state, based ONLY on the tool name
+/// and its arguments. Pure function with zero app/Godot-specific logic.
+///
+/// - `project_files`: mutating only for write/replace/apply_diff/delete/move/mkdir/create;
+///   read/list/search (and any other read-only action) are NOT mutations.
+/// - `call_project_tool`: NOT a mutation when `effect == "read"`; a mutation when
+///   `effect == "write"` or any other mutating effect.
+/// - `git_worktree_sandbox`: mutating only for create/cleanup; inspect_diff/run_gates are
+///   read/verify-only.
+/// - `ssh_action` / `desktop_action` / `clone_repository`: always mutating.
+/// - All other tools: not a mutation.
+pub fn is_mutation_tool_call(tool: &str, args: &Value) -> bool {
+    match tool {
+        "project_files" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("write" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create")
+        ),
+        "call_project_tool" => {
+            match args.get("effect").and_then(Value::as_str) {
+                // Explicit read-only MCP calls are never mutations.
+                Some("read") => false,
+                // Missing effect defaults to mutating (conservative: write-side effects).
+                _ => true,
+            }
+        }
+        "git_worktree_sandbox" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("create" | "cleanup")
+        ),
+        "ssh_action" | "desktop_action" | "clone_repository" => true,
+        _ => false,
+    }
+}
+
 /// Verdict returned by [`AgentLoopGuard::evaluate`] after inspecting a tool-call record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardVerdict {
@@ -33,6 +67,38 @@ pub struct ToolCallRecord {
     pub succeeded: bool,
     /// Optional diff signature for mutations (e.g. hash of old_text/new_text).
     pub diff_signature: Option<String>,
+    /// Sprint 4C-5: True when this record reflects an ACTUAL executed outcome.
+    /// Pre-execution records leave this false so the stagnation breaker never
+    /// counts a mutation that has not run yet (false-positive trip fix).
+    pub outcome_known: bool,
+}
+
+impl ToolCallRecord {
+    /// Build a pre-execution record (outcome not yet known).
+    pub fn pre_execution(tool: &str, args_fingerprint: &str, target_path: Option<&str>, is_mutation: bool) -> Self {
+        Self {
+            tool: tool.to_string(),
+            args_fingerprint: args_fingerprint.to_string(),
+            target_path: target_path.map(String::from),
+            is_mutation,
+            succeeded: false,
+            diff_signature: None,
+            outcome_known: false,
+        }
+    }
+
+    /// Build a post-execution record with the real outcome recorded.
+    pub fn post_execution(tool: &str, args_fingerprint: &str, target_path: Option<&str>, is_mutation: bool, succeeded: bool) -> Self {
+        Self {
+            tool: tool.to_string(),
+            args_fingerprint: args_fingerprint.to_string(),
+            target_path: target_path.map(String::from),
+            is_mutation,
+            succeeded,
+            diff_signature: None,
+            outcome_known: true,
+        }
+    }
 }
 
 /// Internal state for the consecutive identical-call breaker.
@@ -101,9 +167,15 @@ impl AgentLoopGuard {
         }
 
         // 3. Stagnant-diff / no-op mutation breaker.
-        if record.is_mutation {
-            let stagnation_verdict = self.check_stagnation(record);
-            if let Some(verdict) = stagnation_verdict {
+        // Sprint 4C-5: only consult the stagnation breaker for records whose outcome is
+        // already KNOWN (post-execution records). A pre-execution record has
+        // succeeded == false merely because it has not run yet; counting it would trip
+        // "Stagnant mutations on '<file>' detected 3+ times" before an edit could run.
+        // Pre-execution evaluate() still catches exact-repeat and alternating cycles via
+        // the checkers above; genuine failed/no-op mutations are recorded post-execution
+        // via record_mutation_outcome().
+        if record.is_mutation && record.outcome_known {
+            if let Some(verdict) = self.check_stagnation(record) {
                 return verdict;
             }
         }
@@ -118,6 +190,41 @@ impl AgentLoopGuard {
     /// Call this after a distinct successful mutating edit on a new signature.
     pub fn reset_stagnation(&mut self) {
         self.stagnation.path_counts.clear();
+    }
+
+    /// Sprint 4C-5: Record the outcome of an EXECUTED mutation after the fact.
+    ///
+    /// Stagnation must only count mutations that actually ran and failed (or were no-ops).
+    /// The pre-execution [`evaluate`] call can never know the outcome, so it must not
+    /// increment stagnation counters itself (that produced false "Stagnant mutations on
+    /// '<file>' detected 3+ times" trips before an edit could even run). This method is
+    /// the single place where a failed or no-op executed mutation is recorded:
+    /// - `succeeded == false` or `noop == true` with a target path: increment that
+    ///   path's consecutive failure streak (2nd -> warn, 3rd -> trip on the NEXT
+    ///   pre-execution check).
+    /// - `succeeded == true`: clear the streak for that path.
+    ///
+    /// Returns `Some(verdict)` when the recorded outcome should immediately redirect or
+    /// halt the loop (2nd+ consecutive failure), otherwise `None`.
+    pub fn record_mutation_outcome(&mut self, target_path: Option<&str>, succeeded: bool, noop: bool) -> Option<GuardVerdict> {
+        let Some(path) = target_path else {
+            return None;
+        };
+        if succeeded && !noop {
+            self.stagnation.path_counts.remove(path);
+            return None;
+        }
+        let count = self.stagnation.path_counts.entry(path.to_string()).or_insert(0);
+        *count += 1;
+        match *count {
+            2 => Some(GuardVerdict::WarnAndRedirect(
+                format!("You have made 2 consecutive stagnant or failed mutations on '{}'. Re-read the target lines or change your approach.", path),
+            )),
+            3.. => Some(GuardVerdict::TripBreaker(
+                format!("Stagnant mutations on '{}' detected 3+ times. The loop has been stopped to prevent infinite repetition.", path),
+            )),
+            _ => None,
+        }
     }
 
     /// Check whether a tool call is a no-op mutation (identical search/replace or old/new payloads).
@@ -305,22 +412,8 @@ mod tests {
     #[test]
     fn test_varied_tool_calls_return_allow() {
         let mut guard = AgentLoopGuard::new();
-        let r1 = ToolCallRecord {
-            tool: "project_files".into(),
-            args_fingerprint: "read:file1".into(),
-            target_path: Some("file1.txt".into()),
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
-        let r2 = ToolCallRecord {
-            tool: "project_files".into(),
-            args_fingerprint: "read:file2".into(),
-            target_path: Some("file2.txt".into()),
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let r1 = ToolCallRecord::pre_execution("project_files", "read:file1", Some("file1.txt".into()), false);
+        let r2 = ToolCallRecord::pre_execution("project_files", "read:file2", Some("file2.txt".into()), false);
         assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
         assert_eq!(guard.evaluate(&r2), GuardVerdict::Allow);
     }
@@ -328,14 +421,7 @@ mod tests {
     #[test]
     fn test_consecutive_identical_calls_warn_then_trip() {
         let mut guard = AgentLoopGuard::new();
-        let r = ToolCallRecord {
-            tool: "project_files".into(),
-            args_fingerprint: "read:file1".into(),
-            target_path: Some("file1.txt".into()),
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let r = ToolCallRecord::pre_execution("project_files", "read:file1", Some("file1.txt".into()), false);
         assert_eq!(guard.evaluate(&r), GuardVerdict::Allow);
         match guard.evaluate(&r) {
             GuardVerdict::WarnAndRedirect(_) => {}
@@ -350,22 +436,8 @@ mod tests {
     #[test]
     fn test_alternating_2_step_cycle_warns_then_trips() {
         let mut guard = AgentLoopGuard::new();
-        let a = ToolCallRecord {
-            tool: "read".into(),
-            args_fingerprint: "a".into(),
-            target_path: None,
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
-        let b = ToolCallRecord {
-            tool: "search".into(),
-            args_fingerprint: "b".into(),
-            target_path: None,
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let a = ToolCallRecord::pre_execution("read", "a", None, false);
+        let b = ToolCallRecord::pre_execution("search", "b", None, false);
         // 1st full cycle: A -> B (allow)
         assert_eq!(guard.evaluate(&a), GuardVerdict::Allow);
         assert_eq!(guard.evaluate(&b), GuardVerdict::Allow);
@@ -403,22 +475,8 @@ mod tests {
     #[test]
     fn test_successful_different_call_resets_consecutive_counter() {
         let mut guard = AgentLoopGuard::new();
-        let r1 = ToolCallRecord {
-            tool: "project_files".into(),
-            args_fingerprint: "read:file1".into(),
-            target_path: Some("file1.txt".into()),
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
-        let r2 = ToolCallRecord {
-            tool: "project_files".into(),
-            args_fingerprint: "read:file2".into(),
-            target_path: Some("file2.txt".into()),
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let r1 = ToolCallRecord::pre_execution("project_files", "read:file1", Some("file1.txt".into()), false);
+        let r2 = ToolCallRecord::pre_execution("project_files", "read:file2", Some("file2.txt".into()), false);
         assert_eq!(guard.evaluate(&r1), GuardVerdict::Allow);
         match guard.evaluate(&r1) {
             GuardVerdict::WarnAndRedirect(_) => {}
@@ -439,25 +497,11 @@ mod tests {
     #[test]
     fn test_first_call_allowed_then_identical_repeat_warns_then_trips() {
         let mut guard = AgentLoopGuard::new();
-        let connections = ToolCallRecord {
-            tool: "project_connections".into(),
-            args_fingerprint: "{}".into(),
-            target_path: None,
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let connections = ToolCallRecord::pre_execution("project_connections", "{}", None, false);
         // 1st call to project_connections: Allow, no warning.
         assert_eq!(guard.evaluate(&connections), GuardVerdict::Allow);
         // A different tool after it: Allow (and it resets the consecutive counter).
-        let listing = ToolCallRecord {
-            tool: "list_project_tools".into(),
-            args_fingerprint: "{\"connection_id\":\"godot\"}".into(),
-            target_path: None,
-            is_mutation: false,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let listing = ToolCallRecord::pre_execution("list_project_tools", "{\"connection_id\":\"godot\"}", None, false);
         assert_eq!(guard.evaluate(&listing), GuardVerdict::Allow);
         // Back-to-back identical calls: 2nd identical -> WarnAndRedirect, 3rd -> TripBreaker.
         assert_eq!(guard.evaluate(&connections), GuardVerdict::Allow);
@@ -477,30 +521,104 @@ mod tests {
     #[test]
     fn test_schema_correction_with_different_args_is_not_penalized() {
         let mut guard = AgentLoopGuard::new();
-        let malformed = ToolCallRecord {
-            tool: "call_project_tool".into(),
-            args_fingerprint: "{\"tool_name\":\"create_scene\"}".into(),
-            target_path: None,
-            is_mutation: true,
-            succeeded: false,
-            diff_signature: None,
-        };
+        let malformed = ToolCallRecord::pre_execution("call_project_tool", "{\"tool_name\":\"create_scene\"}", None, true);
         // First (malformed) attempt: Allow (it is the first time this signature is seen).
         assert_eq!(guard.evaluate(&malformed), GuardVerdict::Allow);
         // Corrected attempt with valid arguments: a DIFFERENT signature, so Allow.
-        let corrected = ToolCallRecord {
-            tool: "call_project_tool".into(),
-            args_fingerprint: "{\"tool_name\":\"create_scene\",\"arguments\":{\"scene_path\":\"res://main.tscn\"}}".into(),
-            target_path: None,
-            is_mutation: true,
-            succeeded: true,
-            diff_signature: None,
-        };
+        let corrected = ToolCallRecord::pre_execution("call_project_tool", "{\"tool_name\":\"create_scene\",\"arguments\":{\"scene_path\":\"res://main.tscn\"}}", None, true);
         assert_eq!(guard.evaluate(&corrected), GuardVerdict::Allow);
         // Repeating the corrected call identically is what must warn.
         match guard.evaluate(&corrected) {
             GuardVerdict::WarnAndRedirect(_) => {}
             _ => panic!("Expected WarnAndRedirect on 2nd identical corrected call"),
+        }
+    }
+
+    /// Sprint 4C-5 test 1: is_mutation_tool_call classifies read-only vs mutating calls
+    /// purely from tool name + arguments (zero app-specific logic).
+    #[test]
+    fn test_is_mutation_tool_call_classification() {
+        // project_files read-only actions are NOT mutations.
+        for action in ["read", "list", "search"] {
+            assert!(
+                !is_mutation_tool_call("project_files", &json!({"action": action, "path": "foo.rs"})),
+                "project_files({action}) must not be a mutation"
+            );
+        }
+        // project_files mutating actions ARE mutations.
+        for action in ["write", "replace", "apply_diff", "delete", "move", "mkdir", "create"] {
+            assert!(
+                is_mutation_tool_call("project_files", &json!({"action": action, "path": "foo.rs"})),
+                "project_files({action}) must be a mutation"
+            );
+        }
+        // call_project_tool: effect decides.
+        assert!(!is_mutation_tool_call("call_project_tool", &json!({"tool_name": "get_node", "effect": "read"})));
+        assert!(is_mutation_tool_call("call_project_tool", &json!({"tool_name": "add_node", "effect": "write"})));
+        // git_worktree_sandbox: create/cleanup mutate; inspect_diff/run_gates do not.
+        assert!(!is_mutation_tool_call("git_worktree_sandbox", &json!({"action": "inspect_diff"})));
+        assert!(!is_mutation_tool_call("git_worktree_sandbox", &json!({"action": "run_gates"})));
+        assert!(is_mutation_tool_call("git_worktree_sandbox", &json!({"action": "create"})));
+        assert!(is_mutation_tool_call("git_worktree_sandbox", &json!({"action": "cleanup"})));
+        // Always-mutating tools.
+        assert!(is_mutation_tool_call("ssh_action", &json!({})));
+        assert!(is_mutation_tool_call("desktop_action", &json!({})));
+        assert!(is_mutation_tool_call("clone_repository", &json!({})));
+        // Unknown tools are not mutations.
+        assert!(!is_mutation_tool_call("universal_web_search", &json!({"query": "x"})));
+    }
+
+    /// Sprint 4C-5 test 2: a read-then-edit sequence on the same file must never warn or
+    /// trip stagnation. Reads are not mutations; a successful edit resets the streak.
+    #[test]
+    fn test_read_then_edit_sequence_never_trips_stagnation() {
+        let mut guard = AgentLoopGuard::new();
+        // 1. Read foo.rs (pre-execution record, then success recorded).
+        let read = ToolCallRecord::pre_execution("project_files", "read:foo.rs", Some("foo.rs".into()), false);
+        assert_eq!(guard.evaluate(&read), GuardVerdict::Allow);
+        assert_eq!(guard.record_mutation_outcome(Some("foo.rs"), true, false), None);
+        // 2. Replace foo.rs (real mutation, succeeds) — no warning, no trip.
+        let replace = ToolCallRecord::pre_execution("project_files", "replace:foo.rs:v1", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&replace), GuardVerdict::Allow);
+        assert_eq!(guard.record_mutation_outcome(Some("foo.rs"), true, false), None);
+        // 3. Write foo.rs after the real success — still Allow, no stagnation.
+        let write = ToolCallRecord::pre_execution("project_files", "write:foo.rs:v2", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&write), GuardVerdict::Allow);
+        assert_eq!(guard.record_mutation_outcome(Some("foo.rs"), true, false), None);
+        // A 4th edit after successes must also stay clean.
+        let edit4 = ToolCallRecord::pre_execution("project_files", "replace:foo.rs:v3", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&edit4), GuardVerdict::Allow);
+    }
+
+    /// Sprint 4C-5 test 3: genuine consecutive FAILED mutations still warn on the 2nd
+    /// and halt on the 3rd, now driven by post-execution outcome recording.
+    #[test]
+    fn test_genuine_failed_mutations_warn_then_trip() {
+        let mut guard = AgentLoopGuard::new();
+        // 1st failed mutation on foo.rs: recorded, no verdict yet.
+        let edit1 = ToolCallRecord::pre_execution("project_files", "replace:foo.rs:attempt1", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&edit1), GuardVerdict::Allow);
+        assert_eq!(guard.record_mutation_outcome(Some("foo.rs"), false, false), None);
+        // 2nd failed mutation: WarnAndRedirect.
+        let edit2 = ToolCallRecord::pre_execution("project_files", "replace:foo.rs:attempt2", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&edit2), GuardVerdict::Allow);
+        match guard.record_mutation_outcome(Some("foo.rs"), false, false) {
+            Some(GuardVerdict::WarnAndRedirect(_)) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd consecutive failed mutation"),
+        }
+        // 3rd failed mutation: TripBreaker.
+        let edit3 = ToolCallRecord::pre_execution("project_files", "replace:foo.rs:attempt3", Some("foo.rs".into()), true);
+        assert_eq!(guard.evaluate(&edit3), GuardVerdict::Allow);
+        match guard.record_mutation_outcome(Some("foo.rs"), false, false) {
+            Some(GuardVerdict::TripBreaker(_)) => {}
+            _ => panic!("Expected TripBreaker on 3rd consecutive failed mutation"),
+        }
+        // A no-op mutation also counts as a stagnant outcome.
+        let mut guard2 = AgentLoopGuard::new();
+        assert_eq!(guard2.record_mutation_outcome(Some("bar.rs"), true, true), None);
+        match guard2.record_mutation_outcome(Some("bar.rs"), true, true) {
+            Some(GuardVerdict::WarnAndRedirect(_)) => {}
+            _ => panic!("Expected WarnAndRedirect on 2nd no-op mutation"),
         }
     }
 }
