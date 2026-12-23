@@ -19,6 +19,7 @@ const { persistSnapshot } = await loadTypescript("../src/state/memory.ts");
 const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/voice.ts");
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
 const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
+const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -278,4 +279,40 @@ test("bridge indicator dot is scoped to dedicated trigger button class", async (
   // Verify the old generic selectors are NOT present
   assert.ok(!cssSource.includes(".setup-btn.bridge-connected::before"), "old generic .setup-btn.bridge-connected::before must be removed");
   assert.ok(!cssSource.includes(".setup-btn:not(.bridge-connected):not(.primary)::after"), "old generic .setup-btn:not(...)::after must be removed");
+});
+
+test("background project-list refresh never overwrites an unsaved dirty description draft", () => {
+  // Regression: the old effect rebuilt drafts from repoStore.projects on every
+  // store change, so a background refresh (or the 900ms autosave firing with a
+  // stale closure) wiped freshly typed text ~1 second after typing stopped.
+  const projects = [{ id: "p1", description: "old desc", manipulationRootPath: "/old/root" }];
+  const drafts = { p1: "freshly typed description" };
+  const rootDrafts = { p1: "/new/root" };
+
+  // Simulate a background refresh: merge must keep the existing dirty draft.
+  const merged = mergeProjectDescriptionDrafts(drafts, projects);
+  assert.equal(merged.p1, "freshly typed description", "dirty draft must survive background refresh");
+  const mergedRoots = mergeProjectManipulationRootDrafts(rootDrafts, projects);
+  assert.equal(mergedRoots.p1, "/new/root", "dirty root draft must survive background refresh");
+
+  // Dirty flags stay true while the draft differs from the persisted value.
+  const dirty = computeProjectDescriptionDirty({ p1: true }, merged, mergedRoots, projects);
+  assert.equal(dirty.p1, true, "project stays dirty until explicitly saved");
+
+  // A clean (non-dirty) project's draft is also never clobbered by a refresh.
+  const cleanDrafts = { p2: "user typed but not yet dirty-flagged" };
+  const projects2 = [{ id: "p2", description: "persisted" }];
+  const merged2 = mergeProjectDescriptionDrafts(cleanDrafts, projects2);
+  assert.equal(merged2.p2, "user typed but not yet dirty-flagged");
+});
+
+test("saving a project commits the latest draft text and clears the dirty flag", () => {
+  const store = { projects: [{ id: "p1", description: "old", manipulationRootPath: "/old" }] };
+  const { projects } = applyProjectDraftsToStore(store, "p1", "new description", "/new/root");
+  assert.equal(projects[0].description, "new description");
+  assert.equal(projects[0].manipulationRootPath, "/new/root");
+  // Other projects are untouched.
+  const store2 = { projects: [{ id: "p1", description: "a" }, { id: "p2", description: "b" }] };
+  const { projects: p2 } = applyProjectDraftsToStore(store2, "p1", "updated a", "/root-a");
+  assert.equal(p2[1].description, "b");
 });

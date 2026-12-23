@@ -12,6 +12,12 @@ import { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutc
 import { VoiceRecognizer, speak, cancelSpeech, isSpeechRecognitionSupported, isSpeechSynthesisSupported } from "./lib/voice";
 import { WhisperRecorder, WHISPER_SAMPLE_RATE, isMicCaptureSupported } from "./lib/whisperRecorder";
 import { normalizeChatFontScale } from "./lib/chatFontScale";
+import {
+  mergeProjectDescriptionDrafts,
+  mergeProjectManipulationRootDrafts,
+  computeProjectDescriptionDirty,
+  applyProjectDraftsToStore,
+} from "./lib/projectDrafts";
 import "@fontsource-variable/manrope";
 import "./App.css";
 import type { ChatMessage, Artifact } from "./types/models";
@@ -3373,6 +3379,15 @@ function App() {
   const [projectDescriptionDrafts, setProjectDescriptionDrafts] = useState<Record<string, string>>({});
   const [projectManipulationRootDrafts, setProjectManipulationRootDrafts] = useState<Record<string, string>>({});
   const [projectDescriptionDirty, setProjectDescriptionDirty] = useState<Record<string, boolean>>({});
+  // Ref mirrors so timers/callbacks always read the latest draft + dirty state.
+  const projectDescriptionDraftsRef = useRef<Record<string, string>>({});
+  const projectManipulationRootDraftsRef = useRef<Record<string, string>>({});
+  const projectDescriptionDirtyRef = useRef<Record<string, boolean>>({});
+  const repoStoreRef = useRef<RepoProjectStore>({ repos: [], mcps: [], sshs: [], projects: [], tools: [] });
+  projectDescriptionDraftsRef.current = projectDescriptionDrafts;
+  projectManipulationRootDraftsRef.current = projectManipulationRootDrafts;
+  projectDescriptionDirtyRef.current = projectDescriptionDirty;
+  repoStoreRef.current = repoStore;
   const [repoAssistantMessages, setRepoAssistantMessages] = useState<RepoAssistantMessage[]>([
     {
       role: "assistant",
@@ -5320,31 +5335,14 @@ function App() {
   }, [tabs]);
 
   useEffect(() => {
-    setProjectDescriptionDrafts((prev) => {
-      const next: Record<string, string> = {};
-      for (const p of repoStore.projects) {
-        next[p.id] = prev[p.id] ?? p.description ?? "";
-      }
-      return next;
-    });
-    setProjectManipulationRootDrafts((prev) => {
-      const next: Record<string, string> = {};
-      for (const p of repoStore.projects) {
-        next[p.id] = prev[p.id] ?? p.manipulationRootPath ?? "";
-      }
-      return next;
-    });
+    // Dirty-guard merge: never overwrite an existing draft (dirty or not) from a
+    // background store refresh; only seed drafts for newly added projects.
+    setProjectDescriptionDrafts((prev) => mergeProjectDescriptionDrafts(prev, repoStore.projects));
+    setProjectManipulationRootDrafts((prev) => mergeProjectManipulationRootDrafts(prev, repoStore.projects));
     setProjectDescriptionDirty((prev) => {
-      const next: Record<string, boolean> = {};
-      for (const p of repoStore.projects) {
-        const draft = projectDescriptionDrafts[p.id] ?? p.description ?? "";
-        const rootDraft = projectManipulationRootDrafts[p.id] ?? p.manipulationRootPath ?? "";
-        next[p.id] = !!prev[p.id] && (
-          draft.trim() !== (p.description ?? "").trim() ||
-          rootDraft.trim() !== (p.manipulationRootPath ?? "").trim()
-        );
-      }
-      return next;
+      const drafts = mergeProjectDescriptionDrafts(projectDescriptionDraftsRef.current, repoStore.projects);
+      const rootDrafts = mergeProjectManipulationRootDrafts(projectManipulationRootDraftsRef.current, repoStore.projects);
+      return computeProjectDescriptionDirty(prev, drafts, rootDrafts, repoStore.projects);
     });
     if (!repoAssistantTargetRepoId && repoStore.repos.length > 0) {
       setRepoAssistantTargetRepoId(repoStore.repos[0].id);
@@ -11037,13 +11035,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function saveProjectDescription(projectId: string) {
-    const draft = (projectDescriptionDrafts[projectId] ?? "").trim();
-    const manipulationRootPath = (projectManipulationRootDrafts[projectId] ?? "").trim();
-    const next: RepoProjectStore = {
-      ...repoStore,
-      projects: repoStore.projects.map((p) => (p.id === projectId ? { ...p, description: draft, manipulationRootPath } : p)),
-    };
+    // Read the LATEST drafts from refs — never from a stale render closure.
+    const draft = (projectDescriptionDraftsRef.current[projectId] ?? "").trim();
+    const manipulationRootPath = (projectManipulationRootDraftsRef.current[projectId] ?? "").trim();
+    const latestStore = repoStoreRef.current;
+    const { projects } = applyProjectDraftsToStore(latestStore, projectId, draft, manipulationRootPath);
+    const next: RepoProjectStore = { ...latestStore, projects };
     await persistRepoStore(next);
+    // Keep the exact saved text visible in the textarea and flip the button back to "Saved".
     setProjectDescriptionDrafts((prev) => ({ ...prev, [projectId]: draft }));
     setProjectManipulationRootDrafts((prev) => ({ ...prev, [projectId]: manipulationRootPath }));
     setProjectDescriptionDirty((prev) => ({ ...prev, [projectId]: false }));
@@ -11053,8 +11052,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     const existing = projectDraftSaveTimerRef.current[projectId];
     if (existing) clearTimeout(existing);
     projectDraftSaveTimerRef.current[projectId] = setTimeout(() => {
-      void saveProjectDescription(projectId);
       delete projectDraftSaveTimerRef.current[projectId];
+      // Only autosave when the field is currently dirty; a background refresh
+      // can never race the user's typing because drafts are ref-guarded.
+      if (projectDescriptionDirtyRef.current[projectId]) {
+        void saveProjectDescription(projectId);
+      }
     }, 900);
   }
 
@@ -13963,7 +13966,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           rows={3}
                           style={{ width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", padding: 8 }}
                         />
-                        <div style={{ marginTop: 8 }}>
+                        <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                           <button
                             className={`setup-btn${projectDescriptionDirty[project.id] ? " primary" : ""}`}
                             disabled={!projectDescriptionDirty[project.id]}
@@ -13973,6 +13976,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           >
                             {projectDescriptionDirty[project.id] ? "Save Project" : "Saved"}
                           </button>
+                          <span style={{ fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
+                            Toggles, repos & bridges save automatically.
+                          </span>
                         </div>
                       </div>
 
