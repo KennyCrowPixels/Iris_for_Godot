@@ -11856,7 +11856,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {showChatBridgeControls && (
               <div ref={chatBridgeRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <button
-                  className={`setup-btn${chatBridgePanelOpen ? " primary" : ""}${isProjectBridgeConnected(activeProject) ? " bridge-connected" : ""}`}
+                  className={`setup-btn chat-bridge-trigger-btn${chatBridgePanelOpen ? " primary" : ""}${isProjectBridgeConnected(activeProject) ? " bridge-connected" : ""}`}
                   onClick={() => setChatBridgePanelOpen((v) => !v)}
                   disabled={menuLocked}
                   title={isProjectBridgeConnected(activeProject)

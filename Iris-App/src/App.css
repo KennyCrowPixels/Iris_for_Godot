@@ -1874,7 +1874,11 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .inline-permission-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-progress-strip { display: flex; align-items: center; gap: 9px; padding: 5px 20px; min-height: 34px; background: transparent; color: var(--app-muted); font-size: 11px; flex-shrink: 0; }
 /* Sprint 4C-UI: Working strip + Reasoning log share one cohesive card, split by a subtle hairline. */
-.agent-status-area { flex-shrink: 0; margin: 8px 12px 10px; border: 1px solid var(--app-border); border-radius: 10px; background: var(--app-panel-bg); overflow: hidden; }
+/* overflow: visible ensures AutoApprovePopover is not clipped */
+.agent-status-area { flex-shrink: 0; margin: 8px 12px 10px; border: 1px solid var(--app-border); border-radius: 10px; background: var(--app-panel-bg); overflow: visible; }
+/* Ensure children don't cause overflow issues since we removed overflow: hidden */
+.agent-status-area > *:first-child { border-radius: 10px 10px 0 0; }
+.agent-status-area > *:last-child { border-radius: 0 0 10px 10px; }
 .runtime-notice { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; box-sizing: border-box; width: 100%; min-height: 34px; padding: 4px 20px; border-top: 1px solid var(--app-border); background: var(--app-panel-bg); color: var(--app-muted); font-size: 12px; }
 .runtime-notice > svg { color: var(--app-accent); flex-shrink: 0; }
 .runtime-notice > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -2443,13 +2447,14 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 /* ── Sprint 4C-2: Theme-Universal Connected Bridge Indicator ─────────────── */
 /* Semantic class applied to the Bridge Servers trigger button when 1+ bridges are connected.
    Uses color-mix with var(--app-accent) for universal theme compatibility (dark, light, custom). */
-.setup-btn.bridge-connected {
+/* Scoped strictly to the Bridge Servers trigger button to prevent leaking onto other setup-btn elements */
+.chat-bridge-trigger-btn.bridge-connected {
   background: color-mix(in srgb, var(--app-accent) 14%, transparent) !important;
   border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border)) !important;
   position: relative;
 }
 
-.setup-btn.bridge-connected::before {
+.chat-bridge-trigger-btn.bridge-connected::before {
   content: "";
   display: inline-block;
   width: 8px;
@@ -2462,7 +2467,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 }
 
 /* Muted/hollow dot when 0 connected (no bridge-connected class, but still show a subtle indicator) */
-.setup-btn:not(.bridge-connected):not(.primary)::after {
+.chat-bridge-trigger-btn:not(.bridge-connected):not(.primary)::after {
   content: "";
   display: inline-block;
   width: 6px;

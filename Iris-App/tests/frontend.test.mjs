@@ -232,16 +232,16 @@ test("permission mode helper highlights Autopilot only when autoApproveEnabled i
 
 test("bridge-connected CSS rule uses var(--app-accent) and color-mix for theme universality", async () => {
   const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
-  // Verify the bridge-connected class exists and uses color-mix with var(--app-accent).
-  assert.ok(cssSource.includes(".setup-btn.bridge-connected"), "bridge-connected class must exist in App.css");
+  // Sprint 4C-UI-Fix: bridge-connected is now scoped to .chat-bridge-trigger-btn
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected"), "bridge-connected class must exist in App.css");
   assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent)"), "bridge-connected must use color-mix with var(--app-accent)");
   assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent) 55%, var(--app-border))"), "border must mix accent 55% with border");
 });
 
 test("bridge-connected indicator renders emerald dot via ::before pseudo-element", async () => {
   const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
-  // Verify the ::before pseudo-element exists for the connected state dot.
-  assert.ok(cssSource.includes(".setup-btn.bridge-connected::before"), "bridge-connected::before must exist");
+  // Sprint 4C-UI-Fix: ::before is now scoped to .chat-bridge-trigger-btn
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected::before"), "bridge-connected::before must exist");
   assert.ok(cssSource.includes("background: #22c55e"), "dot must use emerald color #22c55e");
   assert.ok(cssSource.includes("box-shadow: 0 0 6px rgba(34, 197, 94, 0.6)"), "dot must have subtle glow");
 });
@@ -256,4 +256,26 @@ test("Stop/cancel path force-resets generation state when cancel_agent_turn retu
   assert.equal(reset.irisStatus, "idle");
   assert.equal(reset.thinkingStep, "");
   assert.equal(reset.activeRustRequest, null);
+});
+
+test("agent-status-area does not clip popovers with overflow hidden", async () => {
+  // Sprint 4C-UI-Fix: .agent-status-area must NOT set overflow: hidden so that
+  // AutoApprovePopover (positioned absolutely) can render outside the status bar.
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  const statusAreaMatch = cssSource.match(/\.agent-status-area\s*\{[^}]*\}/);
+  assert.ok(statusAreaMatch, ".agent-status-area rule must exist");
+  assert.ok(!statusAreaMatch[0].includes("overflow: hidden"), ".agent-status-area must NOT have overflow: hidden");
+});
+
+test("bridge indicator dot is scoped to dedicated trigger button class", async () => {
+  // Sprint 4C-UI-Fix: The ::before/::after pseudo-element selectors for the bridge
+  // connected/disconnected dots must be scoped to .chat-bridge-trigger-btn, NOT
+  // generic .setup-btn selectors which would leak onto other buttons in the panel.
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Verify the dot selectors use the dedicated class
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected::before"), "connected dot must be scoped to .chat-bridge-trigger-btn");
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn:not(.bridge-connected):not(.primary)::after"), "disconnected dot must be scoped to .chat-bridge-trigger-btn");
+  // Verify the old generic selectors are NOT present
+  assert.ok(!cssSource.includes(".setup-btn.bridge-connected::before"), "old generic .setup-btn.bridge-connected::before must be removed");
+  assert.ok(!cssSource.includes(".setup-btn:not(.bridge-connected):not(.primary)::after"), "old generic .setup-btn:not(...)::after must be removed");
 });
