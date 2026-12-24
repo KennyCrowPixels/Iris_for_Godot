@@ -182,11 +182,14 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     }
     // Always-available read-only tools (no approval, no plan, no gating).
     tools.push(schema("roll_dice", "Roll standard RPG dice notation (NdS, optional khK/klK keep highest/lowest, optional +/-M modifier). Returns individual rolls, kept rolls, modifier, and totals. Use for tabletop/simulation chats.", serde_json::json!({"expression":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"label":{"type":"string"}}), &["expression"]));
+    // Step 2.2: read-only model catalog lookup so Iris can advise on model
+    // choices (hardware + runtime aware) from the data-driven catalog.
+    tools.push(schema("model_catalog", "Read the data-driven model catalog: every recommended model with its required runtime (ollama/basalt-ada/basalt/strata), role, VRAM/RAM minimums, GPU arch, context, and launch flags. Use it to advise which model fits the user's hardware and installed runtimes. Read-only.", serde_json::json!({"query":{"type":"string"}}), &[]));
     tools
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice"|"model_catalog")
 }
 
 /// One entry of the live Rust tool catalog surfaced by the Tools Center.
@@ -214,6 +217,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_web_page",
     "roll_dice",
     "git_worktree_sandbox",
+    "model_catalog",
 ];
 
 /// Tools whose mutating actions require explicit user approval.
@@ -1139,6 +1143,37 @@ pub(super) async fn execute(
             let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
             let label = args.get("label").and_then(Value::as_str).map(str::to_string);
             blocking_call(move||roll_dice_tool(&expression,count,label)).await?
+        }
+        "model_catalog" => {
+            // Step 2.2: read-only catalog lookup for advising on model choices.
+            // Optional "query" filters entries by substring (id, display name,
+            // runtime, or notes); empty query returns the whole catalog.
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            let summary = crate::model_catalog::catalog_summary_for_agent()?;
+            let models = summary.get("models").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
+            let filtered = if query.is_empty() {
+                models
+            } else {
+                let mut hits = Vec::new();
+                if let Some(items) = models.as_array() {
+                    for item in items {
+                        let haystack = format!(
+                            "{} {} {} {}",
+                            item.get("id").and_then(Value::as_str).unwrap_or(""),
+                            item.get("displayName").and_then(Value::as_str).unwrap_or(""),
+                            item.get("runtime").and_then(Value::as_str).unwrap_or(""),
+                            item.get("notes").and_then(Value::as_str).unwrap_or(""),
+                        ).to_lowercase();
+                        if haystack.contains(&query) { hits.push(item.clone()); }
+                    }
+                }
+                Value::Array(hits)
+            };
+            serde_json::json!({
+                "version": summary.get("version"),
+                "models": filtered,
+                "howToUse": summary.get("howToUse"),
+            })
         }
         "ssh_action" => {
             let (project,store) = project_for_task(app,task)?;

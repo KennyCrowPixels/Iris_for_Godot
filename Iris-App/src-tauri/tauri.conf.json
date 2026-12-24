@@ -34,7 +34,8 @@
     "targets": "all",
     "resources": {
       "../model_files/": "model_files/",
-      "../core_prompts/UserPersonaPrompt.txt": "core_prompts/UserPersonaPrompt.txt"
+      "../core_prompts/UserPersonaPrompt.txt": "core_prompts/UserPersonaPrompt.txt",
+      "../src-tauri/resources/model_catalog.json": "model_catalog.json"
     },
     "macOS": {
       "minimumSystemVersion": "12.0"
