@@ -20,6 +20,7 @@ const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/v
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
 const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
 const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
+const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, settingsGroupForTab, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -202,9 +203,13 @@ test("light mode surfaces are theme-tinted off-white, never harsh pure white", (
 
 // --- Sprint 4C-UI: settings tab split, popover right-align, permission mode helper ---
 
-test("settings tab bar includes the new Permissions, Memory, and Identity tabs", async () => {
+test("settings child tabs include Permissions, Memory, and Identity across the new groups", async () => {
+  // Step 1.2: the flat 10-tab bar was split into Settings / Workspace / Runtimes
+  // groups; the child-tab lists now live in src/lib/navigation.ts.
+  const navigationSource = await readFile(new URL("../src/lib/navigation.ts", import.meta.url), "utf8");
+  assert.ok(navigationSource.includes('"General", "Identity", "Memory", "LLMs", "Permissions", "Network"'), "settings group must list its six child tabs");
+  assert.ok(navigationSource.includes('"Projects", "Repos", "Bridges", "Devices"'), "workspace group must list its four child tabs");
   const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(appSource.includes('"General", "Permissions", "Memory", "Identity", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"'), "subtab bar must list all 10 tabs");
   assert.ok(appSource.includes('settingsTab === "Permissions"'), "Permissions tab section must exist");
   assert.ok(appSource.includes('settingsTab === "Memory"'), "Memory tab section must exist");
   assert.ok(appSource.includes('settingsTab === "Identity"'), "Identity tab section must exist");
@@ -322,4 +327,84 @@ test("agent activity summary shows live step count when running", async () => {
   // Sprint 4C-3: Verify the pulsing animation class is defined for the activity icon.
   assert.ok(css.includes(".agent-progress-pulse"), "CSS must define .agent-progress-pulse animation class");
   assert.ok(css.includes("@keyframes agent-pulse"), "CSS must define @keyframes agent-pulse");
+});
+
+// --- Step 1.2: top-level navigation, empty-tab CTA, newest-first projects, code-block copy ---
+
+test("top-level navigation maps every settings child tab to its owning group", () => {
+  // Settings group owns its own six child tabs.
+  for (const tab of SETTINGS_CHILD_TABS) assert.equal(settingsGroupForTab(tab), "settings", `${tab} must map to settings`);
+  // Workspace group owns Projects/Repos/Bridges/Devices.
+  assert.deepEqual([...WORKSPACE_CHILD_TABS], ["Projects", "Repos", "Bridges", "Devices"]);
+  for (const tab of WORKSPACE_CHILD_TABS) assert.equal(settingsGroupForTab(tab), "workspace", `${tab} must map to workspace`);
+  // Runtimes is its own top-level group.
+  assert.equal(settingsGroupForTab("Runtimes"), "runtimes");
+  // No overlap between groups.
+  const overlap = SETTINGS_CHILD_TABS.filter((tab) => WORKSPACE_CHILD_TABS.includes(tab));
+  assert.deepEqual(overlap, []);
+});
+
+test("empty-tab CTA routes to Workspace -> Projects and the switcher renders all three groups", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The empty-state card CTA must open the Workspace group focused on Projects.
+  assert.ok(appSource.includes('onClick={() => openSettingsTabAt("Projects")}'), "empty-tab CTA must route to Projects");
+  assert.ok(appSource.includes('openSettingsTabAt("Projects")'), "Projects must be reachable via openSettingsTabAt");
+  // openSettingsTabAt derives the group from the tab key (workspace owns Projects).
+  assert.equal(settingsGroupForTab("Projects"), "workspace");
+  // The top-level switcher renders Settings / Workspace / Runtimes.
+  assert.ok(appSource.includes('["settings", "Settings"], ["workspace", "Workspace"], ["runtimes", "Runtimes"]'), "group switcher must list all three destinations");
+});
+
+test("new project creation prepends newest-first without mutating the store", () => {
+  const store = { projects: [{ id: "p1", name: "Project 1" }, { id: "p2", name: "Project 2" }] };
+  const fresh = { id: "p3", name: "Project 3" };
+  const next = prependProject(store, fresh);
+  assert.deepEqual(next.projects.map((p) => p.id), ["p3", "p1", "p2"], "newest project must be at index 0");
+  assert.equal(store.projects.length, 2, "original store must not be mutated");
+  assert.notEqual(next, store, "prependProject must return a new store object");
+});
+
+test("code-block copy helper writes raw text and flips the label for ~1.5s", async () => {
+  let written = "";
+  let resetDelay = -1;
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => { resetDelay = ms; fn(); return 0; };
+  // Node 21+ exposes navigator as a getter-only global; redefine it per case.
+  const setClipboard = (impl) => Object.defineProperty(globalThis, "navigator", {
+    value: { clipboard: impl }, configurable: true, writable: true,
+  });
+  try {
+    setClipboard({ writeText: async (text) => { written = text; } });
+    let copied = false;
+    const ok = await copyCodeBlockToClipboard("fn main() {}", () => { copied = true; }, () => { copied = false; });
+    assert.equal(ok, true);
+    assert.equal(written, "fn main() {}", "exact raw code text must be copied");
+    assert.equal(copied, false, "label must flip back after the reset delay");
+    assert.equal(resetDelay, 1500, "Copied! label must last ~1.5s");
+    // Empty text and clipboard failures never flip the label.
+    assert.equal(await copyCodeBlockToClipboard("", () => { copied = true; }, () => {}), false);
+    assert.equal(copied, false);
+    setClipboard({ writeText: async () => { throw new Error("denied"); } });
+    assert.equal(await copyCodeBlockToClipboard("code", () => { copied = true; }, () => {}), false);
+    assert.equal(copied, false, "failed copy must not flip the label");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+});
+
+test("code block markup uses a header bar with language label, Copy button, and scrolling pre", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Markup: wrapper > header (lang label + copy button) + pre body.
+  assert.ok(appSource.includes('className="code-block-wrapper"'), "wrapper container must exist");
+  assert.ok(appSource.includes('className="code-block-header"'), "slim top header bar must exist");
+  assert.ok(appSource.includes('className="code-block-lang"'), "language label must render in the header");
+  assert.ok(appSource.includes('className={`code-copy-btn${copied ? " copied" : ""}`}'), "Copy button must flip to copied state");
+  assert.ok(appSource.includes('{copied ? "Copied!" : "Copy"}'), "button label must flip to Copied!");
+  assert.ok(appSource.includes("language-([\\w+-]+)"), "pre renderer must extract the language from the code className");
+  // CSS: header styling + horizontal scrolling pre so the button never scrolls off.
+  assert.ok(/\.code-block-header\s*\{[^}]*display:\s*flex/.test(css), "header must be a flex bar");
+  assert.ok(/\.code-block-wrapper pre\s*\{[^}]*overflow-x:\s*auto/.test(css), "pre body must scroll horizontally");
+  assert.ok(/\.code-copy-btn\.copied\s*\{/.test(css), "copied state must be styled");
+  assert.ok(css.includes(".chat-root.light-theme .code-copy-btn"), "light theme must style the copy button");
 });

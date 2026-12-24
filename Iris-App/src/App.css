@@ -1310,13 +1310,147 @@ button {
 
 .settings-subtab-bar {
   display: flex;
-  gap: 28px;
+  gap: 12px;
   justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
   margin-top: 0;
   margin-bottom: 0;
   position: relative;
   top: -2px;
   padding-left: 0;
+}
+
+/* Top-level destination switcher (Settings / Workspace / Runtimes) */
+.settings-group-switch {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--app-border, #333);
+  border-radius: 9px;
+  background: var(--app-tab-bg, #202020);
+}
+
+.settings-group-tab {
+  background: none;
+  border: none;
+  color: #b8c3d4;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 5px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.settings-group-tab:hover {
+  color: #3a7afe;
+}
+
+.settings-group-tab.active {
+  background: #3a7afe;
+  color: #ffffff;
+}
+
+/* Empty no-tabs screen: New Tab hint + Open Workspace CTA */
+.empty-state-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: stretch;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.empty-state-bubble {
+  flex: 1 1 320px;
+}
+
+.empty-workspace-card {
+  flex: 1 1 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  border: 1px solid var(--app-border, #333);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--app-panel-bg, #1d1d1d);
+}
+
+.empty-workspace-title {
+  font-weight: 750;
+  font-size: 1rem;
+  color: var(--app-text, #e0e0e0);
+}
+
+.empty-workspace-subtitle {
+  font-size: 0.82rem;
+  opacity: 0.85;
+  color: var(--app-text, #b8c3d4);
+  margin-bottom: 4px;
+}
+
+/* Code block container (chat markdown renderer) — Step 1.2:
+   slim top header bar with language label + Copy button; the <pre> body
+   scrolls horizontally so the header never scrolls off-screen. */
+.code-block-wrapper {
+  margin: 8px 0;
+  border: 1px solid var(--app-border, #333);
+  border-radius: 8px;
+  background: var(--app-input-bg, #1c1c1c);
+  overflow: hidden;
+}
+
+.code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  border-bottom: 1px solid var(--app-border, #333);
+  background: var(--app-tab-bg, #242424);
+}
+
+.code-block-lang {
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--app-muted, #9a9a9a);
+  user-select: none;
+}
+
+.code-copy-btn {
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--app-border, #444);
+  background: var(--app-tab-bg, #2a2a2a);
+  color: var(--app-text, #d0d0d0);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.code-copy-btn:hover {
+  border-color: var(--app-accent, #3a7afe);
+  color: var(--app-accent, #3a7afe);
+}
+
+.code-copy-btn.copied {
+  color: #22c55e;
+  border-color: #22c55e;
+}
+
+.code-block-wrapper pre {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 12px 14px;
 }
 
 .settings-subtab {
@@ -1692,6 +1826,45 @@ button {
   color: #3a7afe;
   background: var(--app-tab-active-bg);
   border-color: #3a7afe #3a7afe var(--app-tab-active-bg) #3a7afe;
+}
+
+.chat-root.light-theme .settings-group-switch {
+  background: var(--app-tab-bg);
+  border-color: var(--app-border);
+}
+
+.chat-root.light-theme .settings-group-tab {
+  color: #425971;
+}
+
+.chat-root.light-theme .settings-group-tab.active {
+  background: #3a7afe;
+  color: #ffffff;
+}
+
+.chat-root.light-theme .empty-workspace-card {
+  background: var(--app-panel-bg);
+  border-color: var(--app-border);
+}
+
+.chat-root.light-theme .code-block-wrapper {
+  background: var(--app-input-bg);
+  border-color: var(--app-border);
+}
+
+.chat-root.light-theme .code-block-header {
+  background: var(--app-tab-bg);
+  border-bottom-color: var(--app-border);
+}
+
+.chat-root.light-theme .code-block-lang {
+  color: #425971;
+}
+
+.chat-root.light-theme .code-copy-btn {
+  background: var(--app-tab-bg);
+  border-color: var(--app-border);
+  color: #425971;
 }
 
 .chat-root.light-theme .chat-history::-webkit-scrollbar,

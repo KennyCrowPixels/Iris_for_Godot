@@ -46,6 +46,7 @@ import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
+import { RuntimesPanel } from "./components/RuntimesPanel";
 import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
@@ -53,6 +54,15 @@ import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
+import {
+  SETTINGS_CHILD_TABS,
+  WORKSPACE_CHILD_TABS,
+  settingsGroupForTab,
+  prependProject,
+  copyCodeBlockToClipboard,
+  type SettingsTabKey,
+  type SettingsGroup,
+} from "./lib/navigation";
 
 declare global {
   interface Window { __TAURI__?: any }
@@ -64,6 +74,48 @@ const DEBUG_MEMORY = false;
 const ENABLE_DEVELOPER_TOOLS = false;
 
 type ModelStatus = "checking" | "ready" | "loading" | "error";
+
+/**
+ * Step 1.2: wraps every fenced code block in the chat markdown renderer with a
+ * clean container: a slim top header bar showing the language label (when the
+ * fence had one, e.g. `rust`, `zsh`, `gdscript`) plus a one-click Copy button
+ * on the right. The <pre> body keeps horizontal scrolling so the header (and
+ * its Copy button) never scrolls off-screen on wide lines.
+ */
+function CodeBlockShell({ language, children }: { language?: string; children?: React.ReactNode }) {
+  const bodyRef = useRef<HTMLPreElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    // textContent of the <code> element is the exact raw source — the language
+    // label lives only in the header bar and is never included.
+    const text = bodyRef.current?.querySelector("code")?.textContent ?? "";
+    await copyCodeBlockToClipboard(
+      text,
+      () => setCopied(true),
+      () => setCopied(false),
+      1500,
+    );
+  }
+
+  return (
+    <div className="code-block-wrapper">
+      <div className="code-block-header">
+        <span className="code-block-lang">{language || "code"}</span>
+        <button
+          type="button"
+          className={`code-copy-btn${copied ? " copied" : ""}`}
+          title={copied ? "Copied to clipboard" : "Copy code block"}
+          aria-label={copied ? "Copied to clipboard" : "Copy code block"}
+          onClick={(e) => { e.stopPropagation(); void handleCopy(); }}
+        >
+          {copied ? "Copied!" : "Copy"}
+        </button>
+      </div>
+      <pre ref={bodyRef}>{children}</pre>
+    </div>
+  );
+}
 type WorkLogEntry = {
   ts: number;
   text: string;
@@ -794,6 +846,10 @@ function buildConversationMessages(
   
   return result;
 }
+
+// Top-level destination groups (Step 1.2) — SETTINGS_CHILD_TABS,
+// WORKSPACE_CHILD_TABS, SettingsTabKey, and settingsGroupForTab live in
+// ./lib/navigation so they are unit-testable outside the bundler.
 
 type Tab = {
   id: number;
@@ -9277,7 +9333,16 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     } catch {}
   }
 
-  const [settingsTab, setSettingsTab] = useState<"General" | "Permissions" | "Memory" | "Identity" | "Projects" | "Repos" | "Bridges" | "LLMs" | "Network" | "Server">("General");
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("General");
+  const [settingsGroup, setSettingsGroup] = useState<SettingsGroup>("settings");
+  const [lastCreatedProjectName, setLastCreatedProjectName] = useState<string | null>(null);
+
+  // Opens (or focuses) the settings tab and jumps to a specific child tab/group.
+  function openSettingsTabAt(key: SettingsTabKey) {
+    setSettingsGroup(settingsGroupForTab(key));
+    setSettingsTab(key);
+    handleSettings();
+  }
 
   // Load codebase index status when the Repos settings tab is open.
   useEffect(() => {
@@ -11604,8 +11669,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function openProjectsTabFromChat() {
-    handleSettings();
-    setSettingsTab("Projects");
+    openSettingsTabAt("Projects");
   }
 
   return (
@@ -11682,7 +11746,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               onClick={e => e.stopPropagation()}
               onMouseLeave={() => { setOpenMenu(null); setOpenSubmenu(null); }}
             >
-              <div className="dropdown-item" onClick={handleSettings} title="Open Iris settings: models, projects, bridges, appearance, and voice">Settings</div>
+              <div className="dropdown-item" onClick={() => { openSettingsTabAt("General"); setOpenMenu(null); }} title="Open Iris settings: appearance, identity, memory, LLMs, permissions, and network">Settings</div>
+              <div className="dropdown-item" onClick={() => { openSettingsTabAt("Projects"); setOpenMenu(null); }} title="Manage projects, reference repos, MCP bridges, and devices">Workspace</div>
+              <div className="dropdown-item" onClick={() => { openSettingsTabAt("Runtimes"); setOpenMenu(null); }} title="View detected local inference runtimes and sidecars">Runtimes</div>
               <div className="dropdown-item" onClick={handleToolsCenter} title="Browse and manage available tools, bridges, and integrations">Tools Center</div>
               <div className="dropdown-item" onClick={() => { handleAgentStats(); setOpenMenu(null); }} title="View agent activity metrics and per-turn runtime stats">Agent Stats</div>
               <div className="dropdown-item" onClick={() => { void copyChatActivityLogs(); setOpenMenu(null); }} title="Copy to clipboard all reasoning logs from the open chat log">Copy Reasoning Logs</div>
@@ -12069,17 +12135,41 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         </h2>
         {currentTab?.type === "settings" && (
           <div className="settings-subtab-bar">
-            {["General", "Permissions", "Memory", "Identity", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"].map(subtab => {
-              return (
+            <div className="settings-group-switch" role="tablist" aria-label="Top-level destinations">
+              {([["settings", "Settings"], ["workspace", "Workspace"], ["runtimes", "Runtimes"]] as const).map(([groupKey, groupLabel]) => (
                 <button
-                  key={subtab}
-                  className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
-                  onClick={() => setSettingsTab(subtab as any)}
+                  key={groupKey}
+                  role="tab"
+                  aria-selected={settingsGroup === groupKey}
+                  className={settingsGroup === groupKey ? "settings-group-tab active" : "settings-group-tab"}
+                  onClick={() => {
+                    setSettingsGroup(groupKey);
+                    if (groupKey === "settings" && !(SETTINGS_CHILD_TABS as readonly string[]).includes(settingsTab)) setSettingsTab("General");
+                    if (groupKey === "workspace" && !(WORKSPACE_CHILD_TABS as readonly string[]).includes(settingsTab)) setSettingsTab("Projects");
+                  }}
                 >
-                  {subtab}
+                  {groupLabel}
                 </button>
-              );
-            })}
+              ))}
+            </div>
+            {settingsGroup === "settings" && SETTINGS_CHILD_TABS.map(subtab => (
+              <button
+                key={subtab}
+                className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
+                onClick={() => setSettingsTab(subtab)}
+              >
+                {subtab}
+              </button>
+            ))}
+            {settingsGroup === "workspace" && WORKSPACE_CHILD_TABS.map(subtab => (
+              <button
+                key={subtab}
+                className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
+                onClick={() => setSettingsTab(subtab)}
+              >
+                {subtab}
+              </button>
+            ))}
           </div>
         )}
         {startupStatus.active && (
@@ -12469,12 +12559,22 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       </div>
                     </div>
                   ) : (
-                    <ReactMarkdown components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
-                      if (!href || !/^https?:\/\//i.test(href)) return;
-                      event.preventDefault();
-                      if ((window as any).__TAURI__) void openUrl(href).catch((error) => showRuntimeToast(`Could not open source: ${String(error)}`));
-                      else window.open(href, "_blank", "noopener,noreferrer");
-                    }}>{children}</a> }}>{msg.text}</ReactMarkdown>
+                    <ReactMarkdown components={{
+                      a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+                        if (!href || !/^https?:\/\//i.test(href)) return;
+                        event.preventDefault();
+                        if ((window as any).__TAURI__) void openUrl(href).catch((error) => showRuntimeToast(`Could not open source: ${String(error)}`));
+                        else window.open(href, "_blank", "noopener,noreferrer");
+                      }}>{children}</a>,
+                      pre: (props) => {
+                        const codeChild = (Array.isArray(props.children) ? props.children : [props.children]).find(
+                          (child: any) => child?.type === "code",
+                        );
+                        const className = typeof codeChild?.props?.className === "string" ? codeChild.props.className : "";
+                        const language = className.match(/language-([\w+-]+)/)?.[1] ?? "";
+                        return <CodeBlockShell language={language}>{props.children}</CodeBlockShell>;
+                      },
+                    }}>{msg.text}</ReactMarkdown>
                   )}
 
                   {Array.isArray((msg as any).images) && (msg as any).images.length > 0 && (
@@ -12880,15 +12980,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       )}
       {!hasChatTabs && currentTab?.type !== "settings" && (
         <div className="chat-history" ref={historyRef}>
-          <div className="bubble llm">
-            <strong>{assistantLabel}:</strong>{" "}
-            No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+          <div className="empty-state-row">
+            <div className="bubble llm empty-state-bubble">
+              <strong>{assistantLabel}:</strong>{" "}
+              No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+            </div>
+            <div className="empty-workspace-card">
+              <div className="empty-workspace-title">Open Workspace</div>
+              <div className="empty-workspace-subtitle">
+                Connect projects, reference repos, MCP bridges, and paired devices.
+              </div>
+              <button
+                type="button"
+                className="setup-btn primary"
+                onClick={() => openSettingsTabAt("Projects")}
+              >
+                Open Workspace
+              </button>
+            </div>
           </div>
           <div ref={chatEndRef} />
         </div>
       )}
       {currentTab?.type === "settings" && (
         <div className="settings-container">
+          {settingsGroup === "runtimes" && settingsTab === "Runtimes" && (
+            <RuntimesPanel />
+          )}
           {settingsTab === "General" && (
             <div className="llm-settings-card">
               <h3>General</h3>
@@ -13852,11 +13970,19 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       sshIds: [],
                       connectionPriority: [],
                     };
-                    await persistRepoStore({ ...repoStore, projects: [...repoStore.projects, p] });
+                    // Newest-first: prepend so the new card is visible without scrolling.
+                    await persistRepoStore(prependProject(repoStore, p));
+                    setLastCreatedProjectName(p.name);
+                    showRuntimeToast(`Added "${p.name}"`, 3200);
                   }}
                 >
                   New Project
                 </button>
+                {lastCreatedProjectName && (
+                  <span style={{ fontSize: 12, color: isLightMode ? "#2f6b2f" : "#7dd87d", alignSelf: "center" }}>
+                    Added "{lastCreatedProjectName}"
+                  </span>
+                )}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "min(72vh, 760px)", overflowY: "auto", overflowX: "hidden", paddingRight: 4 }}>
                 {repoStore.projects.map((project) => {
@@ -15131,7 +15257,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
             </div>
           )}
-          {settingsTab === "Server" && (
+          {settingsTab === "Devices" && (
             <>
               <ServerSettings />
             <div className="llm-settings-card runtime-preferences">
@@ -15528,7 +15654,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             <AutoApprovePopover
               state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories }}
               onChange={updateAutoApproveState}
-              onOpenSettings={() => { handleSettings(); setSettingsTab("Permissions"); }}
+              onOpenSettings={() => { openSettingsTabAt("Permissions"); }}
             />
             {progress && <>
             <button type="button" className="icon-button" title="Open saved task notes" aria-label="Open saved task notes" onClick={async () => {
