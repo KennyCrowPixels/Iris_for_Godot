@@ -10,6 +10,11 @@ import { normalizeRecommendationReport } from "../lib/settingsNormalization";
  * optional user override at <app_data>/model_catalog.json) and ranks models
  * for THIS machine's hardware (OS, GPU arch, VRAM, RAM) AND the inference
  * runtimes that are installed (ollama, basalt-ada, basalt, strata).
+ *
+ * Rendered inside a collapsed-by-default <details> in App.tsx: the summary
+ * line shows match count + detected hardware + installed runtimes, and each
+ * ranked row keeps its `why` note behind a per-row expandable toggle so the
+ * reference material never crowds the page.
  */
 
 type CatalogModel = {
@@ -63,10 +68,11 @@ function runtimeBadgeColor(runtime: string, installed: boolean): string {
   return "#c78fd8";
 }
 
-export function ModelRecommendationsPanel() {
+export function ModelRecommendationsPanel({ refreshKey = 0 }: { refreshKey?: number }) {
   const [report, setReport] = useState<RecommendationReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [expandedWhy, setExpandedWhy] = useState<Record<string, boolean>>({});
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -86,22 +92,19 @@ export function ModelRecommendationsPanel() {
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, refreshKey]);
 
   if (loading && !report) {
     return (
-      <div className="llm-settings-card">
-        <div style={{ padding: 20, textAlign: "center", color: "var(--app-text)" }}>
-          Scanning hardware & installed runtimes…
-        </div>
+      <div style={{ padding: 12, textAlign: "center", color: "var(--app-text)" }}>
+        Scanning hardware & installed runtimes…
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="llm-settings-card">
-        <h3>Recommended Models</h3>
+      <div>
         <div style={{ color: "#ff9999", fontSize: 13 }}>Could not load recommendations: {error}</div>
         <div className="llm-settings-actions" style={{ marginTop: 10 }}>
           <button className="setup-btn" onClick={() => void refresh()}>Retry</button>
@@ -121,51 +124,51 @@ export function ModelRecommendationsPanel() {
       : !hw?.gpuArch || hw.gpuArch === "unknown"
         ? `No dedicated GPU · ${ramGb.toFixed(0)} GB RAM`
         : `${hw.gpuName} · ${vramGb.toFixed(1)} GB VRAM · ${ramGb.toFixed(0)} GB RAM`;
+  const matchCount = (report.recommendations ?? []).length;
+  const runtimesLine = report.installedRuntimes?.length
+    ? report.installedRuntimes.map((rt) => RUNTIME_LABELS[rt] || rt).join(", ")
+    : "none detected";
 
   return (
-    <div className="llm-settings-card">
-      <h3>Recommended Models</h3>
-      <p>
-        Ranked from the editable model catalog, matched to this machine's hardware and the
-        inference runtimes that are installed. Each entry is labeled with the runtime that
-        serves it.
-      </p>
-
-      <div
-        style={{
-          marginBottom: 12,
-          fontSize: 12,
-          color: "var(--app-text)",
-          border: "1px solid var(--app-border)",
-          borderRadius: 8,
-          padding: "8px 10px",
-          background: "var(--app-panel-bg)",
-        }}
-      >
-        <div><strong>Detected:</strong> {hwLine}</div>
-        <div style={{ marginTop: 4 }}>
-          <strong>Runtimes installed:</strong>{" "}
-          {report.installedRuntimes?.length
-            ? report.installedRuntimes.map((rt) => RUNTIME_LABELS[rt] || rt).join(", ")
-            : "none detected"}
+    <details style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: "10px 12px", background: "rgba(14,20,30,0.35)" }}>
+      <summary style={{ cursor: "pointer", color: "var(--app-text)", fontWeight: 700, fontSize: 13 }}>
+        Recommended Models — {matchCount} match{matchCount === 1 ? "" : "es"} · {hwLine} · {runtimesLine}
+      </summary>
+      <div style={{ marginTop: 10 }}>
+        {/* Compact summary line: match count · hardware · runtimes */}
+        <div
+          style={{
+            marginBottom: 10,
+            fontSize: 12,
+            color: "var(--app-text)",
+            border: "1px solid var(--app-border)",
+            borderRadius: 8,
+            padding: "8px 10px",
+            background: "var(--app-panel-bg)",
+          }}
+        >
+          <div><strong>{matchCount}</strong> matching {matchCount === 1 ? "model" : "models"} · <strong>Detected:</strong> {hwLine}</div>
+          <div style={{ marginTop: 4 }}>
+            <strong>Runtimes installed:</strong> {runtimesLine}
+          </div>
         </div>
-      </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         {(report.recommendations ?? []).map((rec) => {
           const badgeColor = runtimeBadgeColor(rec.model.runtime, rec.runtimeInstalled);
+          const whyOpen = !!expandedWhy[rec.model.id];
           return (
             <div
               key={rec.model.id}
               style={{
                 border: "1px solid var(--app-border)",
                 borderRadius: 8,
-                padding: "10px 12px",
+                padding: "8px 10px",
                 background: "var(--app-panel-bg)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                <div style={{ fontWeight: 700, color: "var(--app-text)" }}>
+                <div style={{ fontWeight: 700, color: "var(--app-text)", fontSize: 12 }}>
                   {rec.rank + 1}. {rec.model.displayName}
                 </div>
                 <span
@@ -195,9 +198,22 @@ export function ModelRecommendationsPanel() {
                   Launch: <code>{(rec.model.launchFlags ?? []).join(" ")}</code>
                 </div>
               )}
-              <div style={{ fontSize: 12, opacity: 0.9, marginTop: 6, color: "var(--app-text)", lineHeight: 1.45 }}>
-                {rec.why}
-              </div>
+              {rec.why && (
+                <div style={{ marginTop: 4 }}>
+                  <button
+                    className="setup-btn"
+                    style={{ fontSize: 10, padding: "2px 8px" }}
+                    onClick={() => setExpandedWhy((prev) => ({ ...prev, [rec.model.id]: !prev[rec.model.id] }))}
+                  >
+                    {whyOpen ? "Hide why" : "Why this model?"}
+                  </button>
+                  {whyOpen && (
+                    <div style={{ fontSize: 12, opacity: 0.9, marginTop: 6, color: "var(--app-text)", lineHeight: 1.45 }}>
+                      {rec.why}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -206,7 +222,7 @@ export function ModelRecommendationsPanel() {
       {(report.unlockTips?.length ?? 0) > 0 && (
         <div
           style={{
-            marginTop: 12,
+            marginTop: 10,
             fontSize: 12,
             color: "var(--app-text)",
             border: "1px solid rgba(122,148,187,0.35)",
@@ -224,11 +240,12 @@ export function ModelRecommendationsPanel() {
         </div>
       )}
 
-      <div className="llm-settings-actions" style={{ marginTop: 12 }}>
-        <button className="setup-btn" disabled={loading} onClick={() => void refresh()}>
-          {loading ? "Re-scanning…" : "Re-scan Hardware & Runtimes"}
-        </button>
+        <div className="llm-settings-actions" style={{ marginTop: 10 }}>
+          <button className="setup-btn" disabled={loading} onClick={() => void refresh()}>
+            {loading ? "Re-scanning…" : "Re-scan Hardware & Runtimes"}
+          </button>
+        </div>
       </div>
-    </div>
+    </details>
   );
 }

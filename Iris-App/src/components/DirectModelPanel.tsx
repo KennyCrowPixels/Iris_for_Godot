@@ -6,6 +6,7 @@ export interface DirectModelBindings {
   coderModel: string;
   visionModel: string;
   summarizerModel: string;
+  fastHelperModel: string;
   unifiedSingleModel: boolean;
 }
 
@@ -39,6 +40,7 @@ type ModelConfig = {
   coderModel?: string;
   summarizerModel?: string;
   visionModel?: string;
+  fastHelperModel?: string;
   unifiedSingleModel: boolean;
   keepAlive?: string;
   ollamaBaseUrl?: string;
@@ -72,6 +74,7 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
   const [coderModel, setCoderModel] = useState("");
   const [visionModel, setVisionModel] = useState("");
   const [summarizerModel, setSummarizerModel] = useState("");
+  const [fastHelperModel, setFastHelperModel] = useState("");
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -100,6 +103,7 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
       setCoderModel(config.coderModel || "");
       setVisionModel(config.visionModel || "");
       setSummarizerModel(config.summarizerModel || "");
+      setFastHelperModel(config.fastHelperModel || "");
 
       // Retire the legacy iris-* wrapper fallback: when the organizer binding is
       // empty or still an iris-* tag and real chat models are installed, auto-bind
@@ -146,6 +150,7 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
         coderModel: coderModel || undefined,
         visionModel: visionModel || undefined,
         summarizerModel: summarizerModel || undefined,
+        fastHelperModel: fastHelperModel.trim() || undefined,
         unifiedSingleModel,
         keepAlive,
         ollamaBaseUrl,
@@ -158,6 +163,7 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
         coderModel,
         visionModel,
         summarizerModel,
+        fastHelperModel,
         unifiedSingleModel,
       });
       setTimeout(() => setSaveStatus(null), 4000);
@@ -383,6 +389,12 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
           summarizerModel,
           setSummarizerModel,
           "Context compression model"
+        )}
+        {renderModelDropdown(
+          "Fast Helper",
+          fastHelperModel,
+          setFastHelperModel,
+          "Lightweight non-thinking sidecar helper for summaries/triage; empty falls back to the sidecar Fast Helper model."
         )}
       </div>
 

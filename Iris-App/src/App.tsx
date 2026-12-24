@@ -52,7 +52,6 @@ import { RuntimesPanel } from "./components/RuntimesPanel";
 import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel";
 import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
@@ -2537,6 +2536,7 @@ type ModelConfigFE = {
   coderModel?: string;
   summarizerModel?: string;
   visionModel?: string;
+  fastHelperModel?: string;
   unifiedSingleModel?: boolean;
   keepAlive?: string;
   ollamaBaseUrl?: string;
@@ -3694,6 +3694,9 @@ function App() {
   // ── Sprint 1D: Transparent profile blueprint + one-click pull + hot-apply params ──
   const [profileBlueprint, setProfileBlueprint] = useState<ProfileBlueprintFE | null>(null);
   const [profileApplyStatus, setProfileApplyStatus] = useState<string | null>(null);
+  // Bumped by "Scan Hardware & Recommend" so the collapsed Recommended Models
+  // panel re-runs its hardware/runtime scan alongside the profile refresh.
+  const [recommendationsRefreshKey, setRecommendationsRefreshKey] = useState(0);
   const [pullProgress, setPullProgress] = useState<{ model: string; status: string; percent: number; done: boolean; error?: string } | null>(null);
   const [pullingModel, setPullingModel] = useState<string | null>(null);
   const [sidecarConfig, setSidecarConfig] = useState<SidecarConfigFE | null>(null);
@@ -10550,6 +10553,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         coderModel: next.coderModel || "",
         visionModel: next.visionModel || "",
         summarizerModel: next.summarizerModel || "",
+        fastHelperModel: next.fastHelperModel || "",
         unifiedSingleModel: next.unifiedSingleModel ?? false,
       });
       const summary = `Applied ${blueprint.scaleLabel}: ${changed.join(" · ")}`;
@@ -15035,9 +15039,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {currentTab?.type === "settings" && settingsTab === "LLMs" && (
             <ErrorBoundary label="Settings · LLMs">
             <div className="llm-settings-card">
-              <h3>Model Files</h3>
-              <ModelRecommendationsPanel />
-              <RoutingPanel />
+              {/* ── Card 1: Hardware Profile & Quick Scan ── */}
+              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+              <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Hardware Profile & Quick Scan</div>
               <p>
                 Choose a hardware profile to auto-match your local Ollama models and sidecars, then tune bound-model parameters with instant hot-apply.
               </p>
@@ -15063,6 +15067,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       hwToastTimerRef.current = setTimeout(() => setHwToast(null), 7000);
                       // Auto-apply profile defaults & auto-bind the best installed model.
                       await applyProfileDefaultsAndAutoBind(next);
+                      // Refresh the collapsed Recommended Models panel with the fresh scan.
+                      setRecommendationsRefreshKey((k) => k + 1);
                     } catch (err: any) {
                       setHwToast("Hardware scan failed: " + (err?.message || String(err)));
                       if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
@@ -15192,98 +15198,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </div>
                 </div>
               )}
+              </div>
 
+              {/* ── Card 2: Model Assignments (Dropdowns) ── */}
               <DirectModelPanel onBindingsChange={setDirectBindings} />
 
-              {/* ── Bound Model Parameters (Hot-Apply) ── */}
-              {(() => {
-                const boundModels = computeBoundModelList();
-                if (boundModels.length === 0) return null;
-                const selectedModel = boundModels.some((b) => b.model === boundParamsModel)
-                  ? boundParamsModel
-                  : boundModels[0].model;
-                return (
-                  <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
-                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Bound Model Parameters (Hot-Apply)</div>
-                    <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
-                      Edit runtime parameters for the models currently bound below. Changes persist to the active model config and hot-apply with zero restart and zero legacy Modelfiles.
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-                      {boundModels.map((b) => (
-                        <button
-                          key={b.model}
-                          className="setup-btn"
-                          style={{
-                            borderColor: selectedModel === b.model ? "#87b4ff" : undefined,
-                            opacity: selectedModel === b.model ? 1 : 0.8,
-                            fontSize: 11,
-                            padding: "5px 10px",
-                          }}
-                          onClick={async () => {
-                            setBoundParamsModel(b.model);
-                            setBoundParamsStatus(null);
-                            // Check if there's a saved override; if not, fetch recommended params
-                            const saved = (modelConfig.modelParams || {})[b.model];
-                            if (!saved || Object.keys(saved).length === 0) {
-                              const recommended = await fetchRecommendedParams(b.model, b.role, llmProfile);
-                              const draft: Record<string, string> = {};
-                              for (const field of BOUND_PARAM_FIELDS) {
-                                const val = recommended[field.key as keyof ModelRuntimeParamsFE];
-                                draft[field.key] = val !== undefined && val !== null ? String(val) : "";
-                              }
-                              setBoundParamsDraft(draft);
-                            } else {
-                              setBoundParamsDraft(buildBoundParamsDraft(b.model));
-                            }
-                          }}
-                        >
-                          {b.model} ({b.label})
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 200px) minmax(160px, 1fr)", gap: 8, alignItems: "center", marginBottom: 12 }}>
-                      {BOUND_PARAM_FIELDS.map((field) => (
-                        <div key={`${selectedModel}_${field.key}`} style={{ display: "contents" }}>
-                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{field.label}</div>
-                          <input
-                            value={boundParamsDraft[field.key] ?? ""}
-                            onChange={(e) => {
-                              const next = { ...boundParamsDraft, [field.key]: e.target.value };
-                              setBoundParamsDraft(next);
-                              setBoundParamsDirty(true);
-                            }}
-                            inputMode={field.numeric ? "numeric" : "text"}
-                            placeholder={field.key === "numCtx" && profileBlueprint ? String(profileBlueprint.organizerCtx) : field.key === "numPredict" && profileBlueprint ? String(profileBlueprint.numPredict) : ""}
-                            style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        className="setup-btn"
-                        onClick={() => resetBoundParamsToProfileDefaults(selectedModel)}
-                      >
-                        Reset to Profile Defaults
-                      </button>
-                      <button
-                        className={`setup-btn primary${boundParamsSaving ? " saving" : ""}`}
-                        disabled={!boundParamsDirty || boundParamsSaving}
-                        onClick={() => void saveBoundModelParams(selectedModel)}
-                      >
-                        {boundParamsSaving ? "Saving…" : "Save & Hot-Apply"}
-                      </button>
-                    </div>
-                    {boundParamsStatus && (
-                      <div style={{ marginTop: 8, fontSize: 12, color: boundParamsStatus.startsWith("Failed") ? "#ffb2b2" : "#7dd87d" }}>
-                        {boundParamsStatus}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* ── Inference Provider (Step 2.1) ── */}
+              {/* ── Inference Provider (Step 2.1) — directly below model assignments ── */}
               <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
                 <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Inference Provider</div>
                 <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
@@ -15450,100 +15370,203 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 )}
               </div>
 
+              {/* ── Card 3: Bound Model Parameters (Hot-Apply) ── */}
+              {(() => {
+                const boundModels = computeBoundModelList();
+                if (boundModels.length === 0) return null;
+                const selectedModel = boundModels.some((b) => b.model === boundParamsModel)
+                  ? boundParamsModel
+                  : boundModels[0].model;
+                return (
+                  <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Bound Model Parameters (Hot-Apply)</div>
+                    <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
+                      Edit runtime parameters for the models currently bound below. Changes persist to the active model config and hot-apply with zero restart and zero legacy Modelfiles.
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+                      {boundModels.map((b) => (
+                        <button
+                          key={b.model}
+                          className="setup-btn"
+                          style={{
+                            borderColor: selectedModel === b.model ? "#87b4ff" : undefined,
+                            opacity: selectedModel === b.model ? 1 : 0.8,
+                            fontSize: 11,
+                            padding: "5px 10px",
+                          }}
+                          onClick={async () => {
+                            setBoundParamsModel(b.model);
+                            setBoundParamsStatus(null);
+                            // Check if there's a saved override; if not, fetch recommended params
+                            const saved = (modelConfig.modelParams || {})[b.model];
+                            if (!saved || Object.keys(saved).length === 0) {
+                              const recommended = await fetchRecommendedParams(b.model, b.role, llmProfile);
+                              const draft: Record<string, string> = {};
+                              for (const field of BOUND_PARAM_FIELDS) {
+                                const val = recommended[field.key as keyof ModelRuntimeParamsFE];
+                                draft[field.key] = val !== undefined && val !== null ? String(val) : "";
+                              }
+                              setBoundParamsDraft(draft);
+                            } else {
+                              setBoundParamsDraft(buildBoundParamsDraft(b.model));
+                            }
+                          }}
+                        >
+                          {b.model} ({b.label})
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 200px) minmax(160px, 1fr)", gap: 8, alignItems: "center", marginBottom: 12 }}>
+                      {BOUND_PARAM_FIELDS.map((field) => (
+                        <div key={`${selectedModel}_${field.key}`} style={{ display: "contents" }}>
+                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{field.label}</div>
+                          <input
+                            value={boundParamsDraft[field.key] ?? ""}
+                            onChange={(e) => {
+                              const next = { ...boundParamsDraft, [field.key]: e.target.value };
+                              setBoundParamsDraft(next);
+                              setBoundParamsDirty(true);
+                            }}
+                            inputMode={field.numeric ? "numeric" : "text"}
+                            placeholder={field.key === "numCtx" && profileBlueprint ? String(profileBlueprint.organizerCtx) : field.key === "numPredict" && profileBlueprint ? String(profileBlueprint.numPredict) : ""}
+                            style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        className="setup-btn"
+                        onClick={() => resetBoundParamsToProfileDefaults(selectedModel)}
+                      >
+                        Reset to Profile Defaults
+                      </button>
+                      <button
+                        className={`setup-btn primary${boundParamsSaving ? " saving" : ""}`}
+                        disabled={!boundParamsDirty || boundParamsSaving}
+                        onClick={() => void saveBoundModelParams(selectedModel)}
+                      >
+                        {boundParamsSaving ? "Saving…" : "Save & Hot-Apply"}
+                      </button>
+                    </div>
+                    {boundParamsStatus && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: boundParamsStatus.startsWith("Failed") ? "#ffb2b2" : "#7dd87d" }}>
+                        {boundParamsStatus}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* ── Card 4: Sidecar Services ── */}
               <SidecarSettingsPanel onSidecarChange={setSidecarConfig} />
 
-              {/* ── Performance Guide ── */}
-              <div style={{ marginBottom: 18 }}>
-                <div style={{ marginBottom: 8, fontSize: 12, color: "#a8d7ff" }}>
-                  Current capability mode: Repos {reposContextActive ? "ON" : "OFF"}, MCP {mcpContextActive ? "ON" : "OFF"},
-                  {llmCapabilities.fullRagEnabled ? " Full RAG" : " Basic RAG"}, {llmCapabilities.multiMcpEnabled ? "Multi-MCP" : "Single-MCP"}.
-                </div>
-                <div className="footprint-card" style={{ marginBottom: 10 }}>
-                  <div className="footprint-top-row">
-                    <span style={{ color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      Effective Context Footprint
-                      <span
-                        className="footprint-help"
-                        title="The Footprint Score estimates the cognitive load on your hardware. Scores > 5.0 require significant VRAM/RAM but allow for deeper RAG (Repos) and Multi-tool MCP usage."
-                      >
-                        ?
+              {/* ── Collapsed reference sections ── */}
+              <ModelRecommendationsPanel refreshKey={recommendationsRefreshKey} />
+
+              <details style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: "10px 12px", background: "rgba(14,20,30,0.35)" }}>
+                <summary style={{ cursor: "pointer", color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, fontSize: 13 }}>
+                  Effective Context Footprint — {effectiveFootprint.level} · {effectiveFootprint.score.toFixed(2)} / 6.50
+                </summary>
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ marginBottom: 8, fontSize: 12, color: "#a8d7ff" }}>
+                    Current capability mode: Repos {reposContextActive ? "ON" : "OFF"}, MCP {mcpContextActive ? "ON" : "OFF"},
+                    {llmCapabilities.fullRagEnabled ? " Full RAG" : " Basic RAG"}, {llmCapabilities.multiMcpEnabled ? "Multi-MCP" : "Single-MCP"}.
+                  </div>
+                  <div className="footprint-card" style={{ marginBottom: 10 }}>
+                    <div className="footprint-top-row">
+                      <span style={{ color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        Effective Context Footprint
+                        <span
+                          className="footprint-help"
+                          title="The Footprint Score estimates the cognitive load on your hardware. Scores > 5.0 require significant VRAM/RAM but allow for deeper RAG (Repos) and Multi-tool MCP usage."
+                        >
+                          ?
+                        </span>
                       </span>
-                    </span>
-                    <span className="footprint-badge">{effectiveFootprint.level}</span>
-                  </div>
-                  <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#2b3c52" : "#b9cae7" }}>
-                    Score {effectiveFootprint.score.toFixed(2)} / 6.50
-                  </div>
-                  <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#314a66" : "#9bb1d3" }}>
-                    {effectiveFootprint.rationale}
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
-                    This score estimates cognitive bandwidth load for the active profile and tools. Inputs:
-                    profile base + live Organizer context (`num_ctx`) + planner memory budget + repo load + MCP load + planner + network.
-                    Lower scores favor responsiveness on constrained hardware; higher scores favor richer context handling.
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
-                    This score represents the estimated VRAM and cognitive load on your system. Higher scores allow for deeper project memory but may increase response latency.
-                  </div>
-                  <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
-                    Active context windows (live): Organizer {organizerNumCtxLive.toLocaleString()} · Coder {coderNumCtxLive.toLocaleString()} · Summarizer {summarizerNumCtxLive.toLocaleString()} · Vision {visionNumCtxLive.toLocaleString()}.
-                    Planner memory budget: {livePlannerTokenBudget.toLocaleString()} tokens.
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
-                    Recommended profile baseline: Organizer {contextPlan.organizer.toLocaleString()} · Coder {contextPlan.coder.toLocaleString()} · Summarizer {contextPlan.summarizer.toLocaleString()} · Vision {contextPlan.vision.toLocaleString()}.
+                      <span className="footprint-badge">{effectiveFootprint.level}</span>
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#2b3c52" : "#b9cae7" }}>
+                      Score {effectiveFootprint.score.toFixed(2)} / 6.50
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#314a66" : "#9bb1d3" }}>
+                      {effectiveFootprint.rationale}
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
+                      This score estimates cognitive bandwidth load for the active profile and tools. Inputs:
+                      profile base + live Organizer context (`num_ctx`) + planner memory budget + repo load + MCP load + planner + network.
+                      Lower scores favor responsiveness on constrained hardware; higher scores favor richer context handling.
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
+                      This score represents the estimated VRAM and cognitive load on your system. Higher scores allow for deeper project memory but may increase response latency.
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
+                      Active context windows (live): Organizer {organizerNumCtxLive.toLocaleString()} · Coder {coderNumCtxLive.toLocaleString()} · Summarizer {summarizerNumCtxLive.toLocaleString()} · Vision {visionNumCtxLive.toLocaleString()}.
+                      Planner memory budget: {livePlannerTokenBudget.toLocaleString()} tokens.
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
+                      Recommended profile baseline: Organizer {contextPlan.organizer.toLocaleString()} · Coder {contextPlan.coder.toLocaleString()} · Summarizer {contextPlan.summarizer.toLocaleString()} · Vision {contextPlan.vision.toLocaleString()}.
+                    </div>
                   </div>
                 </div>
-                <div style={{ marginBottom: 8, color: "var(--app-text)", fontWeight: 600, fontSize: 13 }}>Performance Guide</div>
-                <div style={{ marginBottom: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e" }}>
-                  Use these baselines to compare your specs via online tools to find the best fit.
+              </details>
+
+              <details style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: "10px 12px", background: "rgba(14,20,30,0.35)" }}>
+                <summary style={{ cursor: "pointer", color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, fontSize: 13 }}>
+                  Performance Guide
+                </summary>
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ marginBottom: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e" }}>
+                    Use these baselines to compare your specs via online tools to find the best fit.
+                  </div>
+                  <div className="perf-guide-table-sidebyside">
+                    <div className="perf-guide-header-scale">Scale</div>
+                    <div className="perf-guide-header-mac">Apple Silicon (Unified Memory)</div>
+                    <div className="perf-guide-header-pc">PC (GPU VRAM + System RAM)</div>
+                    <div className="perf-guide-header-cap">Capabilities</div>
+                  
+                    <div className="perf-guide-row-scale">Max (384–512 GB)</div>
+                    <div className="perf-guide-row-mac">384–512 GB Unified (M3/M5 Ultra) — 120B–400B+ MoE, 256K ctx</div>
+                    <div className="perf-guide-row-pc">384+ GB VRAM (4× RTX PRO 6000 Blackwell 96 GB) — 120B–400B+ MoE, 256K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Studio 256 (192–256 GB)</div>
+                    <div className="perf-guide-row-mac">192–256 GB Unified (M-Ultra) — 70B–200B+ models, 256K ctx</div>
+                    <div className="perf-guide-row-pc">192–256 GB VRAM (2×–3× RTX PRO 6000 Blackwell or 6×–8× RTX 5090) — 70B–200B+ models, 128K–256K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Studio 128 (96–128 GB)</div>
+                    <div className="perf-guide-row-mac">96–128 GB Unified (M-Max / Ultra) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                    <div className="perf-guide-row-pc">96–128 GB VRAM (RTX PRO 6000 96 GB, 4× RTX 5090, or DGX Spark 128 GB) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Pro 64 (48–64 GB)</div>
+                    <div className="perf-guide-row-mac">48–64 GB Unified (M1–M5 Max) — 35B MoE (qwen4-planner-256k), 64K–256K ctx</div>
+                    <div className="perf-guide-row-pc">48–64 GB VRAM (2× RTX 3090/4090/5090 or RTX 6000 Ada 48 GB) — 35B MoE or 70B Q4, 64K–128K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Standard 32 (24–32 GB)</div>
+                    <div className="perf-guide-row-mac">24–32 GB Unified (M-Pro) — 14B–35B Q4, 32K–64K ctx</div>
+                    <div className="perf-guide-row-pc">24–32 GB VRAM (RTX 5090 32 GB / RTX 4090 / 3090 24 GB) — 14B–35B Q4, 32K–64K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Extended loops</div>
+                  
+                    <div className="perf-guide-row-scale">Baseline 16 (12–16 GB)</div>
+                    <div className="perf-guide-row-mac">16 GB Unified (M-Base) — 7B–14B Q4, 16K ctx</div>
+                    <div className="perf-guide-row-pc">12–16 GB VRAM + 32 GB RAM (RTX 4080 / 5070 Ti / 4070 / 3060 12G) — 7B–14B Q4, 16K–32K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Standard loops</div>
+                  
+                    <div className="perf-guide-row-scale">Light (8 GB)</div>
+                    <div className="perf-guide-row-mac">8 GB Unified — 3B–4B Q4, 4K–8K ctx</div>
+                    <div className="perf-guide-row-pc">8 GB VRAM + 16–32 GB RAM (RTX 4060 Baseline) — 4B–8B Q4, 8K–16K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG (32 GB RAM) · Selective MCP</div>
+                  
+                    <div className="perf-guide-row-scale">Minimal (≤ 4 GB / CPU)</div>
+                    <div className="perf-guide-row-mac">Constrained / CPU fallback — 1.5B–3B, 2K ctx</div>
+                    <div className="perf-guide-row-pc">≤ 4 GB VRAM or CPU-only — 1.5B–3B, 2K–4K ctx</div>
+                    <div className="perf-guide-row-cap">Repos OFF · MCP OFF (auto-gated)</div>
+                  </div>
                 </div>
-                <div className="perf-guide-table-sidebyside">
-                  <div className="perf-guide-header-scale">Scale</div>
-                  <div className="perf-guide-header-mac">Apple Silicon (Unified Memory)</div>
-                  <div className="perf-guide-header-pc">PC (GPU VRAM + System RAM)</div>
-                  <div className="perf-guide-header-cap">Capabilities</div>
-                
-                  <div className="perf-guide-row-scale">Max (384–512 GB)</div>
-                  <div className="perf-guide-row-mac">384–512 GB Unified (M3/M5 Ultra) — 120B–400B+ MoE, 256K ctx</div>
-                  <div className="perf-guide-row-pc">384+ GB VRAM (4× RTX PRO 6000 Blackwell 96 GB) — 120B–400B+ MoE, 256K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
-                
-                  <div className="perf-guide-row-scale">Studio 256 (192–256 GB)</div>
-                  <div className="perf-guide-row-mac">192–256 GB Unified (M-Ultra) — 70B–200B+ models, 256K ctx</div>
-                  <div className="perf-guide-row-pc">192–256 GB VRAM (2×–3× RTX PRO 6000 Blackwell or 6×–8× RTX 5090) — 70B–200B+ models, 128K–256K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
-                
-                  <div className="perf-guide-row-scale">Studio 128 (96–128 GB)</div>
-                  <div className="perf-guide-row-mac">96–128 GB Unified (M-Max / Ultra) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
-                  <div className="perf-guide-row-pc">96–128 GB VRAM (RTX PRO 6000 96 GB, 4× RTX 5090, or DGX Spark 128 GB) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
-                
-                  <div className="perf-guide-row-scale">Pro 64 (48–64 GB)</div>
-                  <div className="perf-guide-row-mac">48–64 GB Unified (M1–M5 Max) — 35B MoE (qwen4-planner-256k), 64K–256K ctx</div>
-                  <div className="perf-guide-row-pc">48–64 GB VRAM (2× RTX 3090/4090/5090 or RTX 6000 Ada 48 GB) — 35B MoE or 70B Q4, 64K–128K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
-                
-                  <div className="perf-guide-row-scale">Standard 32 (24–32 GB)</div>
-                  <div className="perf-guide-row-mac">24–32 GB Unified (M-Pro) — 14B–35B Q4, 32K–64K ctx</div>
-                  <div className="perf-guide-row-pc">24–32 GB VRAM (RTX 5090 32 GB / RTX 4090 / 3090 24 GB) — 14B–35B Q4, 32K–64K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Extended loops</div>
-                
-                  <div className="perf-guide-row-scale">Baseline 16 (12–16 GB)</div>
-                  <div className="perf-guide-row-mac">16 GB Unified (M-Base) — 7B–14B Q4, 16K ctx</div>
-                  <div className="perf-guide-row-pc">12–16 GB VRAM + 32 GB RAM (RTX 4080 / 5070 Ti / 4070 / 3060 12G) — 7B–14B Q4, 16K–32K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Standard loops</div>
-                
-                  <div className="perf-guide-row-scale">Light (8 GB)</div>
-                  <div className="perf-guide-row-mac">8 GB Unified — 3B–4B Q4, 4K–8K ctx</div>
-                  <div className="perf-guide-row-pc">8 GB VRAM + 16–32 GB RAM (RTX 4060 Baseline) — 4B–8B Q4, 8K–16K ctx</div>
-                  <div className="perf-guide-row-cap">Full RAG (32 GB RAM) · Selective MCP</div>
-                
-                  <div className="perf-guide-row-scale">Minimal (≤ 4 GB / CPU)</div>
-                  <div className="perf-guide-row-mac">Constrained / CPU fallback — 1.5B–3B, 2K ctx</div>
-                  <div className="perf-guide-row-pc">≤ 4 GB VRAM or CPU-only — 1.5B–3B, 2K–4K ctx</div>
-                  <div className="perf-guide-row-cap">Repos OFF · MCP OFF (auto-gated)</div>
-                </div>
-              </div>
+              </details>
 
             </div>
             </ErrorBoundary>
