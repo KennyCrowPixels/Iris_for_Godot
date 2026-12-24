@@ -15,6 +15,7 @@ mod qdrant_codebase;
 mod trudge_runner;
 mod irisweb_graph;
 mod self_edit_sandbox;
+mod local_command;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 

@@ -574,6 +574,8 @@ type PermissionSettings = {
   autoApproveEnabled: boolean;
   /** Per-category auto-approve grants, synced with the Rust autoApproveCategories flag. */
   autoApproveCategories: AutoApproveState["categories"];
+  /** Step 1.3: auto-approve prefixes for the scoped local terminal tool (run_command). */
+  terminalAutoApprovePrefixes: string[];
 };
 
 type InlinePermissionRequest = {
@@ -862,6 +864,20 @@ type Tab = {
   promptHistory?: string[];
 };
 
+/** Step 1.3: default safe read/verify prefixes for the scoped local terminal tool. */
+const DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES = [
+  "cargo check",
+  "cargo test",
+  "npm run check",
+  "node --test",
+  "git status",
+  "git diff",
+  "git log",
+  "ls",
+  "pwd",
+  "which",
+];
+
 const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = {
   mode: "balanced",
   alwaysAllowLowRisk: true,
@@ -869,6 +885,7 @@ const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = {
   testingConfidenceThreshold: 50,
   autoApproveEnabled: false,
   autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories },
+  terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
 };
 
 const DEFAULT_AGENT_PROFICIENCIES: AgentProficiency[] = [
@@ -3549,6 +3566,7 @@ function App() {
           testingConfidenceThreshold: next.testingConfidenceThreshold,
           autoApproveEnabled: next.autoApproveEnabled,
           autoApproveCategories: next.autoApproveCategories,
+          terminalAutoApprovePrefixes: next.terminalAutoApprovePrefixes,
         },
       });
     } catch (e) {
@@ -5036,6 +5054,12 @@ function App() {
           if (flags?.autoApproveCategories && typeof flags.autoApproveCategories === "object") {
             setPermissionSettings((prev) => ({ ...prev, autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...flags.autoApproveCategories } }));
           }
+          if (Array.isArray(flags?.terminalAutoApprovePrefixes)) {
+            const prefixes = flags.terminalAutoApprovePrefixes
+              .map((item: any) => String(item ?? "").trim())
+              .filter((item: string) => item.length > 0);
+            setPermissionSettings((prev) => ({ ...prev, terminalAutoApprovePrefixes: prefixes.length ? prefixes : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES] }));
+          }
           if (typeof flags?.agentProficienciesJson === "string" && flags.agentProficienciesJson.trim()) {
             try {
               const parsed = JSON.parse(flags.agentProficienciesJson);
@@ -5477,6 +5501,9 @@ function App() {
           testingConfidenceThreshold: clampScore(Number(parsed?.testingConfidenceThreshold ?? 50)),
           autoApproveEnabled: !!parsed?.autoApproveEnabled,
           autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...(parsed?.autoApproveCategories && typeof parsed.autoApproveCategories === "object" ? parsed.autoApproveCategories : {}) },
+          terminalAutoApprovePrefixes: Array.isArray(parsed?.terminalAutoApprovePrefixes) && parsed.terminalAutoApprovePrefixes.length
+            ? parsed.terminalAutoApprovePrefixes.map((item: any) => String(item ?? "").trim()).filter((item: string) => item.length > 0)
+            : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
         };
         setPermissionSettings(next);
       }
@@ -13385,6 +13412,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <p style={{ marginTop: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
                   Autopilot runs tasks to completion on its own and only stops for a real permission approval or a genuine blocker — it will not pause just to ask you to continue. It still asks permission when confidence drops below the threshold below.
                 </p>
+              </div>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Local Terminal (run_command) Auto-Approve Prefixes</label>
+                <p style={{ marginTop: 0, marginBottom: 8, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Commands starting with one of these prefixes run without a prompt inside the active project folder. Destructive commands are always rejected. One prefix per line, or comma-separated.
+                </p>
+                <textarea
+                  value={permissionSettings.terminalAutoApprovePrefixes.join("\n")}
+                  onChange={(e) => {
+                    const prefixes = e.target.value
+                      .split(/[\n,]/)
+                      .map((item) => item.trim())
+                      .filter((item) => item.length > 0);
+                    void persistPermissionSettings({ ...permissionSettings, terminalAutoApprovePrefixes: prefixes });
+                  }}
+                  rows={6}
+                  style={{ width: "100%", maxWidth: 420, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontFamily: "monospace", fontSize: 12, resize: "vertical" }}
+                />
+                <div style={{ marginTop: 8 }}>
+                  <button
+                    className="setup-btn"
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES] })}
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
               </div>
             </div>
           )}

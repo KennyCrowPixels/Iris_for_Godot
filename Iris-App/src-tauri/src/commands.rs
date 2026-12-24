@@ -3264,6 +3264,17 @@ pub struct SetupFlags {
   #[serde(default)]
   #[serde(rename = "chatFontScale")]
   pub chat_font_scale: Option<u32>,
+  /// Step 1.3: user-editable auto-approve prefixes for the scoped local
+  /// terminal tool (run_command). Commands matching one of these prefixes
+  /// run without an interactive prompt (unless they hit the destructive
+  /// blocklist). Backwards compatible via serde(default).
+  #[serde(default = "default_terminal_auto_approve_prefixes")]
+  #[serde(rename = "terminalAutoApprovePrefixes")]
+  pub terminal_auto_approve_prefixes: Vec<String>,
+}
+
+fn default_terminal_auto_approve_prefixes() -> Vec<String> {
+  crate::local_command::default_auto_approve_prefixes()
 }
 
 fn default_completion_sound() -> bool { true }
@@ -3300,6 +3311,7 @@ impl Default for SetupFlags {
       history_turn_limit: None,
       completion_sound_enabled: true,
       chat_font_scale: None,
+      terminal_auto_approve_prefixes: default_terminal_auto_approve_prefixes(),
     }
   }
 }
@@ -3372,6 +3384,8 @@ pub struct SetupFlagsArgs {
   pub completion_sound_enabled: Option<bool>,
   #[serde(default, alias = "chatFontScale")]
   pub chat_font_scale: Option<u32>,
+  #[serde(default, alias = "terminalAutoApprovePrefixes")]
+  pub terminal_auto_approve_prefixes: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -11857,6 +11871,10 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
   if let Some(value)=args.history_turn_limit {flags.history_turn_limit=Some(value.clamp(6,100));}
   if let Some(value)=args.completion_sound_enabled {flags.completion_sound_enabled=value;}
   if let Some(value)=args.chat_font_scale {flags.chat_font_scale=Some(value.clamp(85,135));}
+  if let Some(prefixes)=args.terminal_auto_approve_prefixes {
+    let cleaned: Vec<String> = prefixes.into_iter().map(|prefix| prefix.trim().to_string()).filter(|prefix| !prefix.is_empty()).collect();
+    flags.terminal_auto_approve_prefixes = if cleaned.is_empty() { default_terminal_auto_approve_prefixes() } else { cleaned };
+  }
   if let Some(v) = args.ollama_verified {
     flags.ollama_verified = v;
   }

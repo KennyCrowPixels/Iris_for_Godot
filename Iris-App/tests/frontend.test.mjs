@@ -461,3 +461,17 @@ test("workspace macrotab gates real panels and placeholder stub is removed", asy
   // The shared outer wrapper covers both settings and workspace.
   assert.ok(appSource.includes('(currentTab?.type === "settings" || currentTab?.type === "workspace")'), "shared wrapper must cover settings and workspace");
 });
+
+test("Settings -> Permissions exposes the local terminal auto-approve prefix editor", async () => {
+  // Step 1.3: the run_command auto-approve prefix editor lives inside the
+  // Permissions settings card, backed by the terminalAutoApprovePrefixes flag.
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(appSource.includes("Local Terminal (run_command) Auto-Approve Prefixes"), "prefix editor heading must exist");
+  assert.ok(appSource.includes("terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES]"), "Reset Defaults button must restore defaults");
+  assert.ok(appSource.includes("terminalAutoApprovePrefixes: next.terminalAutoApprovePrefixes"), "persistPermissionSettings must sync the flag");
+  assert.ok(appSource.includes("DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES"), "default prefix list must exist");
+  // No native dialogs are introduced by this feature.
+  const permissionsSection = appSource.slice(appSource.indexOf('settingsTab === "Permissions"'), appSource.indexOf('settingsTab === "Memory"'));
+  assert.ok(!permissionsSection.includes("window.alert("), "no window.alert in Permissions");
+  assert.ok(!permissionsSection.includes("window.confirm("), "no window.confirm in Permissions");
+});

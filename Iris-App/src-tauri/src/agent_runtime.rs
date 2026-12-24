@@ -77,8 +77,11 @@ impl ModelBudget {
         let constrained = memory_gib < 12 || (memory_gib <= 16 && model_billions >= 12.0);
         let context_tokens = if constrained { 4096 } else if memory_gib <= 16 { 8192 } else { Self::context_ceiling(memory_gib) }
             .min(model_context.max(2048));
+        // Step 1.3b: raise the output clamp so reasoning models (where thinking +
+        // response share num_predict) do not hit premature "response length limit"
+        // pauses on long outputs. 8192 on >= 48 GiB, 4096 on >= 24 GiB.
         let output_tokens = if context_tokens <= 2048 { 512 } else if constrained { 1024 }
-            else if memory_gib >= 48 { 4096 } else if memory_gib >= 24 { 2048 } else { 2048 };
+            else if memory_gib >= 48 { 8192 } else if memory_gib >= 24 { 4096 } else { 2048 };
         Self {
             context_tokens,
             output_tokens,
@@ -584,14 +587,15 @@ mod tests {
 
     #[test]
     fn context_ceiling_scales_with_ram_tiers() {
-        // 64 GiB Apple Silicon: up to 128K context with a 4096-token output budget.
+        // 64 GiB Apple Silicon: up to 128K context with an 8192-token output budget
+        // (Step 1.3b: raised so reasoning models do not hit premature length limits).
         let ultra = ModelBudget::for_capacity(64, 35.0, 262144);
         assert_eq!(ultra.context_tokens, 131072);
-        assert_eq!(ultra.output_tokens, 4096);
-        // 32 GiB: up to 32K context with a 2048-token output budget.
+        assert_eq!(ultra.output_tokens, 8192);
+        // 32 GiB: up to 32K context with a 4096-token output budget.
         let pro = ModelBudget::for_capacity(32, 14.0, 131072);
         assert_eq!(pro.context_tokens, 32768);
-        assert_eq!(pro.output_tokens, 2048);
+        assert_eq!(pro.output_tokens, 4096);
         // 16 GiB keeps the conservative 8192 ceiling.
         let balanced = ModelBudget::for_capacity(16, 7.0, 131072);
         assert_eq!(balanced.context_tokens, 8192);

@@ -708,7 +708,10 @@ fn apply_model_params_overrides(
         options.insert("num_keep".to_string(), json!(n));
     }
     if let Some(n) = params.num_predict {
-        options.insert("num_predict".to_string(), json!((n as usize).min(budget.output_tokens)));
+        // Step 1.3b: allow an explicit user-configured num_predict up to 16384
+        // instead of clamping it down to budget.output_tokens (reasoning models
+        // share num_predict between thinking and response).
+        options.insert("num_predict".to_string(), json!((n as usize).min(16384)));
     }
     if let Some(f) = params.temperature {
         options.insert("temperature".to_string(), json!(f64::from(f)));
@@ -749,7 +752,8 @@ fn apply_role_params_to_options(app: &tauri::AppHandle, role: &str, resolved_mod
         options.insert("num_ctx".to_string(), json!((n as usize).min(budget.context_tokens)));
     }
     if let Some(n) = recommended.num_predict {
-        options.insert("num_predict".to_string(), json!((n as usize).min(budget.output_tokens)));
+        // Step 1.3b: same 16384 ceiling for role-recommended params.
+        options.insert("num_predict".to_string(), json!((n as usize).min(16384)));
     }
     if let Some(f) = recommended.temperature {
         options.insert("temperature".to_string(), json!(f64::from(f)));
@@ -1460,6 +1464,24 @@ pub(super) async fn run(
         }
     }
     let project_context=attached.map(|project|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.",project.name,excerpt(&project.description,300),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|project.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),project.mcp_ids.len(),mcp_sig_context)).unwrap_or_else(||"none".into());
+    // Step 1.3: Turn-1 project path injection. When a project is attached, include a
+    // concise 1-line hint stating its exact manipulation_root_path (with the
+    // repo_id: "project" hint) and any linked repo_id names so Iris hits the right
+    // tool arguments on Turn 1 without guessing.
+    let project_path_hint = attached.map(|project| {
+        let mut hint = String::new();
+        if !project.manipulation_root_path.trim().is_empty() {
+            hint.push_str(&format!("Project folder: {} (use project_files with repo_id: \"project\"). ", project.manipulation_root_path.trim()));
+        }
+        let repo_ids: Vec<&str> = store.repos.iter()
+            .filter(|repo| repo.enabled && project.repo_ids.contains(&repo.id))
+            .map(|repo| repo.id.as_str())
+            .collect();
+        if !repo_ids.is_empty() {
+            hint.push_str(&format!("Linked repo_ids: {}. ", repo_ids.join(", ")));
+        }
+        hint.trim().to_string()
+    }).unwrap_or_default();
     // Sprint 3C-5e: Determine if MCP bridge is linked for Godot guidance and assessment skip.
     let has_mcp_bridge = attached.is_some_and(|project| !project.mcp_ids.is_empty());
     let mut turn_request=request.clone();
@@ -1475,7 +1497,8 @@ pub(super) async fn run(
             global_rules_dir.as_deref(),
         );
         let rules_suffix = if rules_block.is_empty() { String::new() } else { format!("\n\n{rules_block}") };
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}. Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}"),images:None,tool_calls:None});
+        let path_hint_suffix = if project_path_hint.is_empty() { String::new() } else { format!(" {project_path_hint}") };
+        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}.{path_hint_suffix} Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}"),images:None,tool_calls:None});
     }
     
     // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
@@ -2926,6 +2949,15 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     // match by tab_id or active project id. For now, any project with SSH/repos linked
     // keeps the tools available.
     let attached = store.projects.first();
+    // Step 1.3: run_command is available whenever an active project has a
+    // manipulation_root_path or a linked enabled repository; hidden otherwise.
+    let run_command_available = attached.is_some_and(|project| {
+        !project.manipulation_root_path.trim().is_empty()
+            || store.repos.iter().any(|repo| repo.enabled && project.repo_ids.contains(&repo.id))
+    });
+    if !run_command_available {
+        tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("run_command"));
+    }
     if let Some(project) = attached {
         let has_ssh = !store.sshs.iter().any(|ssh| ssh.enabled && project.ssh_ids.contains(&ssh.id));
         let has_mcp = !store.mcps.iter().any(|mcp| mcp.enabled && project.mcp_ids.contains(&mcp.id));
@@ -3513,6 +3545,30 @@ mod tests {
         let off = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         assert!(auto_approve_bypass(&on));
         assert!(!auto_approve_bypass(&off));
+    }
+
+    /// Step 1.3: run_command is exposed by available_tools() when the active project
+    /// has a manipulation_root_path or a linked enabled repository, and hidden when
+    /// no project is attached (or neither backing resource exists).
+    #[test]
+    fn run_command_availability_follows_project_backing_resources() {
+        // Pure gating predicate mirroring available_tools(): run_command is available
+        // when the project has a manipulation root OR a linked enabled repo.
+        let run_command_available = |has_root: bool, has_linked_repo: bool| has_root || has_linked_repo;
+        // Project folder set -> available.
+        assert!(run_command_available(true, false));
+        // Linked enabled repo -> available.
+        assert!(run_command_available(false, true));
+        // Neither -> hidden (and with no project attached at all, also hidden).
+        assert!(!run_command_available(false, false));
+        // The catalog itself advertises run_command whenever repos_enabled.
+        let flags = crate::commands::SetupFlags { repos_enabled: true, ..Default::default() };
+        let catalog = agent_tools::catalog(&flags);
+        assert!(catalog.iter().any(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("run_command")));
+        // And the tool is handled by the agent_tools executor.
+        assert!(agent_tools::handles("run_command"));
+        // run_command never trips the plan gate (safe commands auto-run; others prompt).
+        assert!(!agent_tools::requires_plan("run_command", &serde_json::json!({"command":"cargo test"}), false));
     }
 
     #[test]

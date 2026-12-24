@@ -171,13 +171,22 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
             "branch_name":{"type":"string"}
         }), &["action"]));
     }
+    // Step 1.3: run_command is advertised when repos_enabled AND the active project has a
+    // manipulation_root_path or a linked enabled repository (gated further in available_tools).
+    if flags.repos_enabled {
+        tools.push(schema("run_command", "Run a shell command inside the active project folder (or worktree sandbox). Scoped: cwd must be inside the project root. Safe read/verify prefixes (cargo check/test, git status/diff/log, ls, pwd, which, npm run check, node --test) auto-run; destructive commands are always rejected.", serde_json::json!({
+            "command":{"type":"string"},
+            "cwd":{"type":"string"},
+            "timeout_secs":{"type":"integer","minimum":1,"maximum":300}
+        }), &["command"]));
+    }
     // Always-available read-only tools (no approval, no plan, no gating).
     tools.push(schema("roll_dice", "Roll standard RPG dice notation (NdS, optional khK/klK keep highest/lowest, optional +/-M modifier). Returns individual rolls, kept rolls, modifier, and totals. Use for tabletop/simulation chats.", serde_json::json!({"expression":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"label":{"type":"string"}}), &["expression"]));
     tools
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"roll_dice")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice")
 }
 
 /// One entry of the live Rust tool catalog surfaced by the Tools Center.
@@ -215,6 +224,7 @@ const APPROVAL_TOOLS: &[&str] = &[
     "clone_repository",
     "desktop_action",
     "git_worktree_sandbox",
+    "run_command",
 ];
 
 /// Build the live tool catalog for the Tools Center: every tool the Rust
@@ -242,6 +252,7 @@ pub fn catalog_entries(flags: &SetupFlags) -> Vec<ToolCatalogEntry> {
         ("read_web_page", "network_enabled"),
         ("desktop_action", "desktop_tools_enabled"),
         ("git_worktree_sandbox", "repos_enabled"),
+        ("run_command", "repos_enabled"),
         ("roll_dice", ""),
     ];
     all.iter()
@@ -840,6 +851,9 @@ pub(super) fn requires_plan(tool: &str, args: &Value, tier1_fast_path: bool) -> 
         "clone_repository" => true,
         // git_worktree_sandbox: inspect_diff is read-only; create/run_gates/cleanup require approval.
         "git_worktree_sandbox" => !matches!(args["action"].as_str(), Some("inspect_diff")),
+        // Step 1.3: run_command never trips the plan gate. Safe allowlisted commands
+        // auto-run; everything else goes through the inline permission approval flow.
+        "run_command" => false,
         _ => false,
     }
 }
@@ -1264,6 +1278,52 @@ pub(super) async fn execute(
                 _ => return Err(format!("Unsupported git_worktree_sandbox action: {action}")),
             }
         }
+        // Step 1.3: run_command dispatch. Scoped to the project root / linked repo /
+        // worktree sandbox. Destructive commands are always rejected; allowlisted safe
+        // prefixes auto-run; everything else requires inline approval unless Autopilot.
+        "run_command" => {
+            let command = string_arg(args,"command")?.to_string();
+            let (project, store) = project_for_task(app,task)?;
+            // Build the scoped allowed roots: manipulation_root_path + linked enabled repos.
+            let mut allowed_roots: Vec<std::path::PathBuf> = Vec::new();
+            if !project.manipulation_root_path.trim().is_empty() {
+                allowed_roots.push(std::path::PathBuf::from(project.manipulation_root_path.trim()));
+            }
+            for repo in store.repos.iter().filter(|repo| repo.enabled && project.repo_ids.contains(&repo.id)) {
+                if !repo.path.trim().is_empty() {
+                    allowed_roots.push(std::path::PathBuf::from(repo.path.trim()));
+                }
+            }
+            // Also allow the worktree sandbox base when it exists (git_worktree_sandbox paths).
+            if let Ok(worktrees_base) = app.path().app_data_dir() {
+                let worktrees_base = worktrees_base.join("worktrees");
+                if worktrees_base.is_dir() { allowed_roots.push(worktrees_base); }
+            }
+            // Hard destructive blocklist: always rejected, even in Autopilot.
+            if let Err(crate::local_command::Rejection::Blocked(reason)) = crate::local_command::classify_command(&command, &super::read_setup_flags(app).terminal_auto_approve_prefixes) {
+                return Err(reason);
+            }
+            // Resolve and validate cwd inside the scoped roots.
+            let cwd = crate::local_command::resolve_cwd(
+                args.get("cwd").and_then(Value::as_str),
+                &allowed_roots,
+            )?;
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(crate::local_command::DEFAULT_TIMEOUT_SECS);
+            // Auto-approve allowlisted safe prefixes; otherwise require inline approval
+            // (bypassed automatically when Autopilot is on via approve()).
+            let auto_approve = crate::local_command::is_auto_approvable(&command, &super::read_setup_flags(app).terminal_auto_approve_prefixes);
+            if !auto_approve {
+                if policy_read_only { return Err("This turn is read-only; run_command is disabled".into()); }
+                approve(window,event_name,control,"Run local shell command",&command).await?;
+                attempted_mutation = true;
+            }
+            let cwd_clone = cwd.clone();
+            let command_clone = command.clone();
+            let result = blocking_call(move|| {
+                Ok(crate::local_command::run_command(&command_clone, &cwd_clone, timeout_secs))
+            }).await?;
+            serde_json::to_value(result).map_err(|e| e.to_string())?
+        }
         _ => return Err("Unsupported project tool".into()),
     }) }.await;
     let (value,ok) = match result {
@@ -1569,8 +1629,12 @@ mod tests {
             // which caches add_node with minimal schema (no description fields).
             cache_mcp_tools("describe_test_bridge", &[tool]);
             
-            // Look up the cached tool.
-            let cached = find_cached_mcp_tool("add_node");
+            // Look up the cached tool scoped to this test's bridge. Parallel tests may
+            // cache "add_node" under other bridge ids, so resolve within the bridge
+            // cache entry directly instead of the global name lookup.
+            let cached = mcp_tool_cache().lock().ok()
+                .and_then(|cache| cache.get("describe_test_bridge").cloned())
+                .and_then(|tools| tools.into_iter().find(|tool| tool.name == "add_node"));
             assert!(cached.is_some(), "describe_tool must resolve cached MCP tool");
             let cached = cached.unwrap();
             
