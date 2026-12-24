@@ -1310,7 +1310,7 @@ button {
 
 .settings-subtab-bar {
   display: flex;
-  gap: 12px;
+  gap: 9px;
   justify-content: center;
   align-items: center;
   flex-wrap: wrap;
@@ -1427,14 +1427,15 @@ button {
   color: #eee;
   border: 1.5px solid var(--app-border, #333);
   border-bottom: 2px solid transparent;
-  font-size: 1rem;
-  padding: 7px 22px;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 8px 16px;
   border-radius: 8px 8px 0 0;
   cursor: pointer;
-  transition: 
-    border-color 0.2s, 
-    color 0.2s, 
-    background 0.2s, 
+  transition:
+    border-color 0.2s,
+    color 0.2s,
+    background 0.2s,
     box-shadow 0.2s;
   box-shadow: 0 2px 6px 0 rgba(0,0,0,0.08);
 }
@@ -1449,7 +1450,7 @@ button {
   color: #3a7afe;
   border-bottom: 2px solid #3a7afe;
   background: var(--app-tab-active-bg, #181818);
-  font-weight: bold;
+  font-weight: 600;
   border-color: #3a7afe #3a7afe var(--app-tab-active-bg, #181818) #3a7afe;
   z-index: 1;
 }
@@ -1996,9 +1997,9 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .llm-settings-card, .chat-root.light-theme .llm-settings-card { width: min(1240px, calc(100% - 32px)); max-width: 1240px; box-sizing: border-box; background: transparent !important; border: 0 !important; border-radius: 0; box-shadow: none; }
 .llm-settings-card h3, .llm-settings-card h4 { color: var(--app-text); }
 .llm-settings-card p { color: var(--app-muted); }
-.settings-subtab-bar { gap: 5px; background: transparent; border-bottom: 1px solid var(--app-border); flex-wrap: wrap; }
-.settings-subtab { font-size: 12px; color: var(--app-muted); border-radius: 5px 5px 0 0; background: transparent; }
-.settings-subtab.active, .chat-root.light-theme .settings-subtab.active { color: var(--app-accent); background: var(--app-tab-active-bg); border-color: transparent; box-shadow: inset 0 -2px var(--app-accent); }
+.settings-subtab-bar { gap: 9px; background: transparent; border-bottom: 1px solid var(--app-border); flex-wrap: wrap; }
+.settings-subtab { font-size: 14px; font-weight: 500; color: var(--app-muted); border-radius: 5px 5px 0 0; background: transparent; }
+.settings-subtab.active, .chat-root.light-theme .settings-subtab.active { color: var(--app-accent); font-weight: 600; background: var(--app-tab-active-bg); border-color: transparent; box-shadow: inset 0 -2px var(--app-accent); }
 .autonomous-panel { background: linear-gradient(160deg,rgba(var(--app-accent-rgb),0.04),transparent 40%),var(--app-panel-bg); color: var(--app-text); padding: 16px; }
 .autonomous-panel:not(.collapsed) { width: 376px; flex: 0 0 376px; max-width: 42vw; }
 .autonomous-task-top-actions { gap: 3px; }
@@ -2136,7 +2137,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   .chat-input-row { padding: 12px; }
   .settings-container { padding: 12px !important; }
   .llm-settings-card { padding: 12px 0 !important; min-width: 0 !important; }
-  .settings-subtab { padding: 7px 9px; }
+  .settings-subtab { padding: 8px 12px; }
   .agent-progress-strip { padding: 8px 12px; gap: 7px; }
   .agent-network-state { display: none; }
   .service-facts { grid-template-columns: 1fr; }

@@ -13014,9 +13014,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <RuntimesPanel />
         </div>
       )}
-      {currentTab?.type === "settings" && (
+      {(currentTab?.type === "settings" || currentTab?.type === "workspace") && (
         <div className="settings-container">
-          {settingsTab === "General" && (
+          {currentTab?.type === "settings" && settingsTab === "General" && (
             <div className="llm-settings-card">
               <h3>General</h3>
               <p>Customize appearance and persona wiring for this app instance.</p>
@@ -13292,7 +13292,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
             </div>
           )}
-          {settingsTab === "Permissions" && (
+          {currentTab?.type === "settings" && settingsTab === "Permissions" && (
             <div className="llm-settings-card">
               <h3>Permissions</h3>
               <p>Control how Iris asks for approval before acting. These settings sync 1:1 with the chat-footer Auto-approve popover.</p>
@@ -13388,7 +13388,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Memory" && (
+          {currentTab?.type === "settings" && settingsTab === "Memory" && (
             <div className="llm-settings-card">
               <h3>Memory</h3>
               <p>Universal cross-project memory, the IrisWeb inspector, and the Cognitive Doc transparency editor.</p>
@@ -13513,7 +13513,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Identity" && (
+          {currentTab?.type === "settings" && settingsTab === "Identity" && (
             <div className="llm-settings-card">
               <h3>Identity</h3>
               <p>Core persona, user persona overlay, and companion identity wiring for this app instance.</p>
@@ -13562,7 +13562,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {workspaceTab === "Repos" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Repos" && (
             <div className="llm-settings-card">
               <h3>Repositories</h3>
               <p>Add one or more repository folders, then choose files/folders Iris should reference. Repositories are reference-only and are not used as the direct write root.</p>
@@ -13946,7 +13946,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {workspaceTab === "Projects" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Projects" && (
             <div className="llm-settings-card">
               <h3>Projects</h3>
               <p>
@@ -13993,7 +13993,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </span>
                 )}
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "min(72vh, 760px)", overflowY: "auto", overflowX: "hidden", paddingRight: 4 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {repoStore.projects.map((project) => {
                   const linkedRepos = repoStore.repos.filter((r) => project.repoIds.includes(r.id));
                   const availableEntries = linkedRepos.flatMap((r) => r.entries.filter((e) => r.selectedEntryIds.includes(e.id)));
@@ -14422,7 +14422,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {workspaceTab === "Bridges" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Bridges" && (
             <div className="llm-settings-card">
               <h3>Bridge Connections</h3>
               <p>
@@ -14783,7 +14783,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Network" && (
+          {currentTab?.type === "settings" && settingsTab === "Network" && (
             <div className="llm-settings-card">
               <h3>Network</h3>
               <p style={{ color: isLightMode ? "#7a531b" : "#ffd9a3", fontWeight: 700 }}>
@@ -14920,7 +14920,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "LLMs" && (
+          {currentTab?.type === "settings" && settingsTab === "LLMs" && (
             <div className="llm-settings-card">
               <h3>Model Files</h3>
               <RoutingPanel />
@@ -15266,7 +15266,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
             </div>
           )}
-          {workspaceTab === "Devices" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Devices" && (
             <>
               <ServerSettings />
             <div className="llm-settings-card runtime-preferences">
@@ -15349,35 +15349,6 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </details>}
             </div>
             </>
-          )}
-        </div>
-      )}
-
-      {currentTab?.type === "workspace" && (
-        <div className="settings-container">
-          {workspaceTab === "Projects" && (
-            <div className="llm-settings-card">
-              <h3>Projects</h3>
-              <p>Workspace projects with memory, files, and agent context.</p>
-            </div>
-          )}
-          {workspaceTab === "Repos" && (
-            <div className="llm-settings-card">
-              <h3>Repos</h3>
-              <p>Reference repositories indexed for codebase search.</p>
-            </div>
-          )}
-          {workspaceTab === "Bridges" && (
-            <div className="llm-settings-card">
-              <h3>Bridges</h3>
-              <p>MCP and SSH bridges connected to this workspace.</p>
-            </div>
-          )}
-          {workspaceTab === "Devices" && (
-            <div className="llm-settings-card">
-              <h3>Devices</h3>
-              <p>Paired devices and runtime notifications for this workspace.</p>
-            </div>
           )}
         </div>
       )}

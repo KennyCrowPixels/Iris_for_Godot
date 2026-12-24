@@ -441,3 +441,23 @@ test("code block markup uses a header bar with language label, Copy button, and 
   assert.ok(/\.code-copy-btn\.copied\s*\{/.test(css), "copied state must be styled");
   assert.ok(css.includes(".chat-root.light-theme .code-copy-btn"), "light theme must style the copy button");
 });
+
+test("workspace macrotab gates real panels and placeholder stub is removed", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The old placeholder stub must be gone.
+  assert.ok(!appSource.includes("Workspace projects with memory, files, and agent context."), "placeholder stub must be removed");
+  // Real workspace panels are gated by currentTab?.type === "workspace" && workspaceTab === "<Tab>".
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Projects"'), "Projects panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Repos"'), "Repos panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Bridges"'), "Bridges panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Devices"'), "Devices panel must be gated by workspace macrotab");
+  // Settings panels are gated by currentTab?.type === "settings" && settingsTab === "<Tab>".
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "General"'), "General panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Identity"'), "Identity panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Memory"'), "Memory panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "LLMs"'), "LLMs panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Permissions"'), "Permissions panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Network"'), "Network panel must be gated by settings macrotab");
+  // The shared outer wrapper covers both settings and workspace.
+  assert.ok(appSource.includes('(currentTab?.type === "settings" || currentTab?.type === "workspace")'), "shared wrapper must cover settings and workspace");
+});

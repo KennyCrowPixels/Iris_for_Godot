@@ -70,16 +70,33 @@ export function RuntimesPanel() {
             // The embedder probe targets the local Ollama endpoint when configured.
             return {
               ...row,
-              status: embedderOk ? "ready" : "checking",
+              status: embedderOk ? "ready" : "missing",
               detail: embedderOk ? `${report.embedder.latencyMs ?? 0} ms • ${report.embedder.detail || "reachable"}` : "probe inconclusive",
+            };
+          }
+          // Runtimes without a live backend probe yet resolve cleanly.
+          if (row.id === "basalt-ada" || row.id === "basalt" || row.id === "strata" || row.id === "uv") {
+            return {
+              ...row,
+              status: "missing",
+              detail: "Local detection & installer wired in Phase 2",
             };
           }
           return row;
         })
       );
     } catch (e: any) {
-      // Probe failure simply leaves rows in "checking"; never alert.
+      // Probe failure resolves all rows to "missing" so no card stays stuck.
       console.warn("Runtime probe failed", e);
+      setRuntimes((prev) =>
+        prev.map((row) => ({
+          ...row,
+          status: "missing",
+          detail: row.id === "basalt-ada" || row.id === "basalt" || row.id === "strata" || row.id === "uv"
+            ? "Local detection & installer wired in Phase 2"
+            : "probe failed",
+        }))
+      );
     } finally {
       setProbing(false);
     }
