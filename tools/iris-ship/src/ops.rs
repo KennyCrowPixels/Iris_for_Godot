@@ -411,13 +411,12 @@ pub fn find_built_bundle(app_dir: &Path) -> Result<PathBuf, String> {
     let base = app_dir.join("src-tauri").join("target").join("release").join("bundle");
     #[cfg(target_os = "macos")]
     {
-        let dmgs = list_dir_filtered(&base.join("dmg"), |n| n.ends_with(".dmg"))?;
-        if let Some(newest) = newest_by_mtime(dmgs) {
-            return Ok(newest);
-        }
-        // .app bundle also acceptable for swap
         let apps = list_dir_filtered(&base.join("macos"), |n| n.ends_with(".app"))?;
         if let Some(newest) = newest_by_mtime(apps) {
+            return Ok(newest);
+        }
+        let dmgs = list_dir_filtered(&base.join("dmg"), |n| n.ends_with(".dmg"))?;
+        if let Some(newest) = newest_by_mtime(dmgs) {
             return Ok(newest);
         }
         Err("no .dmg or .app found under src-tauri/target/release/bundle".into())
@@ -591,18 +590,31 @@ pub fn swap_bundle(root: &Path, bundle: &Path) -> Result<(), String> {
     let name = product_name(root);
     #[cfg(target_os = "macos")]
     {
-        // Prefer the .app inside the dmg volume if we only have a dmg: mount it.
-        let app_src = if bundle.extension().map(|e| e == "dmg").unwrap_or(false) {
-            mount_dmg_and_find_app(bundle, &name)?
+        let (app_src, mounted_mp) = if bundle.extension().map(|e| e == "dmg").unwrap_or(false) {
+            let (src, mp) = mount_dmg_to_temp(bundle, &name)?;
+            (src, Some(mp))
         } else if bundle.extension().map(|e| e == "app").unwrap_or(false) {
-            Some(bundle.to_path_buf())
+            (Some(bundle.to_path_buf()), None)
         } else {
             return Err(format!("unsupported macOS bundle: {}", bundle.display()));
         };
-        let app_src = app_src.ok_or("could not locate .app inside dmg")?;
-        let dest = PathBuf::from("/Applications").join(format!("{name}.app"));
-        let _ = std::fs::remove_dir_all(&dest);
-        copy_tree(&app_src, &dest).map_err(|e| format!("swap copy failed: {e}"))?;
+        let copy_res = match app_src {
+            Some(src) => {
+                let dest = PathBuf::from("/Applications").join(format!("{name}.app"));
+                let _ = std::fs::remove_dir_all(&dest);
+                copy_tree(&src, &dest)
+                    .map_err(|e| format!("swap copy failed: {e}"))
+                    .map(|_| dest)
+            }
+            None => Err("could not locate .app inside dmg".into()),
+        };
+        if let Some(mp) = mounted_mp {
+            let _ = Command::new("hdiutil")
+                .args(["detach", &mp.to_string_lossy(), "-quiet"])
+                .status();
+            let _ = std::fs::remove_dir(&mp);
+        }
+        let dest = copy_res?;
         refresh_macos_icon_cache(&dest);
     }
     #[cfg(target_os = "windows")]
@@ -661,35 +673,46 @@ fn touch_bundle(bundle: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn mount_dmg_and_find_app(dmg: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+fn mount_dmg_to_temp(dmg: &Path, name: &str) -> Result<(Option<PathBuf>, PathBuf), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mount_point = std::env::temp_dir().join(format!("iris-ship-dmg-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&mount_point).map_err(|e| e.to_string())?;
     let out = Command::new("hdiutil")
-        .args(["attach", "-nobrowse", "-quiet", &dmg.to_string_lossy()])
+        .args([
+            "attach",
+            "-nobrowse",
+            "-quiet",
+            "-mountpoint",
+            &mount_point.to_string_lossy(),
+            &dmg.to_string_lossy(),
+        ])
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir(&mount_point);
+            e.to_string()
+        })?;
     if !out.status.success() {
+        let _ = std::fs::remove_dir(&mount_point);
         return Err("hdiutil attach failed".into());
     }
-    // Find the mount point via `hdiutil info` is overkill; scan /Volumes.
-    let vol_entry = std::fs::read_dir("/Volumes")
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .find(|e| {
-            e.path()
-                .join(format!("{name}.app"))
-                .is_dir()
-        });
-    let result = vol_entry.map(|e| e.path().join(format!("{name}.app")));
-    let _ = Command::new("hdiutil")
-        .args(["detach", "/Volumes", "-quiet"])
-        .status();
-    Ok(result)
+    let app = mount_point.join(format!("{name}.app"));
+    Ok((app.is_dir().then_some(app), mount_point))
 }
 
 /// Launch detached, watch for `watch` seconds, auto-rollback on immediate crash.
 pub fn launch_and_watch(root: &Path, watch: Duration) -> Result<(), String> {
     let name = product_name(root);
     #[cfg(target_os = "macos")]
-    let exe = PathBuf::from("/Applications").join(format!("{name}.app")).join("Contents/MacOS").join(&name);
+    let exe = [
+        PathBuf::from("/Applications").join(format!("{name}.app")).join("Contents/MacOS").join(&name),
+        PathBuf::from("/Applications").join(format!("{name}.app")).join("Contents/MacOS").join("iris-app"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| PathBuf::from("/Applications").join(format!("{name}.app")).join("Contents/MacOS").join("iris-app"));
     #[cfg(target_os = "windows")]
     let exe = [
         windows_install_dir(&name).join(format!("{name}.exe")),
