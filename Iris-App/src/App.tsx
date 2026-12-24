@@ -57,11 +57,14 @@ import { summarizeExchange } from "./lib/summarize";
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
-  settingsGroupForTab,
+  macrotabForChildTab,
+  sanitizeChildTabForMacrotab,
+  MACROTAB_DEFAULT_SUBTAB,
   prependProject,
   copyCodeBlockToClipboard,
-  type SettingsTabKey,
-  type SettingsGroup,
+  type MacrotabType,
+  type SettingsChildTab,
+  type WorkspaceChildTab,
 } from "./lib/navigation";
 
 declare global {
@@ -847,14 +850,14 @@ function buildConversationMessages(
   return result;
 }
 
-// Top-level destination groups (Step 1.2) — SETTINGS_CHILD_TABS,
-// WORKSPACE_CHILD_TABS, SettingsTabKey, and settingsGroupForTab live in
+// Top-level macrotabs (Step 1.2) — SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS,
+// macrotabForChildTab, and sanitizeChildTabForMacrotab live in
 // ./lib/navigation so they are unit-testable outside the bundler.
 
 type Tab = {
   id: number;
   title: string;
-  type: "chat" | "settings" | "tools" | "agent-stats";
+  type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats";
   messages?: Message[];
   promptHistory?: string[];
 };
@@ -9333,20 +9336,53 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     } catch {}
   }
 
-  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("General");
-  const [settingsGroup, setSettingsGroup] = useState<SettingsGroup>("settings");
+  // Step 1.2: Settings, Workspace, and Runtimes are three completely separate
+  // top-level macrotabs, each with its own independent child-tab state so
+  // switching tabs never leaks content across macrotabs.
+  const [settingsTab, setSettingsTab] = useState<SettingsChildTab>("General");
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceChildTab>("Projects");
   const [lastCreatedProjectName, setLastCreatedProjectName] = useState<string | null>(null);
 
-  // Opens (or focuses) the settings tab and jumps to a specific child tab/group.
-  function openSettingsTabAt(key: SettingsTabKey) {
-    setSettingsGroup(settingsGroupForTab(key));
-    setSettingsTab(key);
-    handleSettings();
+  // Open-or-focus helper: opens the macrotab as its own closeable tab in the
+  // top tab bar (or focuses it if already open) without touching any other
+  // open macrotab. `subTab` deep-links to a specific child tab.
+  function openMacrotab(macrotab: MacrotabType, subTab?: SettingsChildTab | WorkspaceChildTab) {
+    if (menuLocked) return;
+    if (macrotab === "settings") setSettingsTab(sanitizeChildTabForMacrotab("settings", subTab) as SettingsChildTab);
+    if (macrotab === "workspace") setWorkspaceTab(sanitizeChildTabForMacrotab("workspace", subTab) as WorkspaceChildTab);
+    const existing = tabs.find(tab => tab.type === macrotab);
+    if (existing) {
+      if (tabs[tabs.length - 1].id !== existing.id) {
+        setTabs([
+          ...tabs.filter(tab => tab.id !== existing.id),
+          existing
+        ]);
+      }
+      setActiveTab(existing.id);
+      return;
+    }
+    if (tabs.length >= 10) return;
+    const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+    const title = macrotab === "settings" ? "Settings" : macrotab === "workspace" ? "Workspace" : "Runtimes";
+    setTabs([...tabs, { id: newId, title, type: macrotab }]);
+    setActiveTab(newId);
   }
 
-  // Load codebase index status when the Repos settings tab is open.
+  function openSettingsTab(subTab?: SettingsChildTab) {
+    openMacrotab("settings", subTab);
+  }
+
+  function openWorkspaceTab(subTab?: WorkspaceChildTab) {
+    openMacrotab("workspace", subTab);
+  }
+
+  function openRuntimesTab() {
+    openMacrotab("runtimes");
+  }
+
+  // Load codebase index status when the Workspace -> Repos tab is open.
   useEffect(() => {
-    if (settingsTab !== "Repos" || repoStore.repos.length === 0) return;
+    if (workspaceTab !== "Repos" || repoStore.repos.length === 0) return;
     void (async () => {
       try {
         const status = await invoke<{ totalChunks: number; connected: boolean; detail: string }> ("get_codebase_index_status", {});
@@ -9360,27 +9396,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         // Silently ignore; status will remain "unknown"
       }
     })();
-  }, [settingsTab, repoStore.repos.length]);
-
-  function handleSettings() {
-    if (menuLocked) return;
-    const existingSettingsTab = tabs.find(tab => tab.type === "settings");
-    if (existingSettingsTab) {
-      if (tabs[tabs.length - 1].id !== existingSettingsTab.id) {
-        setTabs([
-          ...tabs.filter(tab => tab.id !== existingSettingsTab.id),
-          existingSettingsTab
-        ]);
-      }
-      setActiveTab(existingSettingsTab.id);
-    } else {
-      if (tabs.length >= 10) return;
-      const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
-      const newSettingsTab: Tab = { id: newId, title: "Settings", type: "settings" };
-      setTabs([...tabs, newSettingsTab]);
-      setActiveTab(newId);
-    }
-  }
+  }, [workspaceTab, repoStore.repos.length]);
 
   function handleToolsCenter() {
     if (menuLocked) return;
@@ -9878,7 +9894,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   async function handleCloseTab(tabId: number) {
     const tabObj = tabs.find(t => t.id === tabId);
-    if (tabObj?.type === "settings" || tabObj?.type === "tools" || tabObj?.type === "agent-stats") {
+    if (tabObj?.type === "settings" || tabObj?.type === "workspace" || tabObj?.type === "runtimes" || tabObj?.type === "tools" || tabObj?.type === "agent-stats") {
       setTabs(prevTabs => {
         const idx = prevTabs.findIndex(tab => tab.id === tabId);
         const newTabs = prevTabs.filter(tab => tab.id !== tabId);
@@ -11669,7 +11685,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function openProjectsTabFromChat() {
-    openSettingsTabAt("Projects");
+    openWorkspaceTab("Projects");
   }
 
   return (
@@ -11746,9 +11762,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               onClick={e => e.stopPropagation()}
               onMouseLeave={() => { setOpenMenu(null); setOpenSubmenu(null); }}
             >
-              <div className="dropdown-item" onClick={() => { openSettingsTabAt("General"); setOpenMenu(null); }} title="Open Iris settings: appearance, identity, memory, LLMs, permissions, and network">Settings</div>
-              <div className="dropdown-item" onClick={() => { openSettingsTabAt("Projects"); setOpenMenu(null); }} title="Manage projects, reference repos, MCP bridges, and devices">Workspace</div>
-              <div className="dropdown-item" onClick={() => { openSettingsTabAt("Runtimes"); setOpenMenu(null); }} title="View detected local inference runtimes and sidecars">Runtimes</div>
+              <div className="dropdown-item" onClick={() => { openSettingsTab(); setOpenMenu(null); }} title="Open Iris settings: appearance, identity, memory, LLMs, permissions, and network">Settings</div>
+              <div className="dropdown-item" onClick={() => { openWorkspaceTab(); setOpenMenu(null); }} title="Manage projects, reference repos, MCP bridges, and devices">Workspace</div>
+              <div className="dropdown-item" onClick={() => { openRuntimesTab(); setOpenMenu(null); }} title="View detected local inference runtimes and sidecars">Runtimes</div>
               <div className="dropdown-item" onClick={handleToolsCenter} title="Browse and manage available tools, bridges, and integrations">Tools Center</div>
               <div className="dropdown-item" onClick={() => { handleAgentStats(); setOpenMenu(null); }} title="View agent activity metrics and per-turn runtime stats">Agent Stats</div>
               <div className="dropdown-item" onClick={() => { void copyChatActivityLogs(); setOpenMenu(null); }} title="Copy to clipboard all reasoning logs from the open chat log">Copy Reasoning Logs</div>
@@ -11890,7 +11906,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </span>
               )}
             </button>
-            {(tab.type === "chat" || tab.type === "settings" || tab.type === "tools" || tab.type === "agent-stats") && (
+            {(tab.type === "chat" || tab.type === "settings" || tab.type === "workspace" || tab.type === "runtimes" || tab.type === "tools" || tab.type === "agent-stats") && (
               <button
                 className="tab-close"
                 onClick={e => {
@@ -12127,6 +12143,10 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <h2>
           {currentTab?.type === "settings"
             ? `${assistantLabel} • Settings`
+            : currentTab?.type === "workspace"
+            ? `${assistantLabel} • Workspace`
+            : currentTab?.type === "runtimes"
+            ? `${assistantLabel} • Runtimes`
             : currentTab?.type === "tools"
             ? `${assistantLabel} • Tools Center`
             : currentTab?.type === "agent-stats"
@@ -12135,24 +12155,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         </h2>
         {currentTab?.type === "settings" && (
           <div className="settings-subtab-bar">
-            <div className="settings-group-switch" role="tablist" aria-label="Top-level destinations">
-              {([["settings", "Settings"], ["workspace", "Workspace"], ["runtimes", "Runtimes"]] as const).map(([groupKey, groupLabel]) => (
-                <button
-                  key={groupKey}
-                  role="tab"
-                  aria-selected={settingsGroup === groupKey}
-                  className={settingsGroup === groupKey ? "settings-group-tab active" : "settings-group-tab"}
-                  onClick={() => {
-                    setSettingsGroup(groupKey);
-                    if (groupKey === "settings" && !(SETTINGS_CHILD_TABS as readonly string[]).includes(settingsTab)) setSettingsTab("General");
-                    if (groupKey === "workspace" && !(WORKSPACE_CHILD_TABS as readonly string[]).includes(settingsTab)) setSettingsTab("Projects");
-                  }}
-                >
-                  {groupLabel}
-                </button>
-              ))}
-            </div>
-            {settingsGroup === "settings" && SETTINGS_CHILD_TABS.map(subtab => (
+            {SETTINGS_CHILD_TABS.map(subtab => (
               <button
                 key={subtab}
                 className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
@@ -12161,11 +12164,15 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 {subtab}
               </button>
             ))}
-            {settingsGroup === "workspace" && WORKSPACE_CHILD_TABS.map(subtab => (
+          </div>
+        )}
+        {currentTab?.type === "workspace" && (
+          <div className="settings-subtab-bar">
+            {WORKSPACE_CHILD_TABS.map(subtab => (
               <button
                 key={subtab}
-                className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
-                onClick={() => setSettingsTab(subtab)}
+                className={workspaceTab === subtab ? "settings-subtab active" : "settings-subtab"}
+                onClick={() => setWorkspaceTab(subtab)}
               >
                 {subtab}
               </button>
@@ -12978,7 +12985,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           })()}
         </div>
       )}
-      {!hasChatTabs && currentTab?.type !== "settings" && (
+      {!hasChatTabs && currentTab?.type !== "settings" && currentTab?.type !== "workspace" && currentTab?.type !== "runtimes" && (
         <div className="chat-history" ref={historyRef}>
           <div className="empty-state-row">
             <div className="bubble llm empty-state-bubble">
@@ -12993,7 +13000,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               <button
                 type="button"
                 className="setup-btn primary"
-                onClick={() => openSettingsTabAt("Projects")}
+                onClick={() => openWorkspaceTab("Projects")}
               >
                 Open Workspace
               </button>
@@ -13002,11 +13009,13 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <div ref={chatEndRef} />
         </div>
       )}
+      {currentTab?.type === "runtimes" && (
+        <div className="settings-container">
+          <RuntimesPanel />
+        </div>
+      )}
       {currentTab?.type === "settings" && (
         <div className="settings-container">
-          {settingsGroup === "runtimes" && settingsTab === "Runtimes" && (
-            <RuntimesPanel />
-          )}
           {settingsTab === "General" && (
             <div className="llm-settings-card">
               <h3>General</h3>
@@ -13553,7 +13562,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Repos" && (
+          {workspaceTab === "Repos" && (
             <div className="llm-settings-card">
               <h3>Repositories</h3>
               <p>Add one or more repository folders, then choose files/folders Iris should reference. Repositories are reference-only and are not used as the direct write root.</p>
@@ -13937,7 +13946,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Projects" && (
+          {workspaceTab === "Projects" && (
             <div className="llm-settings-card">
               <h3>Projects</h3>
               <p>
@@ -14413,7 +14422,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Bridges" && (
+          {workspaceTab === "Bridges" && (
             <div className="llm-settings-card">
               <h3>Bridge Connections</h3>
               <p>
@@ -15257,7 +15266,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
             </div>
           )}
-          {settingsTab === "Devices" && (
+          {workspaceTab === "Devices" && (
             <>
               <ServerSettings />
             <div className="llm-settings-card runtime-preferences">
@@ -15340,6 +15349,35 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </details>}
             </div>
             </>
+          )}
+        </div>
+      )}
+
+      {currentTab?.type === "workspace" && (
+        <div className="settings-container">
+          {workspaceTab === "Projects" && (
+            <div className="llm-settings-card">
+              <h3>Projects</h3>
+              <p>Workspace projects with memory, files, and agent context.</p>
+            </div>
+          )}
+          {workspaceTab === "Repos" && (
+            <div className="llm-settings-card">
+              <h3>Repos</h3>
+              <p>Reference repositories indexed for codebase search.</p>
+            </div>
+          )}
+          {workspaceTab === "Bridges" && (
+            <div className="llm-settings-card">
+              <h3>Bridges</h3>
+              <p>MCP and SSH bridges connected to this workspace.</p>
+            </div>
+          )}
+          {workspaceTab === "Devices" && (
+            <div className="llm-settings-card">
+              <h3>Devices</h3>
+              <p>Paired devices and runtime notifications for this workspace.</p>
+            </div>
           )}
         </div>
       )}
@@ -15654,7 +15692,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             <AutoApprovePopover
               state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories }}
               onChange={updateAutoApproveState}
-              onOpenSettings={() => { openSettingsTabAt("Permissions"); }}
+              onOpenSettings={() => { openSettingsTab("Permissions"); }}
             />
             {progress && <>
             <button type="button" className="icon-button" title="Open saved task notes" aria-label="Open saved task notes" onClick={async () => {

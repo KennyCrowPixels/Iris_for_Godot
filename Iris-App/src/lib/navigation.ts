@@ -2,19 +2,45 @@
 // Extracted from App.tsx so the pure logic is unit-testable in plain Node
 // (see tests/frontend.test.mjs). App.tsx must import these instead of
 // re-declaring them.
+//
+// Step 1.2 patch: Settings, Workspace, and Runtimes are three completely
+// separate top-level macrotabs (not a nested pill switcher). Each macrotab
+// owns its own child-tab state so switching tabs never leaks content.
 
 export const SETTINGS_CHILD_TABS = ["General", "Identity", "Memory", "LLMs", "Permissions", "Network"] as const;
 export const WORKSPACE_CHILD_TABS = ["Projects", "Repos", "Bridges", "Devices"] as const;
 export type SettingsChildTab = (typeof SETTINGS_CHILD_TABS)[number];
 export type WorkspaceChildTab = (typeof WORKSPACE_CHILD_TABS)[number];
-export type SettingsTabKey = SettingsChildTab | WorkspaceChildTab | "Runtimes";
-export type SettingsGroup = "settings" | "workspace" | "runtimes";
 
-// Maps a settings-tab key to the top-level group that owns it.
-export function settingsGroupForTab(key: SettingsTabKey): SettingsGroup {
-  if ((WORKSPACE_CHILD_TABS as readonly string[]).includes(key)) return "workspace";
-  if (key === "Runtimes") return "runtimes";
-  return "settings";
+// Top-level macrotab types. "runtimes" has NO child tabs — it renders its
+// dedicated panel directly.
+export type MacrotabType = "settings" | "workspace" | "runtimes";
+
+// Per-macrotab child-tab keys (used for independent sub-tab state).
+export type SettingsChildKey = SettingsChildTab;
+export type WorkspaceChildKey = WorkspaceChildTab;
+
+// Maps a child-tab key to the macrotab type that owns it.
+export function macrotabForChildTab(key: SettingsChildTab | WorkspaceChildTab): MacrotabType {
+  return (WORKSPACE_CHILD_TABS as readonly string[]).includes(key) ? "workspace" : "settings";
+}
+
+// Default sub-tab each macrotab opens on when focused without a deep-link.
+export const MACROTAB_DEFAULT_SUBTAB: Record<MacrotabType, SettingsChildTab | WorkspaceChildTab | null> = {
+  settings: "General",
+  workspace: "Projects",
+  runtimes: null,
+};
+
+// Sanitizes a deep-linked child key: returns the key when it belongs to the
+// given macrotab, otherwise the macrotab's default sub-tab.
+export function sanitizeChildTabForMacrotab(
+  macrotab: MacrotabType,
+  key: SettingsChildTab | WorkspaceChildTab | null | undefined,
+): SettingsChildTab | WorkspaceChildTab | null {
+  if (macrotab === "runtimes") return null;
+  if (key && macrotabForChildTab(key) === macrotab) return key;
+  return MACROTAB_DEFAULT_SUBTAB[macrotab];
 }
 
 // Newest-first project prepending: the freshly created project goes to index 0

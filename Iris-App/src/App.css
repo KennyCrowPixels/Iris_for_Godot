@@ -1321,37 +1321,6 @@ button {
   padding-left: 0;
 }
 
-/* Top-level destination switcher (Settings / Workspace / Runtimes) */
-.settings-group-switch {
-  display: inline-flex;
-  gap: 4px;
-  padding: 3px;
-  border: 1px solid var(--app-border, #333);
-  border-radius: 9px;
-  background: var(--app-tab-bg, #202020);
-}
-
-.settings-group-tab {
-  background: none;
-  border: none;
-  color: #b8c3d4;
-  font-size: 0.85rem;
-  font-weight: 600;
-  padding: 5px 14px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-.settings-group-tab:hover {
-  color: #3a7afe;
-}
-
-.settings-group-tab.active {
-  background: #3a7afe;
-  color: #ffffff;
-}
-
 /* Empty no-tabs screen: New Tab hint + Open Workspace CTA */
 .empty-state-row {
   display: flex;
@@ -1826,20 +1795,6 @@ button {
   color: #3a7afe;
   background: var(--app-tab-active-bg);
   border-color: #3a7afe #3a7afe var(--app-tab-active-bg) #3a7afe;
-}
-
-.chat-root.light-theme .settings-group-switch {
-  background: var(--app-tab-bg);
-  border-color: var(--app-border);
-}
-
-.chat-root.light-theme .settings-group-tab {
-  color: #425971;
-}
-
-.chat-root.light-theme .settings-group-tab.active {
-  background: #3a7afe;
-  color: #ffffff;
 }
 
 .chat-root.light-theme .empty-workspace-card {

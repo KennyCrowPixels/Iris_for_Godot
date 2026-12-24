@@ -20,7 +20,7 @@ const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/v
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
 const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
 const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
-const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, settingsGroupForTab, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
+const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -331,28 +331,61 @@ test("agent activity summary shows live step count when running", async () => {
 
 // --- Step 1.2: top-level navigation, empty-tab CTA, newest-first projects, code-block copy ---
 
-test("top-level navigation maps every settings child tab to its owning group", () => {
-  // Settings group owns its own six child tabs.
-  for (const tab of SETTINGS_CHILD_TABS) assert.equal(settingsGroupForTab(tab), "settings", `${tab} must map to settings`);
-  // Workspace group owns Projects/Repos/Bridges/Devices.
+test("top-level navigation maps every child tab to its owning macrotab", () => {
+  // Settings macrotab owns its own six child tabs.
+  for (const tab of SETTINGS_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "settings", `${tab} must map to settings`);
+  // Workspace macrotab owns Projects/Repos/Bridges/Devices.
   assert.deepEqual([...WORKSPACE_CHILD_TABS], ["Projects", "Repos", "Bridges", "Devices"]);
-  for (const tab of WORKSPACE_CHILD_TABS) assert.equal(settingsGroupForTab(tab), "workspace", `${tab} must map to workspace`);
-  // Runtimes is its own top-level group.
-  assert.equal(settingsGroupForTab("Runtimes"), "runtimes");
-  // No overlap between groups.
+  for (const tab of WORKSPACE_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "workspace", `${tab} must map to workspace`);
+  // Runtimes is its own top-level macrotab with no child tabs.
+  assert.equal(MACROTAB_DEFAULT_SUBTAB.runtimes, null);
+  // No overlap between macrotabs.
   const overlap = SETTINGS_CHILD_TABS.filter((tab) => WORKSPACE_CHILD_TABS.includes(tab));
   assert.deepEqual(overlap, []);
 });
 
-test("empty-tab CTA routes to Workspace -> Projects and the switcher renders all three groups", async () => {
+test("macrotab deep-links sanitize to the owning macrotab's default sub-tab", () => {
+  // A settings key deep-linked into workspace falls back to the workspace default.
+  assert.equal(sanitizeChildTabForMacrotab("workspace", "General"), "Projects");
+  assert.equal(sanitizeChildTabForMacrotab("settings", "Projects"), "General");
+  // A matching key passes through untouched.
+  assert.equal(sanitizeChildTabForMacrotab("settings", "Memory"), "Memory");
+  assert.equal(sanitizeChildTabForMacrotab("workspace", "Bridges"), "Bridges");
+  // Runtimes never renders child content.
+  assert.equal(sanitizeChildTabForMacrotab("runtimes", "General"), null);
+});
+
+test("App.tsx renders separate macrotab views with no nested group switcher", async () => {
   const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
-  // The empty-state card CTA must open the Workspace group focused on Projects.
-  assert.ok(appSource.includes('onClick={() => openSettingsTabAt("Projects")}'), "empty-tab CTA must route to Projects");
-  assert.ok(appSource.includes('openSettingsTabAt("Projects")'), "Projects must be reachable via openSettingsTabAt");
-  // openSettingsTabAt derives the group from the tab key (workspace owns Projects).
-  assert.equal(settingsGroupForTab("Projects"), "workspace");
-  // The top-level switcher renders Settings / Workspace / Runtimes.
-  assert.ok(appSource.includes('["settings", "Settings"], ["workspace", "Workspace"], ["runtimes", "Runtimes"]'), "group switcher must list all three destinations");
+  // Tab union includes the three separate macrotab types.
+  assert.ok(appSource.includes('type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats"'), "Tab union must include workspace and runtimes macrotabs");
+  // Separate page headers per macrotab.
+  assert.ok(appSource.includes('`${assistantLabel} • Settings`'), "Settings page header must exist");
+  assert.ok(appSource.includes('`${assistantLabel} • Workspace`'), "Workspace page header must exist");
+  assert.ok(appSource.includes('`${assistantLabel} • Runtimes`'), "Runtimes page header must exist");
+  // Separate macrotab containers rendered by tab type.
+  assert.ok(appSource.includes('currentTab?.type === "settings"'), "settings macrotab view must exist");
+  assert.ok(appSource.includes('currentTab?.type === "workspace"'), "workspace macrotab view must exist");
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes macrotab view must exist");
+  // The nested [Settings | Workspace | Runtimes] pill switcher is gone.
+  assert.ok(!appSource.includes("settings-group-switch"), "nested group switcher must be removed");
+  assert.ok(!appSource.includes("settings-group-tab"), "nested group switcher tabs must be removed");
+  // Runtimes renders its dedicated panel directly, never Projects/Settings content.
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes view must render RuntimesPanel directly");
+});
+
+test("empty-tab CTA routes to the Workspace macrotab on its Projects sub-tab", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The empty-state card CTA must open the Workspace macrotab focused on Projects.
+  assert.ok(appSource.includes('onClick={() => openWorkspaceTab("Projects")}'), "empty-tab CTA must route to Workspace -> Projects");
+  // Open-or-focus helpers exist for all three macrotabs.
+  assert.ok(appSource.includes("function openSettingsTab("), "openSettingsTab helper must exist");
+  assert.ok(appSource.includes("function openWorkspaceTab("), "openWorkspaceTab helper must exist");
+  assert.ok(appSource.includes("function openRuntimesTab("), "openRuntimesTab helper must exist");
+  // Options menu items route through the macrotab helpers.
+  assert.ok(appSource.includes('openSettingsTab(); setOpenMenu(null);'), "Options menu Settings must use openSettingsTab");
+  assert.ok(appSource.includes('openWorkspaceTab(); setOpenMenu(null);'), "Options menu Workspace must use openWorkspaceTab");
+  assert.ok(appSource.includes('openRuntimesTab(); setOpenMenu(null);'), "Options menu Runtimes must use openRuntimesTab");
 });
 
 test("new project creation prepends newest-first without mutating the store", () => {
