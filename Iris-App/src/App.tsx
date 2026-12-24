@@ -51,6 +51,7 @@ import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import { RuntimesPanel } from "./components/RuntimesPanel";
 import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel";
 import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
@@ -5630,7 +5631,7 @@ function App() {
         await invoke("start_godot_log_watcher", { tabId: currentTabId, logPath });
       } catch {
         try {
-          await invoke("start_godot_watcher", { tabId: currentTabId, logPath });
+          await invoke("start_godot_log_watcher", { tabId: currentTabId, logPath });
         } catch {}
       }
     };
@@ -5640,7 +5641,7 @@ function App() {
         await invoke("stop_godot_log_watcher", { tabId: currentTabId });
       } catch {
         try {
-          await invoke("stop_godot_watcher", { tabId: currentTabId });
+          await invoke("stop_godot_log_watcher", { tabId: currentTabId });
         } catch {}
       }
     };
@@ -15032,6 +15033,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             </div>
           )}
           {currentTab?.type === "settings" && settingsTab === "LLMs" && (
+            <ErrorBoundary label="Settings · LLMs">
             <div className="llm-settings-card">
               <h3>Model Files</h3>
               <ModelRecommendationsPanel />
@@ -15544,6 +15546,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
 
             </div>
+            </ErrorBoundary>
           )}
           {currentTab?.type === "workspace" && workspaceTab === "Devices" && (
             <>

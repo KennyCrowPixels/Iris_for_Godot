@@ -21,6 +21,7 @@ const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whispe
 const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
 const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
 const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
+const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -520,4 +521,82 @@ test("ProjectDef type includes modelOverride field for per-project LLM binding",
   assert.ok(appSource.includes("Model override (optional)"), "Model override selector label must exist");
   assert.ok(appSource.includes('value={project.modelOverride || ""}'), "Select element must bind to project.modelOverride");
   assert.ok(appSource.includes("Default / Global binding"), "Select must offer Default / Global binding option");
+});
+
+// ── Settings -> LLM blank-screen crash regressions ─────────────────────────
+
+test("settings normalization degrades null/missing report fields without throwing", () => {
+  // Completely missing payload.
+  const empty = normalizeRecommendationReport(null);
+  assert.deepEqual(empty.installedRuntimes, []);
+  assert.deepEqual(empty.recommendations, []);
+  assert.deepEqual(empty.unlockTips, []);
+  assert.equal(empty.hardware.gpuArch, "unknown");
+  assert.equal(empty.hardware.ramGb, 0);
+  assert.equal(empty.hardware.vramGb, 0);
+
+  // Partial payload: null hardware, missing arrays, snake_case model fields.
+  const partial = normalizeRecommendationReport({
+    hardware: null,
+    recommendations: [{ rank: null, model: { display_name: "Snake Case", min_vram_gb: null } }],
+    unlock_tips: ["tip one"],
+  });
+  assert.equal(partial.hardware.gpuArch, "unknown");
+  assert.equal(partial.recommendations[0].model.displayName, "Snake Case");
+  assert.equal(partial.recommendations[0].model.minVramGb, 0);
+  assert.equal(partial.recommendations[0].runtimeInstalled, false);
+  assert.deepEqual(partial.unlockTips, ["tip one"]);
+
+  // Formatting helpers never throw on missing fields.
+  assert.doesNotThrow(() => formatHardwareLine(null));
+  assert.doesNotThrow(() => formatHardwareLine({ gpuArch: "apple_silicon", ramGb: null }));
+  assert.equal(formatHardwareLine({ gpuArch: "unknown", ramGb: 16 }), "No dedicated GPU · 16 GB RAM");
+
+  // Onboarding hardware recommendations (snake_case JSON from Rust).
+  const recs = normalizeHardwareRecommendations({ profile: "mac-m1-max", recommended: null });
+  assert.equal(recs.profile, "mac-m1-max");
+  assert.deepEqual(recs.recommended, []);
+  assert.equal(recs.basaltHighlighted, false);
+});
+
+test("every invoke() command used by the frontend is registered in generate_handler", async () => {
+  const mainRs = await readFile(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+  const handlerMatch = mainRs.match(/generate_handler!\[([\s\S]*?)\]/);
+  assert.ok(handlerMatch, "main.rs must contain a tauri::generate_handler![...] call");
+  const registered = new Set(
+    handlerMatch[1].split(",").map((entry) => entry.trim().split("::").pop()).filter(Boolean),
+  );
+
+  // Collect every invoke("command_name") across the frontend sources.
+  const { readdir } = await import("node:fs/promises");
+  const srcDir = new URL("../src/", import.meta.url);
+  const files = [];
+  async function walk(dir) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
+      if (entry.isDirectory()) await walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name)) files.push(full);
+    }
+  }
+  await walk(srcDir);
+
+  const invoked = new Map();
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    for (const match of source.matchAll(/invoke(?:<[^>]*>)?\(\s*"([a-zA-Z0-9_]+)"/g)) {
+      if (!invoked.has(match[1])) invoked.set(match[1], file.pathname);
+    }
+  }
+
+  const missing = [...invoked.keys()].filter((name) => !registered.has(name));
+  assert.deepEqual(
+    missing,
+    [],
+    `unregistered Tauri commands (invoke() without generate_handler entry): ${missing.map((name) => `${name} (${invoked.get(name)})`).join(", ")}`,
+  );
+
+  // Explicitly pin the three commands that were previously missing.
+  for (const name of ["get_hardware_recommendations", "probe_openai_provider_health", "discover_openai_provider_models"]) {
+    assert.ok(registered.has(name), `${name} must be registered in generate_handler`);
+  }
 });

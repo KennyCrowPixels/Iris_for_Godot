@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { normalizeHardwareRecommendations } from "../lib/settingsNormalization";
 
 /**
  * RuntimesManagerPanel — Step 2.3b
@@ -80,11 +81,14 @@ export function RuntimesManagerPanel({ mode, onComplete, onRefresh }: Props) {
       setRuntimes(statuses);
       
       if (mode === "onboarding") {
-        const recs = await invoke<HardwareRecommendations>("get_hardware_recommendations", {});
+        const raw = await invoke<HardwareRecommendations>("get_hardware_recommendations", {});
+        // Defensive: normalize the snake_case payload so a partial/missing
+        // field can never throw during render.
+        const recs = normalizeHardwareRecommendations(raw) as unknown as HardwareRecommendations;
         setRecommendations(recs);
         // Pre-select recommended runtimes that are missing
-        const missing = statuses.filter((r) => !r.installed).map((r) => r.name);
-        setSelected(new Set(recs.recommended.filter((name) => missing.includes(name))));
+        const missing = (statuses ?? []).filter((r) => !r.installed).map((r) => r.name);
+        setSelected(new Set((recs.recommended ?? []).filter((name) => missing.includes(name))));
       }
     } catch (e: any) {
       console.error("Runtime probe failed", e);
@@ -201,7 +205,7 @@ export function RuntimesManagerPanel({ mode, onComplete, onRefresh }: Props) {
           <>
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
               {runtimes.map((rt) => {
-                const isRecommended = recommendations.recommended.includes(rt.name);
+                const isRecommended = (recommendations.recommended ?? []).includes(rt.name);
                 const isHighlighted = rt.name === "basalt-ada" && recommendations.basalt_highlighted;
                 
                 return (
@@ -290,7 +294,7 @@ export function RuntimesManagerPanel({ mode, onComplete, onRefresh }: Props) {
           <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
             {progress.runtime}: {progress.phase}
           </div>
-          {progress.progress_pct !== null && (
+          {progress.progress_pct != null && (
             <div className="setup-progress-bar">
               <div
                 className="setup-progress-fill"

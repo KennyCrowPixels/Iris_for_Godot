@@ -234,6 +234,9 @@ fn main() {
                     runtime_manager::start_runtime,
                     runtime_manager::stop_runtime,
                     runtime_manager::download_catalog_model,
+                    runtime_manager::get_hardware_recommendations,
+                    commands::probe_openai_provider_health,
+                    commands::discover_openai_provider_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

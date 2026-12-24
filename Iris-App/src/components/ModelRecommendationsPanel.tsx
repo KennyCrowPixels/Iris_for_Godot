@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { normalizeRecommendationReport } from "../lib/settingsNormalization";
 
 /**
  * ModelRecommendationsPanel — Step 2.2: runtime-aware model recommendations
@@ -72,7 +73,10 @@ export function ModelRecommendationsPanel() {
     setError(null);
     try {
       const result = await invoke<RecommendationReport>("get_runtime_aware_recommendations");
-      setReport(result);
+      // Defensive: a stale build or hand-edited catalog override can deliver
+      // null/missing/snake_case fields; normalize before rendering so the
+      // panel degrades cleanly instead of blank-screening on a TypeError.
+      setReport(normalizeRecommendationReport(result) as RecommendationReport);
     } catch (err: any) {
       setError(String(err?.message || err));
     } finally {
@@ -109,12 +113,14 @@ export function ModelRecommendationsPanel() {
   if (!report) return null;
 
   const hw = report.hardware;
+  const ramGb = Number(hw?.ramGb ?? 0);
+  const vramGb = Number(hw?.vramGb ?? 0);
   const hwLine =
-    hw.gpuArch === "apple_silicon"
-      ? `Apple Silicon · ${hw.ramGb.toFixed(0)} GB unified memory`
-      : hw.gpuArch === "unknown"
-        ? `No dedicated GPU · ${hw.ramGb.toFixed(0)} GB RAM`
-        : `${hw.gpuName} · ${hw.vramGb.toFixed(1)} GB VRAM · ${hw.ramGb.toFixed(0)} GB RAM`;
+    hw?.gpuArch === "apple_silicon"
+      ? `Apple Silicon · ${ramGb.toFixed(0)} GB unified memory`
+      : !hw?.gpuArch || hw.gpuArch === "unknown"
+        ? `No dedicated GPU · ${ramGb.toFixed(0)} GB RAM`
+        : `${hw.gpuName} · ${vramGb.toFixed(1)} GB VRAM · ${ramGb.toFixed(0)} GB RAM`;
 
   return (
     <div className="llm-settings-card">
@@ -139,14 +145,14 @@ export function ModelRecommendationsPanel() {
         <div><strong>Detected:</strong> {hwLine}</div>
         <div style={{ marginTop: 4 }}>
           <strong>Runtimes installed:</strong>{" "}
-          {report.installedRuntimes.length
+          {report.installedRuntimes?.length
             ? report.installedRuntimes.map((rt) => RUNTIME_LABELS[rt] || rt).join(", ")
             : "none detected"}
         </div>
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        {report.recommendations.map((rec) => {
+        {(report.recommendations ?? []).map((rec) => {
           const badgeColor = runtimeBadgeColor(rec.model.runtime, rec.runtimeInstalled);
           return (
             <div
@@ -181,12 +187,12 @@ export function ModelRecommendationsPanel() {
               <div style={{ fontSize: 11, opacity: 0.75, marginTop: 2, color: "var(--app-text)" }}>
                 <code>{rec.model.id}</code> · {rec.model.role}
                 {rec.model.vision ? " · vision" : ""}
-                {rec.model.tools ? " · tools" : ""} · ~{rec.model.fileSizeGb} GB · ctx{" "}
-                {rec.model.recommendedCtx.toLocaleString()}
+                {rec.model.tools ? " · tools" : ""} · ~{rec.model.fileSizeGb ?? 0} GB · ctx{" "}
+                {(rec.model.recommendedCtx ?? 0).toLocaleString()}
               </div>
-              {rec.model.launchFlags.length > 0 && (
+              {(rec.model.launchFlags?.length ?? 0) > 0 && (
                 <div style={{ fontSize: 11, opacity: 0.75, marginTop: 2, color: "var(--app-text)" }}>
-                  Launch: <code>{rec.model.launchFlags.join(" ")}</code>
+                  Launch: <code>{(rec.model.launchFlags ?? []).join(" ")}</code>
                 </div>
               )}
               <div style={{ fontSize: 12, opacity: 0.9, marginTop: 6, color: "var(--app-text)", lineHeight: 1.45 }}>
@@ -197,7 +203,7 @@ export function ModelRecommendationsPanel() {
         })}
       </div>
 
-      {report.unlockTips.length > 0 && (
+      {(report.unlockTips?.length ?? 0) > 0 && (
         <div
           style={{
             marginTop: 12,

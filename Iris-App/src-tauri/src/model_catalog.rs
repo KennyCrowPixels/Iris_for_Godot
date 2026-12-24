@@ -16,32 +16,35 @@ use std::path::{Path, PathBuf};
 pub const KNOWN_RUNTIMES: &[&str] = &["ollama", "basalt-ada", "basalt", "strata"];
 
 /// One structured entry of the model catalog. The JSON file uses snake_case
-/// keys (readable/editable by hand); serialization to the frontend stays
-/// camelCase via the explicit renames below.
+/// keys (readable/editable by hand); serialization to the frontend is camelCase
+/// via `rename_all = "camelCase"`, while deserialization ALSO accepts the
+/// snake_case keys from `model_catalog.json` via field-level `alias`s.
+/// (Using `rename` here would override `rename_all` and force snake_case on
+/// BOTH sides, breaking the frontend IPC contract.)
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogModel {
     pub id: String,
-    #[serde(rename = "display_name")]
+    #[serde(alias = "display_name")]
     pub display_name: String,
     /// Runtime that serves this model: ollama | basalt-ada | basalt | strata.
     pub runtime: String,
     /// primary | fallback | embedder.
     pub role: String,
-    #[serde(rename = "min_vram_gb")]
+    #[serde(alias = "min_vram_gb")]
     pub min_vram_gb: f64,
-    #[serde(rename = "min_ram_gb")]
+    #[serde(alias = "min_ram_gb")]
     pub min_ram_gb: f64,
     /// apple_silicon | nvidia_ada | nvidia_blackwell | discrete_any | any.
-    #[serde(rename = "gpu_arch")]
+    #[serde(alias = "gpu_arch")]
     pub gpu_arch: String,
-    #[serde(rename = "file_size_gb")]
+    #[serde(alias = "file_size_gb")]
     pub file_size_gb: f64,
-    #[serde(rename = "recommended_ctx")]
+    #[serde(alias = "recommended_ctx")]
     pub recommended_ctx: u64,
     pub vision: bool,
     pub tools: bool,
-    #[serde(default, rename = "launch_flags")]
+    #[serde(default, alias = "launch_flags")]
     pub launch_flags: Vec<String>,
     #[serde(default)]
     pub notes: String,
@@ -668,5 +671,80 @@ mod tests {
         let models = summary["models"].as_array().expect("models array");
         assert!(models.len() >= 9);
         assert!(summary["howToUse"].as_str().is_some());
+    }
+
+    /// Regression guard for the Settings -> LLM blank-screen crash: the
+    /// frontend (`ModelRecommendationsPanel.tsx`) expects camelCase keys over
+    /// IPC, while `resources/model_catalog.json` is hand-edited in snake_case.
+    /// Field-level `rename` attributes used to override `rename_all` and force
+    /// snake_case on BOTH sides; `alias` keeps serialization camelCase while
+    /// still accepting snake_case input.
+    #[test]
+    fn report_serializes_camelcase_and_catalog_deserializes_snake_case() {
+        // 1) Deserialization: the bundled snake_case catalog must still parse.
+        let catalog = test_catalog();
+        assert!(!catalog.models.is_empty());
+
+        // 2) Serialization: RecommendationReport -> JSON must be camelCase.
+        let hardware = SystemHardware {
+            os: "test".into(),
+            gpu_arch: "apple_silicon".into(),
+            gpu_name: "test-gpu".into(),
+            vram_gb: 0.0,
+            ram_gb: 64.0,
+        };
+        let report = recommend_models_for_system(&catalog, &hardware, &["ollama".to_string()]);
+        let value = serde_json::to_value(&report).expect("report must serialize");
+
+        // Top-level keys are camelCase.
+        assert!(value.get("installedRuntimes").is_some(), "expected installedRuntimes key");
+        assert!(value.get("unlockTips").is_some(), "expected unlockTips key");
+        assert!(value.get("installed_runtimes").is_none(), "snake_case keys must not leak");
+        assert!(value.get("unlock_tips").is_none(), "snake_case keys must not leak");
+
+        // recommendations[0].model carries every camelCase field the frontend reads.
+        let model = &value["recommendations"][0]["model"];
+        for key in [
+            "displayName",
+            "minVramGb",
+            "minRamGb",
+            "gpuArch",
+            "fileSizeGb",
+            "recommendedCtx",
+            "launchFlags",
+        ] {
+            assert!(model.get(key).is_some(), "expected camelCase key `{key}` in recommendations[0].model");
+        }
+        for key in [
+            "display_name",
+            "min_vram_gb",
+            "min_ram_gb",
+            "gpu_arch",
+            "file_size_gb",
+            "recommended_ctx",
+            "launch_flags",
+        ] {
+            assert!(model.get(key).is_none(), "snake_case key `{key}` must not leak to the frontend");
+        }
+
+        // 3) A hand-written snake_case entry (like model_catalog.json) parses,
+        //    including the defaulted launch_flags field.
+        let snake = r#"{
+            "id": "test-model",
+            "display_name": "Test Model",
+            "runtime": "ollama",
+            "role": "primary",
+            "min_vram_gb": 0,
+            "min_ram_gb": 8,
+            "gpu_arch": "any",
+            "file_size_gb": 4,
+            "recommended_ctx": 8192,
+            "vision": false,
+            "tools": true,
+            "launch_flags": ["--flag"]
+        }"#;
+        let parsed: CatalogModel = serde_json::from_str(snake).expect("snake_case entry must parse");
+        assert_eq!(parsed.display_name, "Test Model");
+        assert_eq!(parsed.launch_flags, vec!["--flag".to_string()]);
     }
 }
