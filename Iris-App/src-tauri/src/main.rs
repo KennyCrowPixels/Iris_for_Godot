@@ -228,6 +228,12 @@ fn main() {
                     self_edit_sandbox::self_edit_inspect_diff,
                     self_edit_sandbox::self_edit_run_gates,
                     self_edit_sandbox::self_edit_cleanup_worktree,
+                    runtime_manager::scan_installed_runtimes,
+                    runtime_manager::install_runtime,
+                    runtime_manager::uninstall_runtime,
+                    runtime_manager::start_runtime,
+                    runtime_manager::stop_runtime,
+                    runtime_manager::download_catalog_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

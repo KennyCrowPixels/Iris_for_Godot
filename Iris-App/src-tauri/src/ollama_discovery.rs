@@ -356,7 +356,7 @@ pub async fn restart_ollama_server(app: tauri::AppHandle) -> Result<String, Stri
         .arg("serve")
         .env("OLLAMA_HOST", "127.0.0.1:11434")
         .env("OLLAMA_NUM_PARALLEL", "1");
-    crate::commands::ollama_server_env(&mut serve)
+    crate::commands::ollama_server_env(&mut serve, None)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

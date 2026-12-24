@@ -8015,7 +8015,7 @@ pub async fn start_local_ollama() -> Result<Value, String> {
   let mut serve = background_command(resolve_ollama_executable());
   serve.arg("serve")
     .env("OLLAMA_HOST", "127.0.0.1:11434").env("OLLAMA_NUM_PARALLEL", "1");
-  ollama_server_env(&mut serve)
+  ollama_server_env(&mut serve, None)
     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
     .map_err(|error| format!("Could not start Ollama: {error}. Check that Ollama is installed."))?;
   for _ in 0..15 {
@@ -8044,7 +8044,7 @@ pub fn ensure_ollama_running_once() {
               serve.arg("serve")
                   .env("OLLAMA_HOST", "127.0.0.1:11434")
                   .env("OLLAMA_NUM_PARALLEL", "1");
-              let _ = ollama_server_env(&mut serve)
+              let _ = ollama_server_env(&mut serve, None)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
