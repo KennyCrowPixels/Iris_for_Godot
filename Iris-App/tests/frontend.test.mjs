@@ -475,3 +475,39 @@ test("Settings -> Permissions exposes the local terminal auto-approve prefix edi
   assert.ok(!permissionsSection.includes("window.alert("), "no window.alert in Permissions");
   assert.ok(!permissionsSection.includes("window.confirm("), "no window.confirm in Permissions");
 });
+
+// --- Step 2.3b: RuntimesManagerPanel onboarding + manage modes ---
+
+test("RuntimesManagerPanel supports both onboarding and manage modes", async () => {
+  const panelSource = await readFile(new URL("../src/components/RuntimesManagerPanel.tsx", import.meta.url), "utf8");
+  // Panel must accept mode prop with both values
+  assert.ok(panelSource.includes('mode: "onboarding" | "manage"'), "panel must accept onboarding and manage modes");
+  // Onboarding mode renders hardware-matched checkboxes
+  assert.ok(panelSource.includes('mode === "onboarding"'), "onboarding mode branch must exist");
+  assert.ok(panelSource.includes("get_hardware_recommendations"), "onboarding must call get_hardware_recommendations");
+  assert.ok(panelSource.includes("scan_installed_runtimes"), "onboarding must call scan_installed_runtimes");
+  // Manage mode renders live status badges and controls (implicit else branch)
+  assert.ok(panelSource.includes("// ── Manage Mode ──") || panelSource.includes("Runtimes Manager"), "manage mode branch must exist");
+  assert.ok(panelSource.includes("runtime-install-progress"), "manage mode must listen for progress events");
+  // No native dialogs
+  assert.ok(!panelSource.includes("window.alert("), "no window.alert in RuntimesManagerPanel");
+  assert.ok(!panelSource.includes("window.confirm("), "no window.confirm in RuntimesManagerPanel");
+});
+
+test("RuntimesManagerPanel is wired in App.tsx under runtimes macrotab", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Import must exist
+  assert.ok(appSource.includes('import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel"'), "RuntimesManagerPanel import must exist");
+  // Must be rendered under currentTab?.type === "runtimes"
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes macrotab view must exist");
+  assert.ok(appSource.includes('<RuntimesManagerPanel mode="manage"'), "RuntimesManagerPanel must be rendered in manage mode");
+});
+
+test("OllamaSetupModal integrates RuntimesManagerPanel for onboarding", async () => {
+  const modalSource = await readFile(new URL("../src/components/OllamaSetupModal.tsx", import.meta.url), "utf8");
+  // Import must exist
+  assert.ok(modalSource.includes('import { RuntimesManagerPanel } from "./RuntimesManagerPanel"'), "RuntimesManagerPanel import must exist in OllamaSetupModal");
+  // Must render onboarding mode in need-ollama phase
+  assert.ok(modalSource.includes('<RuntimesManagerPanel'), "RuntimesManagerPanel must be rendered in OllamaSetupModal");
+  assert.ok(modalSource.includes('mode="onboarding"'), "must use onboarding mode");
+});

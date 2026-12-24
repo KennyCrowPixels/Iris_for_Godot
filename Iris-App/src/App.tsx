@@ -49,6 +49,7 @@ import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import { RuntimesPanel } from "./components/RuntimesPanel";
+import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel";
 import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
 import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
@@ -13066,7 +13067,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       )}
       {currentTab?.type === "runtimes" && (
         <div className="settings-container">
-          <RuntimesPanel />
+          <RuntimesManagerPanel mode="manage" />
         </div>
       )}
       {(currentTab?.type === "settings" || currentTab?.type === "workspace") && (

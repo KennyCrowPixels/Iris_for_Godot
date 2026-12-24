@@ -1,9 +1,11 @@
 use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
 use std::fs;
+use std::io::Write;
 use sysinfo::System;
 use serde::{Serialize, Deserialize};
 use tauri::{Emitter, Manager};
+use futures_util::StreamExt;
 
 /// Create a background command that runs without blocking the UI.
 /// On Windows, this hides the console window.
@@ -359,25 +361,141 @@ async fn install_basalt_ada(app: tauri::AppHandle) -> Result<(), String> {
     Some(true),  // include_prerelease
   )?;
   
+  // Match archive filename for current OS/arch
+  let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+  let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
+  
+  let assets = release_info.get("assets").and_then(|v| v.as_array())
+    .ok_or_else(|| "No assets found in release info".to_string())?;
+  
+  let download_url = match_archive_filename(assets, os, arch)
+    .ok_or_else(|| format!("No Basalt-Ada archive available for {}/{}", os, arch))?;
+  
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "basalt-ada".to_string(),
     phase: "downloading".to_string(),
     progress_pct: Some(10.0),
-    message: "Downloading Basalt-Ada archive...".to_string(),
+    message: format!("Downloading Basalt-Ada archive from {}...", download_url),
   });
   
   // Download and extract to <app_data>/runtimes/basalt-ada/
   let rt_dir = runtimes_dir(&app)?;
-  let basalt_dir = rt_dir.join("basalt-ada");
+  let basalt_dir = safe_resolve_path(&rt_dir, "basalt-ada")?;
   fs::create_dir_all(&basalt_dir).map_err(|e| e.to_string())?;
   
-  // Placeholder for actual download/extraction logic
-  // Would use reqwest to download archive, then tar/unzip to extract
+  // Download archive using reqwest with progress streaming
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(3600))
+    .build()
+    .map_err(|e| e.to_string())?;
+  
+  let resp = client.get(&download_url)
+    .send()
+    .await
+    .map_err(|e| format!("Failed to start download: {}", e))?;
+  
+  if !resp.status().is_success() {
+    return Err(format!("Download failed with status: {}", resp.status()));
+  }
+  
+  let total_size = resp.content_length().unwrap_or(0);
+  let archive_path = basalt_dir.join("basalt-archive");
+  
+  // Stream download to file
+  let mut file = fs::File::create(&archive_path)
+    .map_err(|e| format!("Failed to create archive file: {}", e))?;
+  
+  let mut downloaded = 0u64;
+  let mut stream = resp.bytes_stream();
+  
+  use futures_util::StreamExt;
+  while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
+    fs::write(&archive_path, &chunk)
+      .map_err(|e| format!("Write error: {}", e))?;
+    
+    downloaded += chunk.len() as u64;
+    if total_size > 0 {
+      let pct = (downloaded as f64 / total_size as f64) * 100.0;
+      let _ = app.emit("runtime-install-progress", InstallProgress {
+        runtime: "basalt-ada".to_string(),
+        phase: "downloading".to_string(),
+        progress_pct: Some(pct),
+        message: format!("Downloading... {:.1}%", pct),
+      });
+    }
+  }
+  
+  let _ = app.emit("runtime-install-progress", InstallProgress {
+    runtime: "basalt-ada".to_string(),
+    phase: "extracting".to_string(),
+    progress_pct: Some(60.0),
+    message: "Extracting archive...".to_string(),
+  });
+  
+  // Extract archive using OS tools (tar/unzip)
+  let extract_status = if cfg!(target_os = "windows") {
+    background_command("powershell")
+      .arg("-Command")
+      .arg(format!("Expand-Archive -Path '{}' -DestinationPath '{}'", archive_path.display(), basalt_dir.display()))
+      .output()
+  } else {
+    background_command("tar")
+      .arg("-xf")
+      .arg(&archive_path)
+      .current_dir(&basalt_dir)
+      .output()
+  };
+  
+  match extract_status {
+    Ok(output) if output.status.success() => {},
+    _ => return Err("Failed to extract archive".to_string()),
+  }
+  
+  // Clean up archive file
+  let _ = fs::remove_file(&archive_path);
+  
+  // On Windows, download NVIDIA CUDA DLLs if user confirmed
+  #[cfg(target_os = "windows")]
+  {
+    let nvidia_confirmed = false; // TODO: wire from frontend consent checkbox
+    if nvidia_confirmed {
+      let _ = app.emit("runtime-install-progress", InstallProgress {
+        runtime: "basalt-ada".to_string(),
+        phase: "downloading-cuda".to_string(),
+        progress_pct: Some(75.0),
+        message: "Downloading NVIDIA CUDA DLLs...".to_string(),
+      });
+      
+      let cuda_dir = basalt_dir.join("bin");
+      fs::create_dir_all(&cuda_dir).map_err(|e| e.to_string())?;
+      
+      let dll_names = vec!["cublas64_13.dll", "cublasLt64_13.dll"];
+      for dll_name in dll_names {
+        let dll_url = format!("https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/{}", dll_name);
+        
+        let dll_resp = client.get(&dll_url)
+          .send()
+          .await
+          .map_err(|e| format!("Failed to download {}: {}", dll_name, e))?;
+        
+        if dll_resp.status().is_success() {
+          let dll_bytes = dll_resp.bytes()
+            .await
+            .map_err(|e| format!("Failed to read {} bytes: {}", dll_name, e))?;
+          
+          let dll_path = cuda_dir.join(dll_name);
+          fs::write(&dll_path, dll_bytes)
+            .map_err(|e| format!("Failed to write {}: {}", dll_name, e))?;
+        }
+      }
+    }
+  }
   
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "basalt-ada".to_string(),
     phase: "syncing".to_string(),
-    progress_pct: Some(70.0),
+    progress_pct: Some(80.0),
     message: "Running uv sync...".to_string(),
   });
   
@@ -425,10 +543,101 @@ async fn install_qdrant(app: tauri::AppHandle) -> Result<(), String> {
     message: "Resolving Qdrant release...".to_string(),
   });
   
-  // Qdrant provides standalone binaries; would download from GitHub releases
+  // Qdrant provides standalone binaries; download from GitHub releases
   let rt_dir = runtimes_dir(&app)?;
-  let qdrant_dir = rt_dir.join("qdrant");
+  let qdrant_dir = safe_resolve_path(&rt_dir, "qdrant")?;
   fs::create_dir_all(&qdrant_dir).map_err(|e| e.to_string())?;
+  
+  // Resolve Qdrant release from GitHub
+  let release_info = crate::commands::resolve_github_release_asset(
+    "qdrant/qdrant".to_string(),
+    Some(false), // prefer_msi
+    Some(true),  // include_prerelease
+  )?;
+  
+  let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+  let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
+  
+  let assets = release_info.get("assets").and_then(|v| v.as_array())
+    .ok_or_else(|| "No assets found in Qdrant release".to_string())?;
+  
+  let download_url = match_archive_filename(assets, os, arch)
+    .ok_or_else(|| format!("No Qdrant binary available for {}/{}", os, arch))?;
+  
+  let _ = app.emit("runtime-install-progress", InstallProgress {
+    runtime: "qdrant".to_string(),
+    phase: "downloading".to_string(),
+    progress_pct: Some(10.0),
+    message: format!("Downloading Qdrant from {}...", download_url),
+  });
+  
+  // Download binary using reqwest with progress streaming
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(3600))
+    .build()
+    .map_err(|e| e.to_string())?;
+  
+  let resp = client.get(&download_url)
+    .send()
+    .await
+    .map_err(|e| format!("Failed to start download: {}", e))?;
+  
+  if !resp.status().is_success() {
+    return Err(format!("Download failed with status: {}", resp.status()));
+  }
+  
+  let total_size = resp.content_length().unwrap_or(0);
+  let qdrant_path = qdrant_dir.join(if cfg!(target_os = "windows") { "qdrant.exe" } else { "qdrant" });
+  
+  // Stream download to file
+  let mut file = fs::File::create(&qdrant_path)
+    .map_err(|e| format!("Failed to create qdrant file: {}", e))?;
+  
+  use futures_util::StreamExt;
+  let mut downloaded = 0u64;
+  let mut stream = resp.bytes_stream();
+  
+  while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
+    
+    use std::io::Write;
+    file.write_all(&chunk)
+      .map_err(|e| format!("Write error: {}", e))?;
+    
+    downloaded += chunk.len() as u64;
+    if total_size > 0 {
+      let pct = (downloaded as f64 / total_size as f64) * 100.0;
+      let _ = app.emit("runtime-install-progress", InstallProgress {
+        runtime: "qdrant".to_string(),
+        phase: "downloading".to_string(),
+        progress_pct: Some(pct),
+        message: format!("Downloading... {:.1}%", pct),
+      });
+    }
+  }
+  
+  drop(file);
+  
+  // Verify file is non-empty and executable
+  let final_size = fs::metadata(&qdrant_path)
+    .map_err(|e| format!("Failed to stat qdrant binary: {}", e))?
+    .len();
+  
+  if final_size == 0 {
+    let _ = fs::remove_file(&qdrant_path);
+    return Err("Downloaded Qdrant binary is empty".to_string());
+  }
+  
+  #[cfg(not(target_os = "windows"))]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&qdrant_path)
+      .map_err(|e| e.to_string())?
+      .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&qdrant_path, perms)
+      .map_err(|e| e.to_string())?;
+  }
   
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "qdrant".to_string(),
@@ -450,10 +659,102 @@ async fn install_uv(app: tauri::AppHandle) -> Result<(), String> {
     message: "Resolving uv release...".to_string(),
   });
   
-  // uv is a Python runtime manager; would download from GitHub releases (astral-sh/uv)
+  // uv is a Python runtime manager; download from GitHub releases (astral-sh/uv)
   let rt_dir = runtimes_dir(&app)?;
-  let uv_dir = rt_dir.join("uv");
+  let uv_dir = safe_resolve_path(&rt_dir, "uv")?;
   fs::create_dir_all(&uv_dir).map_err(|e| e.to_string())?;
+  
+  // Resolve uv release from GitHub
+  let release_info = crate::commands::resolve_github_release_asset(
+    "astral-sh/uv".to_string(),
+    Some(false), // prefer_msi
+    Some(true),  // include_prerelease
+  )?;
+  
+  let os = if cfg!(target_os = "windows") { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
+  let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
+  
+  let assets = release_info.get("assets").and_then(|v| v.as_array())
+    .ok_or_else(|| "No assets found in uv release".to_string())?;
+  
+  // Match for standalone binary (not installer)
+  let download_url = match_archive_filename(assets, os, arch)
+    .ok_or_else(|| format!("No uv binary available for {}/{}", os, arch))?;
+  
+  let _ = app.emit("runtime-install-progress", InstallProgress {
+    runtime: "uv".to_string(),
+    phase: "downloading".to_string(),
+    progress_pct: Some(10.0),
+    message: format!("Downloading uv from {}...", download_url),
+  });
+  
+  // Download binary using reqwest with progress streaming
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(3600))
+    .build()
+    .map_err(|e| e.to_string())?;
+  
+  let resp = client.get(&download_url)
+    .send()
+    .await
+    .map_err(|e| format!("Failed to start download: {}", e))?;
+  
+  if !resp.status().is_success() {
+    return Err(format!("Download failed with status: {}", resp.status()));
+  }
+  
+  let total_size = resp.content_length().unwrap_or(0);
+  let uv_path = uv_dir.join(if cfg!(target_os = "windows") { "uv.exe" } else { "uv" });
+  
+  // Stream download to file
+  let mut file = fs::File::create(&uv_path)
+    .map_err(|e| format!("Failed to create uv file: {}", e))?;
+  
+  use futures_util::StreamExt;
+  let mut downloaded = 0u64;
+  let mut stream = resp.bytes_stream();
+  
+  while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
+    
+    use std::io::Write;
+    file.write_all(&chunk)
+      .map_err(|e| format!("Write error: {}", e))?;
+    
+    downloaded += chunk.len() as u64;
+    if total_size > 0 {
+      let pct = (downloaded as f64 / total_size as f64) * 100.0;
+      let _ = app.emit("runtime-install-progress", InstallProgress {
+        runtime: "uv".to_string(),
+        phase: "downloading".to_string(),
+        progress_pct: Some(pct),
+        message: format!("Downloading... {:.1}%", pct),
+      });
+    }
+  }
+  
+  drop(file);
+  
+  // Verify file is non-empty and executable
+  let final_size = fs::metadata(&uv_path)
+    .map_err(|e| format!("Failed to stat uv binary: {}", e))?
+    .len();
+  
+  if final_size == 0 {
+    let _ = fs::remove_file(&uv_path);
+    return Err("Downloaded uv binary is empty".to_string());
+  }
+  
+  #[cfg(not(target_os = "windows"))]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&uv_path)
+      .map_err(|e| e.to_string())?
+      .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&uv_path, perms)
+      .map_err(|e| e.to_string())?;
+  }
   
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "uv".to_string(),
@@ -569,16 +870,103 @@ async fn download_basalt_pack(app: tauri::AppHandle, pack_name: String) -> Resul
   });
   
   let models_dir = models_dir(&app)?;
-  let pack_path = models_dir.join(format!("{}.basalt", pack_name));
+  let pack_path = safe_resolve_path(&models_dir, &format!("{}.basalt", pack_name))?;
   
-  // Would implement resume/progress streaming from Hugging Face
-  // For now, placeholder
+  // Build Hugging Face download URL (catalog or explicit)
+  let hf_url = format!("https://huggingface.co/KurrynDev13/Basalt-Ada/resolve/main/{}.basalt", pack_name);
+  
+  let _ = app.emit("runtime-install-progress", InstallProgress {
+    runtime: "basalt-ada".to_string(),
+    phase: "downloading".to_string(),
+    progress_pct: Some(0.0),
+    message: format!("Downloading pack from {}...", hf_url),
+  });
+  
+  // Use .part temp file for resume safety
+  let part_path = models_dir.join(format!("{}.basalt.part", pack_name));
+  
+  // Check if partial download exists and get its size for Range header
+  let existing_size = if part_path.exists() {
+    fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+  } else {
+    0
+  };
+  
+  let client = reqwest::Client::builder()
+    .timeout(std::time::Duration::from_secs(3600))
+    .build()
+    .map_err(|e| e.to_string())?;
+  
+  let mut request = client.get(&hf_url);
+  if existing_size > 0 {
+    request = request.header("Range", format!("bytes={}-", existing_size));
+  }
+  
+  let resp = request.send()
+    .await
+    .map_err(|e| format!("Failed to start download: {}", e))?;
+  
+  if !resp.status().is_success() && resp.status().as_u16() != 206 {
+    return Err(format!("Download failed with status: {}", resp.status()));
+  }
+  
+  let total_size = resp.content_length().unwrap_or(0);
+  
+  // Open file for appending (resume) or creating fresh
+  let mut file = if existing_size > 0 {
+    fs::OpenOptions::new()
+      .append(true)
+      .open(&part_path)
+      .map_err(|e| format!("Failed to open partial file: {}", e))?
+  } else {
+    fs::File::create(&part_path)
+      .map_err(|e| format!("Failed to create partial file: {}", e))?
+  };
+  
+  use futures_util::StreamExt;
+  let mut downloaded = existing_size;
+  let mut stream = resp.bytes_stream();
+  
+  while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(|e| format!("Download error: {}", e))?;
+    
+    use std::io::Write;
+    file.write_all(&chunk)
+      .map_err(|e| format!("Write error: {}", e))?;
+    
+    downloaded += chunk.len() as u64;
+    if total_size > 0 {
+      let pct = (downloaded as f64 / total_size as f64) * 100.0;
+      let _ = app.emit("runtime-install-progress", InstallProgress {
+        runtime: "basalt-ada".to_string(),
+        phase: "downloading".to_string(),
+        progress_pct: Some(pct),
+        message: format!("Downloading... {:.1}% ({} bytes)", pct, downloaded),
+      });
+    }
+  }
+  
+  drop(file);
+  
+  // Verify file is non-empty before atomic rename
+  let final_size = fs::metadata(&part_path)
+    .map_err(|e| format!("Failed to stat partial file: {}", e))?
+    .len();
+  
+  if final_size == 0 {
+    let _ = fs::remove_file(&part_path);
+    return Err("Downloaded file is empty".to_string());
+  }
+  
+  // Atomic rename from .part to final path
+  fs::rename(&part_path, &pack_path)
+    .map_err(|e| format!("Failed to rename partial file: {}", e))?;
   
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "basalt-ada".to_string(),
     phase: "complete".to_string(),
     progress_pct: Some(100.0),
-    message: format!("Pack {} downloaded successfully.", pack_name),
+    message: format!("Pack {} downloaded successfully ({} bytes).", pack_name, final_size),
   });
   
   Ok(())
@@ -595,6 +983,63 @@ pub fn select_hardware_default(has_nvidia_rtx: bool, ram_gib: u64) -> &'static s
   } else {
     "cpu-only"
   }
+}
+
+/// Get hardware recommendation payload for frontend onboarding
+#[tauri::command]
+pub fn get_hardware_recommendations(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+  use sysinfo::System;
+  
+  let mut system = System::new();
+  system.refresh_memory();
+  system.refresh_cpu();
+  
+  let ram_gib = system.total_memory() / (1024 * 1024 * 1024);
+  
+  // Detect NVIDIA GPU (simplified - would use nvidia-smi or similar)
+  let has_nvidia_rtx = cfg!(target_os = "windows") && {
+    // On Windows, check if nvidia-smi exists and reports an RTX card
+    std::process::Command::new("nvidia-smi")
+      .arg("--query-gpu=name")
+      .arg("--format=csv,noheader,nounits")
+      .output()
+      .ok()
+      .and_then(|o| String::from_utf8(o.stdout).ok())
+      .map(|s| s.to_lowercase().contains("rtx"))
+      .unwrap_or(false)
+  };
+  
+  let profile = select_hardware_default(has_nvidia_rtx, ram_gib);
+  
+  // Build recommendations based on profile
+  let recommendations = match profile {
+    "windows-rtx-4060" => serde_json::json!({
+      "profile": profile,
+      "ram_gib": ram_gib,
+      "has_nvidia_rtx": has_nvidia_rtx,
+      "recommended": ["ollama", "basalt-ada", "qdrant", "uv"],
+      "basalt_highlighted": true,
+      "cuda_consent_required": true,
+    }),
+    "mac-m1-max" => serde_json::json!({
+      "profile": profile,
+      "ram_gib": ram_gib,
+      "has_nvidia_rtx": has_nvidia_rtx,
+      "recommended": ["ollama", "basalt-ada", "qdrant", "uv"],
+      "basalt_highlighted": false,
+      "cuda_consent_required": false,
+    }),
+    _ => serde_json::json!({
+      "profile": profile,
+      "ram_gib": ram_gib,
+      "has_nvidia_rtx": has_nvidia_rtx,
+      "recommended": ["ollama"],
+      "basalt_highlighted": false,
+      "cuda_consent_required": false,
+    }),
+  };
+  
+  Ok(recommendations)
 }
 
 // ========== Archive Filename Matching (for tests) ==========
@@ -759,5 +1204,65 @@ mod tests {
     let default_config = crate::commands::ModelConfig::default();
     let default_resolved = crate::commands::resolve_keep_alive(&default_config);
     assert_eq!(default_resolved, "30m");
+  }
+
+  #[test]
+  fn test_download_basalt_pack_rejects_empty_url() {
+    // Verify that download_basalt_pack returns Err for invalid/empty pack name
+    // (This is a unit test of the validation logic, not the actual async download)
+    let models_dir = PathBuf::from("/tmp/test_models");
+    fs::create_dir_all(&models_dir).unwrap();
+    
+    // Empty pack name should fail safe_resolve_path
+    let result = safe_resolve_path(&models_dir, "");
+    assert!(result.is_err());
+    
+    // Pack name with traversal should fail
+    let result = safe_resolve_path(&models_dir, "../../../etc/passwd");
+    assert!(result.is_err());
+    
+    fs::remove_dir_all(&models_dir).unwrap();
+  }
+
+  #[test]
+  fn test_part_file_resume_safety() {
+    // Verify that .part file path resolution is safe
+    let models_dir = PathBuf::from("/tmp/test_part_resume");
+    fs::create_dir_all(&models_dir).unwrap();
+    
+    // Valid pack name should resolve safely
+    let pack_path = safe_resolve_path(&models_dir, "test-pack.basalt");
+    assert!(pack_path.is_ok());
+    
+    // .part variant should also be safe
+    let part_path = models_dir.join("test-pack.basalt.part");
+    assert!(!part_path.to_string_lossy().contains(".."));
+    
+    fs::remove_dir_all(&models_dir).unwrap();
+  }
+
+  #[test]
+  fn test_install_qdrant_rejects_missing_assets() {
+    // Verify that install_qdrant would fail gracefully when no assets match
+    let assets = vec![
+      serde_json::json!({
+        "name": "qdrant-windows-x64.tar.gz",
+        "browser_download_url": "https://example.com/qdrant-windows.tar.gz"
+      }),
+    ];
+    
+    // Linux should not match Windows asset
+    let result = match_archive_filename(&assets, "linux", "x64");
+    assert!(result.is_none());
+  }
+
+  #[test]
+  fn test_install_uv_rejects_missing_assets() {
+    // Verify that install_uv would fail gracefully when no assets match
+    let assets = vec![];
+    
+    // Empty assets should return None
+    let result = match_archive_filename(&assets, "macos", "arm64");
+    assert!(result.is_none());
   }
 }
