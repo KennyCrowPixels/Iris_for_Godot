@@ -290,7 +290,7 @@ pub fn probe_installed_runtimes() -> Vec<String> {
 
 fn runtime_binary_present(name: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let probe = std::process::Command::new("where");
+    let mut probe = std::process::Command::new("where");
     #[cfg(not(target_os = "windows"))]
     let mut probe = std::process::Command::new("which");
     #[cfg(not(target_os = "windows"))]

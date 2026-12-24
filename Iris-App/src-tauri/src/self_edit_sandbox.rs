@@ -554,11 +554,17 @@ mod tests {
         );
 
         // 4. Gates: one passing, one failing check.
+        #[cfg(target_os = "windows")]
+        let (pass_cmd, pass_args, fail_cmd, fail_args): (&str, &[&str], &str, &[&str]) =
+            ("cmd", &["/C", "exit", "0"], "cmd", &["/C", "exit", "1"]);
+        #[cfg(not(target_os = "windows"))]
+        let (pass_cmd, pass_args, fail_cmd, fail_args): (&str, &[&str], &str, &[&str]) =
+            ("true", &[], "false", &[]);
         let report = run_worktree_gates(
             &wt_path,
             &[
-                ("true_check", "true", &[] as &[&str]),
-                ("false_check", "false", &[] as &[&str]),
+                ("true_check", pass_cmd, pass_args),
+                ("false_check", fail_cmd, fail_args),
             ],
         );
         assert!(!report.all_passed, "mixed gates should not all pass");

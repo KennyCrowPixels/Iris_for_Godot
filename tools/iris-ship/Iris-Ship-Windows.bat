@@ -1,11 +1,11 @@
 @echo off
-REM Iris-Ship-Windows.bat — one-click Windows installer/updater.
-REM Builds iris-ship.exe if missing, then runs `iris-ship.exe install --local`.
+REM Iris-Ship-Windows.bat - one-click Windows installer/updater.
+REM Builds iris-ship.exe if missing, then runs iris-ship.exe install --local.
 setlocal
 cd /d "%~dp0"
 
 if not exist "target\release\iris-ship.exe" (
-  echo ^> iris-ship.exe missing - building (release)...
+  echo ^> iris-ship.exe missing - building release...
   call cargo build --release
   if errorlevel 1 (
     echo BUILD FAILED

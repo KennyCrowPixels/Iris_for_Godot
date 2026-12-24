@@ -255,12 +255,24 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
 // Process helpers
 // ---------------------------------------------------------------------------
 
+fn os_cmd(cmd: &str) -> &str {
+    #[cfg(target_os = "windows")]
+    {
+        if cmd == "npm" {
+            return "npm.cmd";
+        }
+        if cmd == "npx" {
+            return "npx.cmd";
+        }
+    }
+    cmd
+}
 pub fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err(format!("working directory does not exist: {}", cwd.display()));
     }
     eprintln!("  ▶ {cmd} {}", args.join(" "));
-    let status = Command::new(cmd)
+    let status = Command::new(os_cmd(cmd))
         .args(args)
         .current_dir(cwd)
         .status()
@@ -276,7 +288,7 @@ pub fn run_capture(cmd: &str, args: &[&str], cwd: &Path) -> Result<String, Strin
     if !cwd.is_dir() {
         return Err(format!("working directory does not exist: {}", cwd.display()));
     }
-    let out = Command::new(cmd)
+    let out = Command::new(os_cmd(cmd))
         .args(args)
         .current_dir(cwd)
         .output()
@@ -288,7 +300,7 @@ pub fn run_capture(cmd: &str, args: &[&str], cwd: &Path) -> Result<String, Strin
 }
 
 pub fn have(cmd: &str) -> bool {
-    Command::new(cmd)
+    Command::new(os_cmd(cmd))
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -353,9 +365,11 @@ pub fn stop_iris_processes(root: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", &format!("{name}.exe")])
-            .status();
+        for exe_name in [format!("{name}.exe"), "iris-app.exe".to_string()] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/IM", exe_name.as_str()])
+                .status();
+        }
     }
     // Give the OS a beat to release file locks.
     std::thread::sleep(Duration::from_millis(750));
@@ -385,30 +399,38 @@ pub fn build_bundle(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Locate the freshly built bundle artifact for this OS.
+fn newest_by_mtime(paths: Vec<PathBuf>) -> Option<PathBuf> {
+    paths.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    })
+}
+
 pub fn find_built_bundle(app_dir: &Path) -> Result<PathBuf, String> {
     let base = app_dir.join("src-tauri").join("target").join("release").join("bundle");
     #[cfg(target_os = "macos")]
     {
         let dmgs = list_dir_filtered(&base.join("dmg"), |n| n.ends_with(".dmg"))?;
-        if let Some(first) = dmgs.first() {
-            return Ok(first.clone());
+        if let Some(newest) = newest_by_mtime(dmgs) {
+            return Ok(newest);
         }
         // .app bundle also acceptable for swap
         let apps = list_dir_filtered(&base.join("macos"), |n| n.ends_with(".app"))?;
-        if let Some(first) = apps.first() {
-            return Ok(first.clone());
+        if let Some(newest) = newest_by_mtime(apps) {
+            return Ok(newest);
         }
         Err("no .dmg or .app found under src-tauri/target/release/bundle".into())
     }
     #[cfg(target_os = "windows")]
     {
         let nsis = list_dir_filtered(&base.join("nsis"), |n| n.ends_with(".exe"))?;
-        if let Some(first) = nsis.first() {
-            return Ok(first.clone());
+        if let Some(newest) = newest_by_mtime(nsis) {
+            return Ok(newest);
         }
         let msi = list_dir_filtered(&base.join("msi"), |n| n.ends_with(".msi"))?;
-        if let Some(first) = msi.first() {
-            return Ok(first.clone());
+        if let Some(newest) = newest_by_mtime(msi) {
+            return Ok(newest);
         }
         Err("no NSIS/MSI installer found under src-tauri/target/release/bundle".into())
     }
@@ -528,7 +550,7 @@ pub fn restore_snapshot(root: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let dest = windows_install_dir(&name);
-        copy_tree(&snap.dir, &dest)?;
+        copy_tree(&snap.dir, &dest).map_err(|e| e.to_string())?;
     }
     eprintln!("  ✓ rolled back from {}", snap.dir.display());
     Ok(())
@@ -603,7 +625,7 @@ pub fn swap_bundle(root: &Path, bundle: &Path) -> Result<(), String> {
             if status.map(|s| !s.success()).unwrap_or(true) {
                 // Fallback: copy payload directly
                 std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-                copy_tree(bundle.parent().unwrap_or(bundle), &dest)?;
+                copy_tree(bundle.parent().unwrap_or(bundle), &dest).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -669,7 +691,13 @@ pub fn launch_and_watch(root: &Path, watch: Duration) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let exe = PathBuf::from("/Applications").join(format!("{name}.app")).join("Contents/MacOS").join(&name);
     #[cfg(target_os = "windows")]
-    let exe = windows_install_dir(&name).join(format!("{name}.exe"));
+    let exe = [
+        windows_install_dir(&name).join(format!("{name}.exe")),
+        windows_install_dir(&name).join("iris-app.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| windows_install_dir(&name).join("iris-app.exe"));
 
     if !exe.is_file() {
         return Err(format!("installed executable not found: {}", exe.display()));
