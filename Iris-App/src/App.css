@@ -1175,10 +1175,32 @@ button {
   position: relative;
   z-index: 1;
   min-width: 110px;
-  max-width: 160px;
+  max-width: 165px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Hover tooltip: reveals the full tab name instantly for renamed/long titles. */
+.tab[data-full-title]:hover::after {
+  content: attr(data-full-title);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 2147483647;
+  max-width: 260px;
+  padding: 5px 9px;
+  border: 1px solid var(--app-border, #2d2d2d);
+  border-radius: 6px;
+  background: var(--app-panel-bg, #181818);
+  color: var(--app-text, #e0e0e0);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 
 .tab:active {

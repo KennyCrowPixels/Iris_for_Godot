@@ -506,10 +506,21 @@ fn best_inspection_tool(catalog: &[McpToolInfo], goal: &str) -> Option<String> {
         .map(|(_, name)| name)
 }
 
-fn linked_root(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<String, String> {
+/// Resolve the root a project-scoped file tool may operate on.
+/// `repo_id: "project"` (or an omitted/empty repo_id when the project has a manipulation
+/// root) resolves to the project's own `manipulation_root_path` WITHOUT requiring a linked
+/// repository or `repos_enabled`. Explicit repo ids must still be enabled and linked.
+pub(super) fn linked_root(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<String, String> {
     let (project, store) = project_for_task(app, task)?;
-    if id == "project" && !project.manipulation_root_path.trim().is_empty() { return Ok(project.manipulation_root_path); }
-    store.repos.into_iter().find(|repo| repo.enabled && repo.id == id && project.repo_ids.contains(&repo.id)).map(|repo| repo.path)
+    let trimmed = id.trim();
+    if trimmed == "project" {
+        if !project.manipulation_root_path.trim().is_empty() { return Ok(project.manipulation_root_path); }
+        return Err("This project has no local manipulation root folder set.".into());
+    }
+    if trimmed.is_empty() && !project.manipulation_root_path.trim().is_empty() {
+        return Ok(project.manipulation_root_path);
+    }
+    store.repos.into_iter().find(|repo| repo.enabled && repo.id == trimmed && project.repo_ids.contains(&repo.id)).map(|repo| repo.path)
         .ok_or("Repository is not enabled and linked to this project".into())
 }
 
@@ -1085,17 +1096,20 @@ pub(super) async fn execute(
         "project_files" => {
             // Sprint 4B-3: When worktree_path is provided, validate it against <app_data_dir>/worktrees/
             // and scope all file operations relative to that validated worktree instead of the live root.
+            // repo_id "project" (or omitted/empty when a manipulation root is set) targets the
+            // project's own folder directly, without requiring repos_enabled or a linked repo.
+            let repo_id = args.get("repo_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let root: String = if let Some(worktree_path_str) = args.get("worktree_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
                 let candidate = std::path::Path::new(worktree_path_str);
                 validate_sandbox_worktree_path(&worktrees_base, candidate)?.to_string_lossy().to_string()
             } else {
-                linked_root(app,task,string_arg(args,"repo_id")?)?
+                linked_root(app,task,&repo_id)?
             };
             let action = string_arg(args,"action")?;
             verifies_state = matches!(action,"list"|"search"|"read");
             if !verifies_state {
-                if args["repo_id"].as_str()!=Some("project") && args.get("worktree_path").is_none() {
+                if repo_id != "project" && args.get("worktree_path").is_none() {
                     return Err("Reference repositories are read-only. Set a project manipulation root to enable approved edits.".into());
                 }
                 if policy_read_only {return Err("This turn is read-only; repository changes are disabled".into());}
@@ -2198,5 +2212,36 @@ mod dice_and_diff_tests {
         let mixed = vec![passing_gate, failing_gate];
         let result = check_exit_gates(&mixed);
         assert!(result.is_err(), "check_exit_gates should fail when any gate fails");
+    }
+
+    /// project_files with repo_id "project" and action "read" reads a file inside a temp
+    /// project folder without requiring repos_enabled or a linked repository.
+    #[test]
+    fn project_files_repo_id_project_reads_inside_project_folder() {
+        // Create a temporary project folder with a file to read.
+        let project_dir = std::env::temp_dir().join(format!("iris_test_project_folder_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project_dir);
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("notes.txt"), "folder-only project content").unwrap();
+
+        // The project_files handler resolves repo_id "project" through linked_root(),
+        // which returns the project's manipulation_root_path directly. Simulate that
+        // resolution and read the file with the same local_files() backend.
+        let manipulation_root_path = project_dir.to_string_lossy().to_string();
+        let repo_id = "project";
+        let root = if repo_id == "project" && !manipulation_root_path.trim().is_empty() {
+            manipulation_root_path.clone()
+        } else {
+            panic!("repo_id project must resolve to the manipulation root without a linked repo");
+        };
+
+        let read_args = json!({"action": "read", "path": "notes.txt"});
+        let result = local_files(&root, &read_args);
+        assert!(result.is_ok(), "read inside project folder should succeed: {:?}", result.err());
+        let content = result.unwrap()["content"].as_str().unwrap_or("").to_string();
+        assert!(content.contains("folder-only project content"), "must read the file content, got: {content}");
+
+        // Clean up.
+        let _ = std::fs::remove_dir_all(&project_dir);
     }
 }

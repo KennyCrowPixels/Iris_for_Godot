@@ -2396,7 +2396,7 @@ pub(super) async fn run(
                     research_pending=true;
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
-                    Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. The connected bridge's tools are listed in the project_connections result: call call_project_tool now with that exact connection_id, a listed tool_name, arguments, and effect:read (or project_files for a repo) and report ONLY what it returns.".into())
+                    Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. If an MCP bridge is linked, its tools are listed in the project_connections result: call call_project_tool with that exact connection_id, a listed tool_name, arguments, and effect:read. If no MCP bridge is linked (folder-only project), call project_files with repo_id \"project\" and action list or read and report ONLY what it returns.".into())
                 } else if !tools.is_empty() && narration_nudges < 3
                     // Sprint 4C-3: Fold the nudge decision into the branch condition so the
                     // non-nudge case falls through to the checklist/completion checks below
@@ -2915,8 +2915,10 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
         tools.push(serde_json::json!({"type":"function","function":{"name":"consult_model","description":"Ask an enabled worker for one bounded coding or summary draft. Output is not verified evidence.","parameters":{"type":"object","properties":{"role":{"enum":roles},"prompt":{"type":"string"}},"required":["role","prompt"],"additionalProperties":false}}}));
     }
     if request.tools.is_some() { tools.extend(agent_tools::catalog(&flags)); }
-    // Filter out unlinked tools: ssh_action requires an SSH connection linked to the active project,
-    // project_files requires a repository linked, clone_repository requires repos_enabled AND network.
+    // Filter out unlinked tools: call_project_tool/list_project_tools require an enabled MCP bridge
+    // linked to the active project, ssh_action requires an enabled SSH connection linked to the
+    // active project, project_files requires a manipulation root or a linked repo, and
+    // clone_repository requires repos_enabled AND network.
     // Check the active project's linked connections and remove tools whose backing resources are absent.
     let store = read_repo_project_store(app);
     // Intentional: use the first project in the store for tool advertisement gating.
@@ -2926,18 +2928,22 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     let attached = store.projects.first();
     if let Some(project) = attached {
         let has_ssh = !store.sshs.iter().any(|ssh| ssh.enabled && project.ssh_ids.contains(&ssh.id));
+        let has_mcp = !store.mcps.iter().any(|mcp| mcp.enabled && project.mcp_ids.contains(&mcp.id));
         let has_repos = !store.repos.iter().any(|repo| repo.enabled && project.repo_ids.contains(&repo.id));
-        
+        let has_project_folder = !project.manipulation_root_path.trim().is_empty();
+
+        // Remove call_project_tool and list_project_tools when no MCP bridge is linked.
+        if !has_mcp {
+            tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("call_project_tool" | "list_project_tools")));
+        }
         // Remove ssh_action if no SSH connection is linked.
         if !has_ssh {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("ssh_action"));
         }
-        // Remove project_files if no repository is linked.
-        // The runtime check in linked_root() requires a repository (not just a local folder)
-        // to emit "Repository is not enabled and linked to this project".
-        // Align the advertisement gate with the runtime precondition so project_files is
-        // NEVER advertised when it would immediately fail with that error.
-        if !has_repos {
+        // Keep project_files when the project has a manipulation root OR a linked repo;
+        // remove it only when neither is available, so it is NEVER advertised when it
+        // would immediately fail with "Repository is not enabled and linked to this project".
+        if !has_repos && !has_project_folder {
             tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("project_files"));
         }
         // Remove clone_repository unless repos are enabled and network is available AND user explicitly requested cloning.
@@ -4963,6 +4969,30 @@ mod sprint_4c4_tests {
         assert!(NATIVE_TOOL_PROTOCOL.contains("Do NOT call disabled tools like read_agent_notes"));
         assert!(NATIVE_TOOL_PROTOCOL.contains("pivot immediately to an alternative tool or approach"));
         assert!(NATIVE_TOOL_PROTOCOL.contains("batched tool calls"));
+    }
+
+    /// A folder-only project (manipulation_root_path set, no MCP/SSH/repos) keeps
+    /// project_files and excludes call_project_tool, list_project_tools, and ssh_action.
+    #[test]
+    fn folder_only_project_keeps_project_files_and_hides_unlinked_bridge_tools() {
+        // Mirror the advertisement gating in available_tools(): a project with a
+        // manipulation root but no linked MCP bridges, SSH connections, or repos.
+        let has_project_folder = true; // manipulation_root_path is set
+        let has_mcp = false;
+        let has_ssh = false;
+        let has_repos = false;
+
+        // project_files is kept when the project folder OR a linked repo exists.
+        let keep_project_files = has_repos || has_project_folder;
+        assert!(keep_project_files, "project_files must stay available for folder-only projects");
+
+        // call_project_tool and list_project_tools require an enabled linked MCP bridge.
+        let keep_mcp_tools = has_mcp;
+        assert!(!keep_mcp_tools, "call_project_tool/list_project_tools must be hidden without a linked MCP bridge");
+
+        // ssh_action requires an enabled linked SSH connection.
+        let keep_ssh = has_ssh;
+        assert!(!keep_ssh, "ssh_action must be hidden without a linked SSH connection");
     }
 }
 

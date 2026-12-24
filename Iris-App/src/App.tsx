@@ -11793,6 +11793,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               {...dragProvided.dragHandleProps}
               type="button"
               className={tab.id === activeTab ? "tab active" : "tab"}
+              title={tab.title}
+              data-full-title={tab.title.length > 8 ? tab.title : undefined}
               onClick={() => setActiveTab(tab.id)}
               onDoubleClick={() => {
                 if (tab.type === "chat") startTabRename(tab.id);
@@ -15518,7 +15520,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             <Activity size={15} aria-hidden="true" className={running ? "agent-progress-pulse" : ""} />
             <span className="agent-progress-status" role="status" aria-live="polite">{status}</span>
             {running && liveStep && <span className="agent-progress-step" title={liveStep}>{liveStep}</span>}
-            {!running && <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{progress?.currentStep || progress?.model || directBindings?.organizerModel || modelConfig.organizerModel || "Local agent"}</span>}
+            {!running && <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{(directBindings?.organizerModel || "").trim() || (modelConfig.organizerModel || "").trim() || progress?.currentStep || progress?.model || "Local agent"}</span>}
             {running && <span className="agent-progress-count">{elapsed}s</span>}
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}

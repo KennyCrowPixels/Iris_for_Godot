@@ -7412,7 +7412,7 @@ pub fn interpret_turn_v2(app: tauri::AppHandle, args: InterpretTurnArgs) -> Resu
       goal_id: Some(format!("tab{}_{}", args.tab_id, now_ts())),
       goal_label: Some(format!("Tab {} planning", args.tab_id)),
       current_step: Some("interpret_turn_v2".to_string()),
-      active_model: Some("iris-organizer:latest".to_string()),
+      active_model: Some(resolve_organizer_model(&read_model_config(&app))),
       reason: None,
     },
   );
