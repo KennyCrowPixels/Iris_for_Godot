@@ -2535,6 +2535,14 @@ type ModelConfigFE = {
   keepAlive?: string;
   ollamaBaseUrl?: string;
   modelParams?: Record<string, ModelRuntimeParamsFE>;
+  // Step 2.1: Inference provider configuration (Ollama or OpenAI-compatible)
+  inferenceProvider?: {
+    kind?: "ollama" | "openai_compatible";
+    label?: string;
+    base_url?: string;
+    api_key?: string | null;
+    selected_model?: string;
+  };
 };
 
 type ProfileBlueprintFE = {
@@ -3363,6 +3371,13 @@ function App() {
   // Model config (loaded from model_config.json on startup)
   const [modelConfig, setModelConfig] = useState<ModelConfigFE>({ coderEnabled: true, visionEnabled: true, summarizerEnabled: true, customModels: [], modelNotes: {}, statusVerbs: {} });
   const [modelConfigDirty, setModelConfigDirty] = useState(false);
+  
+  // Step 2.1: Inference provider state (OpenAI-compatible support)
+  const [providerHealthChecking, setProviderHealthChecking] = useState(false);
+  const [providerHealthStatus, setProviderHealthStatus] = useState<string | null>(null);
+  const [providerModelsDiscovering, setProviderModelsDiscovering] = useState(false);
+  const [providerModelsStatus, setProviderModelsStatus] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<Array<{ id: string; name?: string }>>([]);
 
   const [interpretV2Enabled, setInterpretV2Enabled] = useState(true);
   const [llmProfile, setLlmProfile] = useState<LlmProfile>("Medium");
@@ -15222,6 +15237,173 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </div>
                 );
               })()}
+
+              {/* ── Inference Provider (Step 2.1) ── */}
+              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Inference Provider</div>
+                <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
+                  Choose between Ollama (default) or an OpenAI-compatible local server (e.g., Basalt-Ada, Basalt, Strata at http://127.0.0.1:8080/v1).
+                </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+                  <button
+                    className={`setup-btn${(modelConfig.inferenceProvider?.kind || "ollama") === "ollama" ? " primary" : ""}`}
+                    style={{ fontSize: 11, padding: "5px 12px" }}
+                    onClick={() => {
+                      setModelConfig({
+                        ...modelConfig,
+                        inferenceProvider: {
+                          kind: "ollama",
+                          label: "Ollama",
+                          base_url: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:11434",
+                          api_key: modelConfig.inferenceProvider?.api_key || null,
+                        },
+                      });
+                    }}
+                  >
+                    Ollama
+                  </button>
+                  <button
+                    className={`setup-btn${(modelConfig.inferenceProvider?.kind || "ollama") === "openai_compatible" ? " primary" : ""}`}
+                    style={{ fontSize: 11, padding: "5px 12px" }}
+                    onClick={() => {
+                      setModelConfig({
+                        ...modelConfig,
+                        inferenceProvider: {
+                          kind: "openai_compatible",
+                          label: "OpenAI-Compatible",
+                          base_url: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                          api_key: modelConfig.inferenceProvider?.api_key || null,
+                        },
+                      });
+                    }}
+                  >
+                    OpenAI-Compatible
+                  </button>
+                </div>
+                {(modelConfig.inferenceProvider?.kind || "ollama") === "openai_compatible" && (
+                  <div style={{ display: "grid", gap: 10 }}>
+                    <div>
+                      <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>Base URL</label>
+                      <input
+                        value={modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1"}
+                        onChange={(e) => {
+                          setModelConfig({
+                            ...modelConfig,
+                            inferenceProvider: {
+                              ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                              base_url: e.target.value,
+                            },
+                          });
+                        }}
+                        placeholder="http://127.0.0.1:8080/v1"
+                        style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>API Key (optional)</label>
+                      <input
+                        type="password"
+                        value={modelConfig.inferenceProvider?.api_key || ""}
+                        onChange={(e) => {
+                          setModelConfig({
+                            ...modelConfig,
+                            inferenceProvider: {
+                              ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                              api_key: e.target.value || null,
+                            },
+                          });
+                        }}
+                        placeholder="sk-... (leave blank for local servers)"
+                        style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="setup-btn"
+                        disabled={providerHealthChecking}
+                        onClick={async () => {
+                          setProviderHealthChecking(true);
+                          setProviderHealthStatus(null);
+                          try {
+                            const result = await invoke<{ healthy: boolean; latency_ms?: number; error?: string }>("probe_openai_provider_health", {
+                              baseUrl: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                              apiKey: modelConfig.inferenceProvider?.api_key || null,
+                            });
+                            if (result.healthy) {
+                              setProviderHealthStatus(`✓ Connected (${result.latency_ms}ms)`);
+                            } else {
+                              setProviderHealthStatus(`✗ ${result.error || "Unreachable"}`);
+                            }
+                          } catch (err: any) {
+                            setProviderHealthStatus(`✗ ${err?.message || String(err)}`);
+                          } finally {
+                            setProviderHealthChecking(false);
+                          }
+                        }}
+                      >
+                        {providerHealthChecking ? "Testing…" : "Test Connection"}
+                      </button>
+                      <button
+                        className="setup-btn"
+                        disabled={providerModelsDiscovering}
+                        onClick={async () => {
+                          setProviderModelsDiscovering(true);
+                          setProviderModelsStatus(null);
+                          try {
+                            const models = await invoke<Array<{ id: string; name?: string }>>("discover_openai_provider_models", {
+                              baseUrl: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                              apiKey: modelConfig.inferenceProvider?.api_key || null,
+                            });
+                            setDiscoveredModels(models);
+                            setProviderModelsStatus(`✓ Found ${models.length} model(s)`);
+                          } catch (err: any) {
+                            setProviderModelsStatus(`✗ ${err?.message || String(err)}`);
+                          } finally {
+                            setProviderModelsDiscovering(false);
+                          }
+                        }}
+                      >
+                        {providerModelsDiscovering ? "Discovering…" : "Discover Models"}
+                      </button>
+                    </div>
+                    {providerHealthStatus && (
+                      <div style={{ fontSize: 12, color: providerHealthStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                        {providerHealthStatus}
+                      </div>
+                    )}
+                    {providerModelsStatus && (
+                      <div style={{ fontSize: 12, color: providerModelsStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                        {providerModelsStatus}
+                      </div>
+                    )}
+                    {discoveredModels.length > 0 && (
+                      <div>
+                        <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>Discovered Models</label>
+                        <select
+                          value={modelConfig.inferenceProvider?.selected_model || ""}
+                          onChange={(e) => {
+                            setModelConfig({
+                              ...modelConfig,
+                              inferenceProvider: {
+                                ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                                selected_model: e.target.value,
+                              },
+                            });
+                          }}
+                          style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                        >
+                          <option value="">Select a model</option>
+                          {discoveredModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name || m.id}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               <SidecarSettingsPanel onSidecarChange={setSidecarConfig} />
 

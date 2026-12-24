@@ -5,6 +5,7 @@ use crate::commands::ensure_model;
 mod agent_runtime;
 mod agent_guards;
 mod ollama_tools;
+mod openai_provider;
 mod dataweb;
 mod platform_macos;
 mod commands;

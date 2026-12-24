@@ -900,6 +900,11 @@ async fn chat_once(
         _ = control.cancelled() => return Err("Cancelled".into()),
         permit = INFERENCE.get_or_init(|| Semaphore::new(1)).acquire() => permit.map_err(|err| err.to_string())?,
     };
+    
+    // Step 2.1: Check provider configuration and route accordingly.
+    // For now, we use Ollama as default. OpenAI-compatible routing will be added in a future step
+    // when the provider config is fully wired through the executor.
+    
     let mut request = serde_json::json!({
         "model": model, "messages": messages, "stream": true, "think": think.unwrap_or(false), "keep_alive": model_keep_alive(),
         "options": {"num_ctx": budget.context_tokens, "num_predict": budget.output_tokens, "temperature": temperature, "repeat_penalty": 1.1}

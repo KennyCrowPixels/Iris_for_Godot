@@ -3271,6 +3271,11 @@ pub struct SetupFlags {
   #[serde(default = "default_terminal_auto_approve_prefixes")]
   #[serde(rename = "terminalAutoApprovePrefixes")]
   pub terminal_auto_approve_prefixes: Vec<String>,
+  /// Step 2.1: Inference provider configuration (Ollama or OpenAI-compatible).
+  /// Backwards compatible via serde(default) - defaults to Ollama.
+  #[serde(default)]
+  #[serde(rename = "inferenceProvider")]
+  pub inference_provider: crate::openai_provider::InferenceProviderConfig,
 }
 
 fn default_terminal_auto_approve_prefixes() -> Vec<String> {
@@ -3312,6 +3317,7 @@ impl Default for SetupFlags {
       completion_sound_enabled: true,
       chat_font_scale: None,
       terminal_auto_approve_prefixes: default_terminal_auto_approve_prefixes(),
+      inference_provider: crate::openai_provider::InferenceProviderConfig::default(),
     }
   }
 }
@@ -11993,4 +11999,26 @@ mod mcp_bridge_reuse_tests {
     let sessions = mcp_sessions();
     assert!(sessions.lock().is_ok(), "mcp_sessions lock must be accessible for reuse check");
   }
+}
+
+// ============================================================================
+// OpenAI-Compatible Provider Commands (Step 2.1)
+// ============================================================================
+
+#[tauri::command]
+pub async fn probe_openai_provider_health(
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<crate::openai_provider::HealthProbeResult, String> {
+    let result = crate::openai_provider::probe_openai_health(&base_url, api_key.as_deref()).await;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn discover_openai_provider_models(
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<Vec<crate::openai_provider::DiscoveredModel>, String> {
+    let models = crate::openai_provider::discover_openai_models(&base_url, api_key.as_deref()).await?;
+    Ok(models)
 }
