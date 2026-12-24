@@ -26,7 +26,10 @@ mod agent_research;
 #[path = "agent_fanout.rs"]
 mod agent_fanout;
 
+/// Per-tab single-flight guard: prevents concurrent or rapid-fire turns from clobbering each other's
+/// active model or racing during model switching/unloading. Each tab can only have one active run at a time.
 static RUNS: OnceLock<Mutex<HashMap<u32, Arc<RunControl>>>> = OnceLock::new();
+/// Permission request senders keyed by request ID for interactive approval prompts.
 static PERMISSIONS: OnceLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> = OnceLock::new();
 static INFERENCE: OnceLock<Semaphore> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1441,7 +1444,9 @@ pub(super) async fn run(
     let control = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: autopilot });
     {
         let mut runs = RUNS.get_or_init(Default::default).lock().map_err(|_| "Agent lock unavailable")?;
-        if runs.contains_key(&tab_id) { return Err("This tab already has an active task; stop it before submitting another.".into()); }
+        if runs.contains_key(&tab_id) {
+            return Err("This tab already has an active task; stop it before submitting another.".into());
+        }
         runs.insert(tab_id, Arc::clone(&control));
     }
     let snapshot = iris_read_snapshot_file(&tab_file(app, tab_id)?).ok();

@@ -511,3 +511,13 @@ test("OllamaSetupModal integrates RuntimesManagerPanel for onboarding", async ()
   assert.ok(modalSource.includes('<RuntimesManagerPanel'), "RuntimesManagerPanel must be rendered in OllamaSetupModal");
   assert.ok(modalSource.includes('mode="onboarding"'), "must use onboarding mode");
 });
+
+test("ProjectDef type includes modelOverride field for per-project LLM binding", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The ProjectDef type must include the optional modelOverride field.
+  assert.ok(appSource.includes("modelOverride?: string"), "ProjectDef type must include modelOverride?: string");
+  // The model override selector must be rendered in the Projects UI section.
+  assert.ok(appSource.includes("Model override (optional)"), "Model override selector label must exist");
+  assert.ok(appSource.includes('value={project.modelOverride || ""}'), "Select element must bind to project.modelOverride");
+  assert.ok(appSource.includes("Default / Global binding"), "Select must offer Default / Global binding option");
+});

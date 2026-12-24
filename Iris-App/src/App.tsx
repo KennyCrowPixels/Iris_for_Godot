@@ -2437,6 +2437,7 @@ type ProjectDef = {
   mcpIds: string[];
   sshIds: string[];
   connectionPriority: string[];
+  modelOverride?: string;
 };
 
 type RepoProjectStore = {
@@ -14172,6 +14173,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         >
                           Remove
                         </button>
+                      </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <label style={{ display: "block", fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                          Model override (optional)
+                        </label>
+                        <select
+                          value={project.modelOverride || ""}
+                          onChange={async (e) => {
+                            const modelOverride = e.target.value.trim() || undefined;
+                            await persistRepoStore({
+                              ...repoStore,
+                              projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, modelOverride } : p),
+                            });
+                          }}
+                          style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
+                        >
+                          <option value="">Default / Global binding</option>
+                          {discoveredModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name || m.id}
+                            </option>
+                          ))}
+                        </select>
+                        <div style={{ marginTop: 4, fontSize: 11, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
+                          When set, this model wins over the global organizer binding for turns in this project.
+                        </div>
                       </div>
                       <div style={{ marginBottom: 8 }}>
                         <label style={{ display: "block", fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>Description</label>
