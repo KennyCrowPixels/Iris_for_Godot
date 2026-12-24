@@ -37,6 +37,8 @@ pub enum Sub {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed {
     pub command: Sub,
+    /// Optional explicit repo root via `--repo <path>`.
+    pub repo: Option<PathBuf>,
 }
 
 fn is_flag(a: &str) -> bool {
@@ -45,8 +47,26 @@ fn is_flag(a: &str) -> bool {
 
 /// Parse `iris-ship` argv (without program name).
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let head = args.first().ok_or_else(|| "missing subcommand".to_string())?;
-    let rest = &args[1..];
+    // Extract a global `--repo <path>` flag (allowed on any subcommand) and
+    // hand the remaining args to the subcommand parser.
+    let mut repo: Option<PathBuf> = None;
+    let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--repo" {
+            let v = args
+                .get(i + 1)
+                .filter(|v| !is_flag(v))
+                .ok_or_else(|| "--repo requires a path argument".to_string())?;
+            repo = Some(PathBuf::from(v));
+            i += 2;
+            continue;
+        }
+        filtered.push(args[i].clone());
+        i += 1;
+    }
+    let head = filtered.first().ok_or_else(|| "missing subcommand".to_string())?;
+    let rest = &filtered[1..];
 
     match head.as_str() {
         "install" => {
@@ -99,6 +119,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     no_launch,
                     skip_gates,
                 },
+                repo,
             })
         }
         "rollback" => {
@@ -111,6 +132,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             Ok(Parsed {
                 command: Sub::Rollback { no_launch },
+                repo,
             })
         }
         "release" => {
@@ -137,6 +159,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             Ok(Parsed {
                 command: Sub::Release { semver, publish, install },
+                repo,
             })
         }
         other => Err(format!("unknown subcommand '{other}'")),
@@ -147,21 +170,44 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
 // Paths / environment
 // ---------------------------------------------------------------------------
 
-/// Root of the monorepo checkout (…/Iris_for_Godot). `tools/iris-ship` is two
-/// levels below the repo root.
+/// True when `dir` looks like the monorepo root (contains Iris-App/src-tauri).
+pub fn is_repo_root(dir: &Path) -> bool {
+    dir.join("Iris-App").join("src-tauri").is_dir()
+}
+
+/// Walk up from `start` until a directory containing `Iris-App/src-tauri` is
+/// found. Returns None when no ancestor qualifies.
+pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if is_repo_root(dir) {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Root of the monorepo checkout (…/Iris_for_Godot). Resolution order:
+/// 1. exe-relative guess (target/{debug,release} → tools/iris-ship → root),
+/// 2. walk up from the current working directory,
+/// 3. fall back to cwd so downstream errors name the actual path.
 pub fn repo_root() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
-    let mut root = exe
+    let exe_guess = exe
         .parent()
         .and_then(|p| p.parent()) // target/{debug,release}
         .and_then(|p| p.parent()) // tools/iris-ship
         .and_then(|p| p.parent()) // repo root
         .map(|p| p.to_path_buf());
-    if root.as_deref().map(|r| !r.join("Iris-App").is_dir()).unwrap_or(true) {
-        // Fallback: current working directory (launchers cd into repo root).
-        root = Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if let Some(r) = exe_guess.as_deref().filter(|r| is_repo_root(r)) {
+        return r.to_path_buf();
     }
-    root.unwrap_or_else(|| PathBuf::from("."))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(r) = find_repo_root(&cwd) {
+        return r;
+    }
+    cwd
 }
 
 pub fn iris_app_dir(root: &Path) -> PathBuf {
@@ -210,6 +256,9 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err(format!("working directory does not exist: {}", cwd.display()));
+    }
     eprintln!("  ▶ {cmd} {}", args.join(" "));
     let status = Command::new(cmd)
         .args(args)
@@ -224,6 +273,9 @@ pub fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
 }
 
 pub fn run_capture(cmd: &str, args: &[&str], cwd: &Path) -> Result<String, String> {
+    if !cwd.is_dir() {
+        return Err(format!("working directory does not exist: {}", cwd.display()));
+    }
     let out = Command::new(cmd)
         .args(args)
         .current_dir(cwd)
@@ -529,6 +581,7 @@ pub fn swap_bundle(root: &Path, bundle: &Path) -> Result<(), String> {
         let dest = PathBuf::from("/Applications").join(format!("{name}.app"));
         let _ = std::fs::remove_dir_all(&dest);
         copy_tree(&app_src, &dest).map_err(|e| format!("swap copy failed: {e}"))?;
+        refresh_macos_icon_cache(&dest);
     }
     #[cfg(target_os = "windows")]
     {
@@ -556,6 +609,33 @@ pub fn swap_bundle(root: &Path, bundle: &Path) -> Result<(), String> {
     }
     eprintln!("  ✓ bundle swapped into place");
     Ok(())
+}
+
+/// Best-effort macOS icon-cache refresh after swapping an installed .app:
+/// `touch` the bundle and force LaunchServices to re-register it. Never fatal.
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_icon_cache(bundle: &Path) {
+    let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    if let Err(e) = touch_bundle(bundle) {
+        eprintln!("  ⚠ icon refresh: touch failed: {e}");
+    }
+    if Path::new(lsregister).exists() {
+        match Command::new(lsregister).args(["-f", &bundle.to_string_lossy()]).status() {
+            Ok(status) if status.success() => eprintln!("  ✓ LaunchServices re-registered {}", bundle.display()),
+            Ok(status) => eprintln!("  ⚠ lsregister exited with {status} (non-fatal)"),
+            Err(e) => eprintln!("  ⚠ lsregister unavailable: {e} (non-fatal)"),
+        }
+    } else {
+        eprintln!("  ⚠ lsregister not found at {lsregister} (non-fatal)");
+    }
+}
+
+/// Update the bundle's mtime so LaunchServices/Dock treat it as changed.
+#[cfg(target_os = "macos")]
+fn touch_bundle(bundle: &Path) -> std::io::Result<()> {
+    let now = SystemTime::now();
+    let times = std::fs::FileTimes::new().set_modified(now).set_accessed(now);
+    std::fs::set_times(bundle, times)
 }
 
 #[cfg(target_os = "macos")]
@@ -744,7 +824,7 @@ pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn cmd_install(p: &Parsed) -> Result<(), String> {
-    let root = repo_root();
+    let root = p.repo.clone().unwrap_or_else(repo_root);
     match &p.command {
         Sub::Install { source: InstallSource::Local, wait_for_pid, no_launch, skip_gates } => {
             if !skip_gates {
@@ -773,7 +853,7 @@ pub fn cmd_install(p: &Parsed) -> Result<(), String> {
 }
 
 pub fn cmd_rollback(p: &Parsed) -> Result<(), String> {
-    let root = repo_root();
+    let root = p.repo.clone().unwrap_or_else(repo_root);
     let no_launch = matches!(&p.command, Sub::Rollback { no_launch } if *no_launch);
     restore_snapshot(&root)?;
     set_no_launch_pending(no_launch);
@@ -847,6 +927,55 @@ mod tests {
         assert!(parse_args(&args(&["install", "--local", "--wait-for-pid", "abc"])).is_err()); // non-numeric
         assert!(parse_args(&args(&["bogus"])).is_err());
         assert!(parse_args(&args(&["rollback", "--wat"])).is_err());
+    }
+
+    // ---- --repo flag & repo-root walk-up ----
+
+    #[test]
+    fn parse_repo_flag_attaches_to_parsed() {
+        let p = parse_args(&args(&["install", "--local", "--repo", "/tmp/some/repo"])).unwrap();
+        assert_eq!(p.repo, Some(PathBuf::from("/tmp/some/repo")));
+        assert!(matches!(p.command, Sub::Install { source: InstallSource::Local, .. }));
+        let p = parse_args(&args(&["--repo", "/tmp/r", "rollback"])).unwrap();
+        assert_eq!(p.repo, Some(PathBuf::from("/tmp/r")));
+        assert_eq!(p.command, Sub::Rollback { no_launch: false });
+    }
+
+    #[test]
+    fn parse_repo_flag_requires_value() {
+        assert!(parse_args(&args(&["install", "--local", "--repo"])).is_err());
+        assert!(parse_args(&args(&["install", "--local", "--repo", "--no-launch"])).is_err());
+    }
+
+    #[test]
+    fn find_repo_root_walks_up_until_src_tauri() {
+        let tmp = std::env::temp_dir().join(format!("iris-ship-test-root-{}", unix_now()));
+        let deep = tmp.join("tools").join("iris-ship");
+        std::fs::create_dir_all(tmp.join("Iris-App").join("src-tauri")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        // From a deep subdir, walk-up must find the root with Iris-App/src-tauri.
+        assert_eq!(find_repo_root(&deep), Some(tmp.clone()));
+        // From the root itself it is found immediately.
+        assert_eq!(find_repo_root(&tmp), Some(tmp.clone()));
+        // A directory tree without the marker returns None.
+        let other = std::env::temp_dir().join(format!("iris-ship-test-noroot-{}", unix_now()));
+        std::fs::create_dir_all(other.join("a").join("b")).unwrap();
+        assert_eq!(find_repo_root(&other.join("a").join("b")), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    // ---- missing-cwd error reporting ----
+
+    #[test]
+    fn run_reports_missing_cwd_clearly() {
+        let missing = std::env::temp_dir().join(format!("iris-ship-test-missing-{}", unix_now()));
+        let err = run("echo", &["hi"], &missing).unwrap_err();
+        assert!(err.contains("working directory does not exist"), "unexpected error: {err}");
+        assert!(err.contains(missing.to_string_lossy().as_ref()));
+        // run_capture must report the same way instead of a spawn error.
+        let err = run_capture("echo", &["hi"], &missing).unwrap_err();
+        assert!(err.contains("working directory does not exist"), "unexpected error: {err}");
     }
 
     // ---- json_string_field ----

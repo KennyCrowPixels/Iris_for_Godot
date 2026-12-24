@@ -40,7 +40,9 @@ COMMANDS:
         public). --install also installs straight from the local build.
 
 OPTIONS:
-    -h, --help    Print this help
+    --repo <path>   Explicit repo root (default: auto-detected by walking up
+                   from the current directory until Iris-App/src-tauri exists)
+    -h, --help      Print this help
 ";
 
 fn main() -> ExitCode {

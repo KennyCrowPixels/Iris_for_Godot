@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect, useLayoutEffect } from "react";
 import ReactMarkdown from 'react-markdown';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import { listen } from '@tauri-apps/api/event';
 import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import pkg from '../package.json';
 import { DragDropContext, Draggable, Droppable } from "@hello-pangea/dnd";
 import { Activity, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, ClipboardList, Copy, GripVertical, ListChecks, Mic, PanelRightClose, Pause, Pencil, Play, Plus, RefreshCw, Square, Trash2, VolumeX, X } from "lucide-react";
 import irisMark from "../src-tauri/icons/Iris_icon-1024px.png";
@@ -3400,6 +3402,14 @@ function App() {
   const hwToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runtimePhaseTrackerRef = useRef<Record<string, string>>({});
   const [assistantName, setAssistantName] = useState("Iris");
+  const [appVersion, setAppVersion] = useState<string>(pkg.version ?? "0.3.6-alpha.0");
+  useEffect(() => {
+    let cancelled = false;
+    getVersion()
+      .then((v) => { if (!cancelled && v) setAppVersion(v); })
+      .catch(() => { /* outside Tauri: keep package.json version */ });
+    return () => { cancelled = true; };
+  }, []);
   const [permissionSettings, setPermissionSettings] = useState<PermissionSettings>(DEFAULT_PERMISSION_SETTINGS);
   const [inlinePermissionQueue, setInlinePermissionQueue] = useState<InlinePermissionRequest[]>([]);
   const inlinePermissionResolverRef = useRef<Record<string, (value: boolean) => void>>({});
@@ -3811,6 +3821,7 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const assistantLabel = assistantName.trim() || "Iris";
+  const versionBadge = import.meta.env.DEV ? `v${appVersion} · dev` : `v${appVersion}`;
   const activeProjectId = tabProjectMap[activeTab] ?? null;
   const chatMessages = currentTab?.messages || [];
   const lastUserMessageIdx = (() => {
@@ -12196,6 +12207,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             ? `${assistantLabel} • Agent Stats`
             : `${assistantLabel} • Chat`}
         </h2>
+        <span className="version-corner-badge" title={`Iris ${appVersion}`}>{versionBadge}</span>
         {currentTab?.type === "settings" && (
           <div className="settings-subtab-bar">
             {SETTINGS_CHILD_TABS.map(subtab => (

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "iris-app",
+  "productName": "Iris",
   "version": "0.3.6-alpha.0",
   "identifier": "com.pixelcrowgames.iris-app",
   "build": {
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "iris-app",
+        "title": "Iris",
         "width": 1180,
         "height": 780,
         "minWidth": 640,
