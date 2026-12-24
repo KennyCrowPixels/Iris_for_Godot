@@ -4,6 +4,7 @@
 use crate::commands::ensure_model;
 mod agent_runtime;
 mod agent_guards;
+mod model_catalog;
 mod ollama_tools;
 mod openai_provider;
 mod dataweb;
@@ -197,6 +198,8 @@ fn main() {
                     ollama_discovery::restart_ollama_server,
                     commands::get_profile_blueprint,
                     commands::get_recommended_model_params,
+                    model_catalog::get_model_catalog,
+                    model_catalog::get_runtime_aware_recommendations,
                     sidecars::get_sidecar_config,
                     sidecars::save_sidecar_config,
                     sidecars::get_zoo_sidecar_preset,

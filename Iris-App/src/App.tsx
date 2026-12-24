@@ -47,6 +47,7 @@ import ResearchHistory from "./components/ResearchHistory";
 import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
 import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
 import { RuntimesPanel } from "./components/RuntimesPanel";
+import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
 import RoutingPanel from "./components/RoutingPanel";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
@@ -14992,6 +14993,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {currentTab?.type === "settings" && settingsTab === "LLMs" && (
             <div className="llm-settings-card">
               <h3>Model Files</h3>
+              <ModelRecommendationsPanel />
               <RoutingPanel />
               <p>
                 Choose a hardware profile to auto-match your local Ollama models and sidecars, then tune bound-model parameters with instant hot-apply.
