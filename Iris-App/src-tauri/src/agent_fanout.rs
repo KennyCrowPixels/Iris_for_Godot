@@ -137,6 +137,7 @@ fn relevant_passages(text: &str, terms: &HashSet<String>, max_chars: usize) -> S
 async fn plan_queries(
     client: &reqwest::Client, model: &str, budget: &ModelBudget, control: &RunControl, request: &str, subject: &str,
     requirements: &[String], memory: &str, count: usize, focus: &[String], tried: &[String],
+    provider_config: &crate::openai_provider::InferenceProviderConfig,
 ) -> Vec<String> {
     let mut plan_budget = budget.clone();
     plan_budget.output_tokens = 280;
@@ -148,7 +149,7 @@ async fn plan_queries(
         focus_line, if tried.is_empty() { "none".to_string() } else { tried.join(" | ") }, time::OffsetDateTime::now_utc().date(), excerpt(memory, 600));
     let messages = vec![json!({"role":"system","content":system}), json!({"role":"user","content":user})];
     // A higher temperature than structured steps: diverse phrasings surface diverse sources.
-    let raw = super::chat_once(client, model, messages, &plan_budget, control, Some(schema), 0.7, Some(false), |_| {}, None).await.map(|r| r.content).unwrap_or_default();
+    let raw = super::chat_once(client, model, messages, &plan_budget, control, Some(schema), 0.7, Some(false), |_| {}, None, provider_config).await.map(|r| r.content).unwrap_or_default();
     let mut queries: Vec<String> = serde_json::from_str::<Value>(&raw).ok()
         .and_then(|value| value["queries"].as_array().cloned()).unwrap_or_default()
         .iter().filter_map(Value::as_str).map(|query| query.trim().trim_matches('"').to_string()).filter(|query| query.len() >= 2).collect();
@@ -290,6 +291,7 @@ impl Fanout {
     async fn synthesize(
         &self, client: &reqwest::Client, model: &str, budget: &ModelBudget, control: &RunControl, request: &str,
         requirements: &[String], terms: &HashSet<String>, window: &tauri::Window, event_name: &str, displayed: &mut String,
+        provider_config: &crate::openai_provider::InferenceProviderConfig,
     ) -> Result<(String, Vec<(String, String)>), String> {
         let entries = self.numbered(terms);
         if entries.is_empty() { return Err("No readable sources or headlines were found".into()); }
@@ -303,7 +305,7 @@ impl Fanout {
         let outcome = super::chat_once(client, model, messages, budget, control, None, 0.4, Some(false), |delta| {
             displayed.push_str(delta);
             let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
-        }, None).await;
+        }, None, provider_config).await;
         let body = match outcome {
             Ok(result) => if displayed.trim().is_empty() { super::agent_stream::visible_answer(&result.content) } else { displayed.clone() },
             Err(error) if !displayed.trim().is_empty() && error.contains("length limit") => displayed.clone(),
@@ -340,6 +342,7 @@ fn mark_coverage(task: &mut AgentTask, coverage: &[(u32, bool)]) {
 pub(super) async fn research(
     client: &reqwest::Client, window: &tauri::Window, event_name: &str, control: &RunControl, task: &mut AgentTask,
     budget: &ModelBudget, effort: &str, subject: &str, memory: &str, displayed: &mut String,
+    provider_config: &crate::openai_provider::InferenceProviderConfig,
 ) -> Result<String, String> {
     let (query_count, read_target, rounds) = match effort { "deep" => (6, 6, 2), "normal" => (4, 4, 2), _ => (3, 3, 1) };
     let requirements: Vec<String> = task.checklist.iter().map(|item| item.text.clone()).collect();
@@ -347,7 +350,7 @@ pub(super) async fn research(
     let subject = if subject.trim().is_empty() { excerpt(&request, 160) } else { subject.trim().to_string() };
     let terms = { let from_subject = terms_for(&subject); if from_subject.is_empty() { terms_for(&request) } else { from_subject } };
     let mut fanout = Fanout::default();
-    let queries = plan_queries(client, &task.model, budget, control, &request, &subject, &requirements, memory, query_count, &[], &[]).await;
+    let queries = plan_queries(client, &task.model, budget, control, &request, &subject, &requirements, memory, query_count, &[], &[], provider_config).await;
     if queries.is_empty() { return Err("no usable search plan".into()); }
     super::record_reasoning(window, event_name, task, &format!("Research plan ({} parallel searches): {}", queries.len(), queries.join(" | ")));
     let _ = window.emit(event_name, IrisEvent::Status(format!("Searching {} queries and reading the best sources...", queries.len())));
@@ -356,22 +359,22 @@ pub(super) async fn research(
     super::record_reasoning(window, event_name, task, &describe(&stats));
     if fanout.sources.is_empty() && fanout.leads.is_empty() { return Err("no search provider returned usable results".into()); }
     let _ = window.emit(event_name, IrisEvent::Status(format!("Writing the answer from {} read pages...", fanout.sources.len())));
-    let (mut body, mut cited) = fanout.synthesize(client, &task.model, budget, control, &request, &requirements, &terms, window, event_name, displayed).await?;
+    let (mut body, mut cited) = fanout.synthesize(client, &task.model, budget, control, &request, &requirements, &terms, window, event_name, displayed, provider_config).await?;
     if !task.open_checklist().is_empty() {
-        let coverage = super::verify_checklist(client, task, &body, budget, control).await.unwrap_or_default();
+        let coverage = super::verify_checklist(client, task, &body, budget, control, provider_config).await.unwrap_or_default();
         mark_coverage(task, &coverage);
         let missing: Vec<String> = task.open_checklist().iter().map(|item| item.text.clone()).collect();
         if rounds > 1 && !missing.is_empty() && !coverage.is_empty() {
             super::record_reasoning(window, event_name, task, &format!("Coverage check: still missing {}. Running a focused follow-up search.", missing.join("; ")));
             let tried = fanout.tried.clone();
-            let follow_up = plan_queries(client, &task.model, budget, control, &request, &subject, &requirements, memory, 3, &missing, &tried).await;
+            let follow_up = plan_queries(client, &task.model, budget, control, &request, &subject, &requirements, memory, 3, &missing, &tried, provider_config).await;
             if !follow_up.is_empty() {
                 super::record_reasoning(window, event_name, task, &format!("Follow-up searches: {}", follow_up.join(" | ")));
                 let stats = fanout.gather(&follow_up, read_target.min(3), &terms, budget, control).await;
                 super::record_reasoning(window, event_name, task, &describe(&stats));
                 if control.cancelled.load(Ordering::SeqCst) { return Err("Cancelled".into()); }
-                (body, cited) = fanout.synthesize(client, &task.model, budget, control, &request, &requirements, &terms, window, event_name, displayed).await?;
-                let coverage = super::verify_checklist(client, task, &body, budget, control).await.unwrap_or_default();
+                (body, cited) = fanout.synthesize(client, &task.model, budget, control, &request, &requirements, &terms, window, event_name, displayed, provider_config).await?;
+                let coverage = super::verify_checklist(client, task, &body, budget, control, provider_config).await.unwrap_or_default();
                 mark_coverage(task, &coverage);
             }
         }
