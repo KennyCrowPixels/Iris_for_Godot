@@ -18,6 +18,7 @@ mod trudge_runner;
 mod irisweb_graph;
 mod self_edit_sandbox;
 mod local_command;
+mod runtime_manager;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 

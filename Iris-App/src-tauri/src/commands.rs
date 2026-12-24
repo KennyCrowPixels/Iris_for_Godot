@@ -1,15 +1,13 @@
 ﻿use std::process::{Command, Stdio};
 
-pub(super) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-  let mut command=Command::new(program);
-  command.stdin(Stdio::null());
-  #[cfg(target_os = "windows")]
-  {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x08000000);
-  }
-  command
-}
+pub(super) use crate::runtime_manager::{
+  background_command,
+  ollama_base_url,
+  OLLAMA_BASE,
+  ollama_server_env,
+  resolve_ollama_executable,
+};
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -387,44 +385,11 @@ static INTEGRITY_POLICY_READ_ONLY: AtomicU64 = AtomicU64::new(0);
 static INTEGRITY_POLICY_NO_TOOLS: AtomicU64 = AtomicU64::new(0);
 static INTEGRITY_BRIDGE_APPLIED: AtomicU64 = AtomicU64::new(0);
 
-const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
+// OLLAMA_BASE and related functions moved to runtime_manager.rs
+
 // <-- your custom tag created via `ollama create iris-organizer -f ...`
 const MODEL_TAG: &str = "iris-organizer:latest";
 
-/// Resolve the Ollama base URL for this install: the per-model-config override when set,
-/// otherwise the local default. Used by every chat/model call so a remote or custom
-/// Ollama host can be configured without recompiling.
-pub(super) fn ollama_base_url(app: &tauri::AppHandle) -> String {
-  let config = read_model_config(app);
-  config.ollama_base_url.as_deref()
-    .map(str::trim).filter(|url| !url.is_empty())
-    .map(str::to_string)
-    .unwrap_or_else(|| OLLAMA_BASE.to_string())
-}
-
-/// How many model slots Ollama should keep resident, by total RAM. Forcing a single slot on a
-/// 64 GB Apple Silicon machine evicts the organizer/coder/summarizer after every call and makes
-/// every turn pay a multi-second cold load.
-pub(super) fn ollama_max_loaded_models() -> &'static str {
-  let mut system = System::new();
-  system.refresh_memory();
-  let gib = system.total_memory() / (1024 * 1024 * 1024);
-  if gib >= 32 { "3" } else if gib >= 16 { "2" } else { "1" }
-}
-
-/// Extra Ollama server environment for high-RAM machines: keep models warm for 30 minutes and
-/// keep the KV cache warm so repeated turns hit a hot context.
-pub(super) fn ollama_server_env(command: &mut std::process::Command) -> &mut std::process::Command {
-  let mut system = System::new();
-  system.refresh_memory();
-  let gib = system.total_memory() / (1024 * 1024 * 1024);
-  command.env("OLLAMA_MAX_LOADED_MODELS", ollama_max_loaded_models());
-  if gib >= 32 {
-    command.env("OLLAMA_KEEP_ALIVE", "30m");
-    command.env("OLLAMA_KV_CACHE_POLICY", "warm");
-  }
-  command
-}
 const INTEGRITY_NORMAL_BAND: f32 = 0.80;
 const INTEGRITY_CAUTION_BAND: f32 = 0.60;
 const COGNITIVE_MAX_ACTIVE_SECS: i64 = 900;
@@ -3074,25 +3039,7 @@ fn mcp_http_request(target_url: &str, method: &str, params: Value) -> Result<Val
   Ok(body.get("result").cloned().unwrap_or(Value::Null))
 }
 
-pub(super) fn resolve_ollama_executable() -> String {
-  if cfg!(target_os = "macos") {
-    if let Some(path) = crate::platform_macos::ollama_candidates(dirs::home_dir()).into_iter().find(|path|path.exists()) {
-      return path.to_string_lossy().to_string();
-    }
-  }
-  if cfg!(target_os = "windows") {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-      let p = std::path::Path::new(&local)
-        .join("Programs")
-        .join("Ollama")
-        .join("ollama.exe");
-      if p.exists() {
-        return p.to_string_lossy().to_string();
-      }
-    }
-  }
-  "ollama".to_string()
-}
+// resolve_ollama_executable moved to runtime_manager.rs
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Artifact { pub lang: String, pub filename: Option<String>, pub content: String, pub ts: i64 }
@@ -10270,7 +10217,7 @@ fn model_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
   Ok(dir.join("model_config.json"))
 }
 
-fn read_model_config(app: &tauri::AppHandle) -> ModelConfig {
+pub(crate) fn read_model_config(app: &tauri::AppHandle) -> ModelConfig {
   let path = match model_config_path(app) { Ok(p) => p, Err(_) => return ModelConfig::default() };
   if !path.exists() { return ModelConfig::default(); }
   let raw = match fs::read_to_string(&path) { Ok(s) => s, Err(_) => return ModelConfig::default() };
