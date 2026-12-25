@@ -1512,16 +1512,27 @@ pub(super) fn load_workspace_and_global_rules(
     }
 }
 
+/// Step 2.7: Gate read_agent_notes exposure — only expose on resume turns or when goal requests memory recall.
+pub(super) fn should_expose_agent_notes_tool(resume_task: bool, goal: &str) -> bool {
+    resume_task || turn_requests_memory_recall(goal)
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
 fn narration_is_unexecuted_filler(message: &str) -> bool {
     let lower = message.to_lowercase();
+    
     // Sprint 3C-5f: Also catch "**Review:** ..." status recaps emitted right after a failed
     // tool call. These are premature completion attempts that should be nudged back into
     // executing the corrected call instead of finalizing as Runtime: completed.
     let is_review_recap = lower.starts_with("**review:**") || lower.starts_with("review:");
     if is_review_recap { return true; }
+    
+    // Sprint 4C-3: Never flag substantial completed answers with structured deliverables
+    // (markdown tables, headings, code blocks) as unexecuted filler even if they end with polite closings.
+    let has_structured_deliverable = message.contains("| --- |") || message.contains("## ") || message.contains("```");
+    if has_structured_deliverable { return false; }
     
     // Sprint 3C-5d: Widen detection to catch transitional filler even when it appears mid-sentence
     // (e.g., "Good, the bridge is live... Let me first check..."). Check both starts_with AND contains.
@@ -2049,6 +2060,12 @@ pub(super) async fn run(
                     task.set_checklist(&need.requirements);
                     record_reasoning(window,event_name,&mut task,&format!("Checklist: {}.", need.requirements.join("; ")));
                 }
+                
+                // Step 2.7: Gate read_agent_notes exposure before sending tools to model.
+                if !should_expose_agent_notes_tool(false, &task.goal) {
+                    tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("read_agent_notes"));
+                }
+                
                 match {
                 record_reasoning(window,event_name,&mut task,&format!("Request assessment: {}. {}",need.route,match need.route.as_str(){"answer"=>"Stable knowledge or conversation; no external lookup required.","web"=>"Fresh evidence is needed; select a directly relevant lookup.","project"=>"Inspect the linked project before making project-specific claims.","act"=>"A local device, app, or bridge action is requested; use the enabled tool or name what to enable.","clarify"=>"The current request needs a clarification.",_=>"Continue from the saved objective."}));
                 need.route.as_str()
@@ -5816,6 +5833,58 @@ mod step_2_6_tests {
         
         // Should work normally with Ollama provider
         assert!(budget.context_tokens > 0);
+    }
+}
+
+/// Step 2.7: Tests for tightened premature-finish nudge & gated read_agent_notes exposure.
+#[cfg(test)]
+mod step_2_7_tests {
+    use super::*;
+
+    #[test]
+    fn test_substantial_markdown_reply_not_flagged_as_filler() {
+        // Substantial markdown table / completed status reply ending with "Standing by" is NOT flagged as premature filler.
+        let substantial_reply = r#"## Build Complete
+
+| Component | Status |
+| --- | --- |
+| Iris-App | ✅ Built |
+| Tests | ✅ Passing |
+
+All deliverables complete. Standing by."#;
+        
+        assert!(!narration_is_unexecuted_filler(substantial_reply),
+            "Substantial markdown reply with structured deliverables should NOT be flagged as filler");
+    }
+
+    #[test]
+    fn test_short_unexecuted_promise_still_flagged() {
+        // Short unexecuted promise ("Let me read MISSION_CONTROL.md now.") IS still flagged as filler.
+        let short_promise = "Let me read MISSION_CONTROL.md now.";
+        
+        assert!(narration_is_unexecuted_filler(short_promise),
+            "Short unexecuted promise should still be flagged as filler");
+    }
+
+    #[test]
+    fn test_should_expose_agent_notes_tool_gating() {
+        // should_expose_agent_notes_tool returns false for fresh coding/playbook turns
+        // and true for resume turns or explicit notes/recall turns.
+        
+        // Fresh coding turn - should NOT expose
+        assert!(!should_expose_agent_notes_tool(false, "Create a new Godot scene with a sphere"));
+        
+        // Playbook turn - should NOT expose
+        assert!(!should_expose_agent_notes_tool(false, "Run cargo test and report results"));
+        
+        // Resume turn - SHOULD expose
+        assert!(should_expose_agent_notes_tool(true, "Continue from where we left off"));
+        
+        // Explicit notes request - SHOULD expose
+        assert!(should_expose_agent_notes_tool(false, "Read the agent notes about this task"));
+        
+        // Explicit recall request - SHOULD expose
+        assert!(should_expose_agent_notes_tool(false, "Recall what we did in the previous session"));
     }
 }
 
