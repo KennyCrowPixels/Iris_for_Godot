@@ -1159,6 +1159,188 @@ pub(super) fn find_unresolved_placeholders(receipt: &str) -> Option<Vec<String>>
     if found.is_empty() { None } else { Some(found) }
 }
 
+/// Step 2.6: Universal Handoff & Transport Contract.
+///
+/// A handoff block is a delegated prompt that must carry enough structure for the
+/// receiving worker to act without memory reconstruction: a goal, scope/boundaries,
+/// a verification gate, and an explicit receipt format. Source-anchored slices
+/// (path + line bounds) are optional but, when present, must be complete.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HandoffSlice {
+    /// Source file path the slice was taken from (provenance anchor).
+    pub path: String,
+    /// First line of the source-anchored range (1-based).
+    pub start_line: usize,
+    /// Last line of the source-anchored range (1-based, inclusive).
+    pub end_line: usize,
+    /// True when the slice was explicitly marked truncated by the producer.
+    pub truncated: bool,
+}
+
+/// Outcome of validating a handoff block against the structural contract.
+#[derive(Debug, Clone)]
+pub(super) struct HandoffCheck {
+    /// True when every required section is present and no slice is truncated.
+    pub ready: bool,
+    /// Names of missing required sections (goal, scope, verification gate, receipt format).
+    pub missing_sections: Vec<String>,
+    /// Exact continuation-range hint for withheld handoffs ("path:start-end").
+    pub continuation_hint: Option<String>,
+}
+
+/// Step 2.6: Pure structural-contract validator + truncation gate for handoff blocks.
+///
+/// Required sections (each detected by a case-insensitive keyword):
+///   - goal: "goal", "objective", "task"
+///   - scope: "scope", "boundaries", "constraints"
+///   - verification gate: "verification", "verify", "gate", "acceptance"
+///   - receipt format: "receipt", "step_receipt"
+///
+/// Truncation gate: when any source-anchored slice is marked truncated, or its
+/// closing boundary is missing (end_line < start_line), auto-handoff is withheld
+/// and the exact continuation range hint is returned instead.
+pub(super) fn validate_handoff_contract(prompt: &str, slices: &[HandoffSlice]) -> HandoffCheck {
+    let lower = prompt.to_lowercase();
+    let mut missing_sections: Vec<String> = Vec::new();
+    if !["goal", "objective", "task"].iter().any(|keyword| lower.contains(keyword)) {
+        missing_sections.push("goal/objective".into());
+    }
+    if !["scope", "boundaries", "constraints"].iter().any(|keyword| lower.contains(keyword)) {
+        missing_sections.push("scope/boundaries".into());
+    }
+    if !["verification", "verify", "gate", "acceptance"].iter().any(|keyword| lower.contains(keyword)) {
+        missing_sections.push("verification gate".into());
+    }
+    if !["receipt", "step_receipt"].iter().any(|keyword| lower.contains(keyword)) {
+        missing_sections.push("receipt format".into());
+    }
+    let mut continuation_hint: Option<String> = None;
+    for slice in slices {
+        // Truncation gate: explicit truncation marker OR a missing closing boundary.
+        let lacks_closing_boundary = slice.end_line < slice.start_line;
+        if slice.truncated || lacks_closing_boundary {
+            let hint = format!("{}:{}-{}", slice.path, slice.start_line, slice.end_line.max(slice.start_line));
+            continuation_hint = Some(hint);
+            break;
+        }
+    }
+    HandoffCheck {
+        ready: missing_sections.is_empty() && continuation_hint.is_none(),
+        missing_sections,
+        continuation_hint,
+    }
+}
+
+/// Step 2.6: Non-destructive link/transport hygiene for handoff prose.
+///
+/// Normalizes duplicated markdown autolinks — `[url](url)` where the link text and
+/// target are identical (e.g. `[http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1)`)
+/// — down to the bare URL. Fenced code blocks (``` ... ```) are never mutated; only
+/// prose outside fences is normalized. Raw data payloads inside fences pass through
+/// byte-for-byte unchanged.
+pub(super) fn normalize_handoff_links(prose: &str) -> String {
+    let mut output = String::with_capacity(prose.len());
+    let mut in_fence = false;
+    for line in prose.lines() {
+        if in_fence {
+            // Inside a fenced code block: emit verbatim, never sanitize.
+            output.push_str(line);
+            output.push('\n');
+            if line.trim_start().starts_with("```") {
+                in_fence = false;
+            }
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = true;
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        }
+        output.push_str(&normalize_autolinks_in_line(line));
+        output.push('\n');
+    }
+    // Trim the trailing newline that lines() + push('\n') adds when the input had none.
+    if !prose.ends_with('\n') {
+        output.pop();
+    }
+    output
+}
+
+/// Parse source-anchored slice declarations out of handoff prose.
+///
+/// Recognizes provenance anchors of the form `source: <path> lines <start>-<end>`,
+/// optionally followed by a `[truncated]` marker. Each match becomes a [`HandoffSlice`]
+/// so the truncation gate can verify closing boundaries before auto-handoff.
+pub(super) fn parse_handoff_slices(prompt: &str) -> Vec<HandoffSlice> {
+    let mut slices: Vec<HandoffSlice> = Vec::new();
+    let lower = prompt.to_lowercase();
+    let marker = "source:";
+    let mut search_from = 0usize;
+    while let Some(offset) = lower[search_from..].find(marker) {
+        let start = search_from + offset + marker.len();
+        let rest = &prompt[start..];
+        // Expect " <path> lines <start>-<end>".
+        let Some(trimmed) = rest.strip_prefix(' ') else { search_from = start; continue };
+        let Some(lines_at) = trimmed.find(" lines ") else { search_from = start; continue };
+        let path = trimmed[..lines_at].trim().to_string();
+        let after_lines = &trimmed[lines_at + " lines ".len()..];
+        let range_text: String = after_lines.chars().take_while(|c| *c == '-' || c.is_ascii_digit()).collect();
+        let (start_line, end_line) = range_text.split_once('-')
+            .map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0)))
+            .unwrap_or((0, 0));
+        if path.is_empty() || start_line == 0 { search_from = start; continue; }
+        // Truncation marker anywhere after the range on the same line.
+        let line_end = after_lines.find('\n').unwrap_or(after_lines.len());
+        let truncated = after_lines[..line_end].to_lowercase().contains("[truncated]");
+        slices.push(HandoffSlice { path, start_line, end_line, truncated });
+        search_from = start + line_end;
+    }
+    slices
+}
+
+/// Collapse `[text](target)` into `target` when text and target are byte-identical.
+fn normalize_autolinks_in_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'[' {
+            output.push(bytes[cursor] as char);
+            cursor += 1;
+            continue;
+        }
+        // Find the closing ']' of the link text.
+        let Some(text_end) = line[cursor + 1..].find(']').map(|offset| cursor + 1 + offset) else {
+            output.push(bytes[cursor] as char);
+            cursor += 1;
+            continue;
+        };
+        // Require an immediately following '(' target ')'.
+        if bytes.get(text_end + 1) != Some(&b'(') {
+            output.push(bytes[cursor] as char);
+            cursor += 1;
+            continue;
+        }
+        let Some(target_end) = line[text_end + 2..].find(')').map(|offset| text_end + 2 + offset) else {
+            output.push(bytes[cursor] as char);
+            cursor += 1;
+            continue;
+        };
+        let text = &line[cursor + 1..text_end];
+        let target = &line[text_end + 2..target_end];
+        if !text.is_empty() && text == target {
+            // Duplicated autolink: emit the bare URL/target only.
+            output.push_str(target);
+        } else {
+            // Distinct link text: keep the markdown link intact.
+            output.push_str(&line[cursor..=target_end]);
+        }
+        cursor = target_end + 1;
+    }
+    output
+}
+
 pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bool, has_mcp_bridge: bool, is_resume: bool) -> bool {
     if is_resume { return true; }
     if !has_linked_project && !has_mcp_bridge { return false; }
@@ -3110,7 +3292,7 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     if config.coder_enabled {roles.push("coder");}
     if config.summarizer_enabled {roles.push("summarizer");}
     if !roles.is_empty() {
-        tools.push(serde_json::json!({"type":"function","function":{"name":"consult_model","description":"Ask an enabled worker for one bounded coding or summary draft. Output is not verified evidence.","parameters":{"type":"object","properties":{"role":{"enum":roles},"prompt":{"type":"string"}},"required":["role","prompt"],"additionalProperties":false}}}));
+        tools.push(serde_json::json!({"type":"function","function":{"name":"consult_model","description":"Ask an enabled worker for one bounded coding or summary draft. Output is not verified evidence. For formal task handoffs (marked with TASK:, HANDOFF:, or STEP_RECEIPT:), include goal/objective, scope/boundaries, a verification gate, and a receipt format. When quoting source slices, anchor them with 'source: <path> lines <start>-<end>' and include the full range (never a truncated slice).","parameters":{"type":"object","properties":{"role":{"enum":roles},"prompt":{"type":"string"}},"required":["role","prompt"],"additionalProperties":false}}}));
     }
     if request.tools.is_some() { tools.extend(agent_tools::catalog(&flags)); }
     // Filter out unlinked tools: call_project_tool/list_project_tools require an enabled MCP bridge
@@ -3232,6 +3414,34 @@ async fn run_tool(
         "consult_model" => {
             let role = args["role"].as_str().unwrap_or("");
             let prompt = args["prompt"].as_str().unwrap_or("");
+            // Step 2.6: Handoff transport hygiene — sanitize duplicated [url](url)
+            // autolinks in the handoff prose (fenced code blocks are never touched).
+            let prompt = normalize_handoff_links(prompt);
+            // Step 2.6: Handoff contract gate — parse source-anchored slices from the
+            // prompt and withhold auto-handoff when a slice is truncated or incomplete.
+            let slices = parse_handoff_slices(&prompt);
+            let contract = validate_handoff_contract(&prompt, &slices);
+            let lower_prompt = prompt.to_lowercase();
+            let is_formal_handoff = lower_prompt.contains("step_receipt")
+                || lower_prompt.contains("task:")
+                || lower_prompt.contains("handoff:")
+                || lower_prompt.contains("verification gate")
+                || lower_prompt.contains("receipt format")
+                || (lower_prompt.contains("goal:") && lower_prompt.contains("scope:"));
+            let mut reasons: Vec<String> = Vec::new();
+            if is_formal_handoff && !contract.missing_sections.is_empty() {
+                reasons.push(format!("missing required handoff sections: {}", contract.missing_sections.join(", ")));
+            }
+            if let Some(hint) = &contract.continuation_hint {
+                reasons.push(format!("source slice is truncated or lacks a closing boundary; continue from {hint}"));
+            }
+            if !reasons.is_empty() {
+                let reason = reasons.join("; ");
+                // run_tool receives task by shared reference; surface the withheld-handoff
+                // reason through the tool error channel instead of the reasoning log.
+                return Err(format!("Handoff withheld — {reason}. Resend formal handoffs with every required section (goal/objective, scope/boundaries, verification gate, receipt format) and complete source slices before delegating."));
+            }
+            let prompt = prompt.as_str();
             // For "summarizer" role, try Fast Helper first if available
             if role == "summarizer" {
                 if let Some((helper_base, helper_model)) = active_fast_helper_model(app) {
@@ -5374,6 +5584,129 @@ mod step_2_5_tests {
         assert!(!agent_tools::is_discovery_tool("project_files", &json!({"action":"write","path":"x.rs","content":"hi"})));
         assert!(!agent_tools::is_discovery_tool("call_project_tool", &json!({"tool_name":"get_scene_tree"})));
         assert!(!agent_tools::is_discovery_tool("read_web_page", &json!({"url":"https://example.com"})));
+    }
+}
+
+/// Step 2.6: Universal Handoff & Transport Contract tests.
+#[cfg(test)]
+mod step_2_6_tests {
+    use super::*;
+
+    fn complete_handoff() -> String {
+        "Goal: fix the truncation bug in agent_executor.rs.\n\
+         Scope: only this file; do not touch commands.rs.\n\
+         Verification gate: cargo test must pass with zero failures.\n\
+         Receipt format: end with STEP_RECEIPT: 2.6 / STATUS / FILES / GATES.\n\
+         Source slice: source: src/agent_executor.rs lines 1100-1160\n\
+         The worker endpoint is http://127.0.0.1:8080/v1 for reference."
+            .to_string()
+    }
+
+    #[test]
+    fn valid_complete_handoff_passes_structural_check() {
+        let slices = parse_handoff_slices(&complete_handoff());
+        assert_eq!(slices.len(), 1, "one source-anchored slice should be parsed");
+        assert_eq!(slices[0].path, "src/agent_executor.rs");
+        assert_eq!((slices[0].start_line, slices[0].end_line), (1100, 1160));
+        assert!(!slices[0].truncated);
+        let check = validate_handoff_contract(&complete_handoff(), &slices);
+        assert!(check.ready, "complete handoff must be ready: {:?}", check.missing_sections);
+        assert!(check.missing_sections.is_empty());
+        assert!(check.continuation_hint.is_none());
+    }
+
+    #[test]
+    fn missing_verification_gate_or_receipt_format_fails_with_clear_reason() {
+        // Missing verification gate AND receipt format.
+        let handoff = "Goal: refactor the parser.\nScope: parser module only.";
+        let check = validate_handoff_contract(handoff, &[]);
+        assert!(!check.ready);
+        assert!(check.missing_sections.contains(&"verification gate".to_string()), "must name the missing verification gate");
+        assert!(check.missing_sections.contains(&"receipt format".to_string()), "must name the missing receipt format");
+        // Missing goal but everything else present.
+        let no_goal = "Scope: parser only. Verification: tests pass. Receipt: STEP_RECEIPT block.";
+        let check = validate_handoff_contract(no_goal, &[]);
+        assert!(!check.ready);
+        assert!(check.missing_sections.contains(&"goal/objective".to_string()));
+        // Missing scope only.
+        let no_scope = "Goal: fix bug. Verification gate: tests. Receipt format: STEP_RECEIPT.";
+        let check = validate_handoff_contract(no_scope, &[]);
+        assert!(!check.ready);
+        assert!(check.missing_sections.contains(&"scope/boundaries".to_string()));
+    }
+
+    #[test]
+    fn truncated_slice_triggers_truncation_gate_with_continuation_hint() {
+        // Explicitly truncated slice: hint reports the exact continuation range.
+        let prompt = format!("{}\nsource: src/agent_executor.rs lines 2000-2100 [truncated]", complete_handoff());
+        let slices = parse_handoff_slices(&prompt);
+        assert_eq!(slices.len(), 2);
+        assert!(slices[1].truncated, "the [truncated] marker must be detected");
+        let check = validate_handoff_contract(&prompt, &slices);
+        assert!(!check.ready, "truncated slice must withhold auto-handoff");
+        assert_eq!(check.continuation_hint.as_deref(), Some("src/agent_executor.rs:2000-2100"), "exact continuation range hint required");
+        // Missing closing boundary (end < start) also trips the gate.
+        let broken = vec![HandoffSlice { path: "src/lib.rs".into(), start_line: 50, end_line: 10, truncated: false }];
+        let check = validate_handoff_contract(&complete_handoff(), &broken);
+        assert!(!check.ready);
+        assert_eq!(check.continuation_hint.as_deref(), Some("src/lib.rs:50-50"));
+    }
+
+    #[test]
+    fn duplicated_autolink_normalized_in_prose_but_not_inside_fences() {
+        let prose = "Endpoint [http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1) is the worker.\n\
+                     ```\n\
+                     config.url = \"[http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1)\"\n\
+                     raw payload stays byte-for-byte identical\n\
+                     ```\n\
+                     Distinct text [docs](https://example.com/docs) must survive.";
+        let normalized = normalize_handoff_links(prose);
+        // Prose autolink collapsed to the bare URL.
+        assert!(normalized.contains("Endpoint http://127.0.0.1:8080/v1 is the worker."), "prose autolink must be normalized: {normalized}");
+        // Fenced block untouched.
+        assert!(normalized.contains("\"[http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1)\""), "fenced code must never be mutated: {normalized}");
+        assert!(normalized.contains("raw payload stays byte-for-byte identical"));
+        // Distinct-text markdown links are preserved.
+        assert!(normalized.contains("[docs](https://example.com/docs)"), "distinct link text must survive: {normalized}");
+    }
+
+    #[test]
+    fn handoff_gate_wires_sanitizer_and_validator_together() {
+        // A handoff carrying a duplicated autolink in prose still passes the contract
+        // after normalization, and the sanitized form is what gets transported.
+        let raw = complete_handoff();
+        let with_dupes = format!("{raw}\nMirror [http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1) available.");
+        let sanitized = normalize_handoff_links(&with_dupes);
+        assert!(sanitized.contains("Mirror http://127.0.0.1:8080/v1 available."));
+        let check = validate_handoff_contract(&sanitized, &parse_handoff_slices(&sanitized));
+        assert!(check.ready, "sanitized handoff must pass the contract: {:?}", check.missing_sections);
+        // Normal prose without any autolinks is unchanged (non-destructive).
+        let plain = "Just a normal reply with no links at all.";
+        assert_eq!(normalize_handoff_links(plain), plain);
+    }
+
+    #[test]
+    fn receipt_placeholder_check_only_fires_on_receipt_blocks() {
+        // Step 2.5 gate: find_unresolved_placeholders must only run on actual
+        // STEP_RECEIPT blocks, not normal prose or templates. Mirror the executor's
+        // is_receipt detection to prove normal prose/templates never trip it.
+        let is_receipt = |text: &str| {
+            let unfenced: String = text.lines()
+                .filter(|line| !line.trim_start().starts_with("```"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            unfenced.contains("STEP_RECEIPT:") && (unfenced.contains("STATUS:") || unfenced.contains("GATES:"))
+        };
+        // Normal prose containing TODO must NOT be treated as a receipt.
+        let prose = "I will fix the TODO list later, but first <tbd>.";
+        assert!(!is_receipt(prose), "normal prose is not a receipt");
+        // A template without STEP_RECEIPT:/STATUS:/GATES: is not a receipt either.
+        let template = "STATUS: draft notes only";
+        assert!(!is_receipt(template), "template without STEP_RECEIPT: is not a receipt");
+        // An actual receipt with placeholders IS detected and flagged.
+        let receipt = "STEP_RECEIPT: 2.6\nSTATUS: DONE\nGATES: rust=pass\nFILES: <commit_sha>";
+        assert!(is_receipt(receipt));
+        assert!(find_unresolved_placeholders(receipt).is_some());
     }
 }
 
