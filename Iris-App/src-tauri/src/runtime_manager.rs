@@ -827,7 +827,7 @@ fn start_basalt_ada(app: &tauri::AppHandle) -> Result<(), String> {
   // Check if a .basalt pack is downloaded
   let models_dir = models_dir(app)?;
   let pack_name = &basalt_model.id;
-  let pack_path = models_dir.join(format!("{}.basalt", pack_name));
+  let pack_path = models_dir.join(normalize_basalt_filename(pack_name));
   
   if !pack_path.exists() {
     return Err(format!(
@@ -845,7 +845,7 @@ fn start_basalt_ada(app: &tauri::AppHandle) -> Result<(), String> {
      .arg("8080");
   
   // Add launch flags from catalog (e.g., --drafter mtp --ple-io direct --kv int8 --vision dynamic)
-  for flag in &basalt_model.launch_flags {
+  for flag in expand_launch_flags(&basalt_model.launch_flags) {
     cmd.arg(flag);
   }
   
@@ -853,6 +853,74 @@ fn start_basalt_ada(app: &tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| format!("Failed to start Basalt-Ada: {}", e))?;
   
   Ok(())
+}
+
+fn normalize_basalt_filename(id: &str) -> String {
+  let trimmed = id.trim();
+  if trimmed.ends_with(".basalt") {
+    trimmed.to_string()
+  } else {
+    format!("{trimmed}.basalt")
+  }
+}
+
+fn expand_launch_flags(flags: &[String]) -> Vec<String> {
+  flags
+    .iter()
+    .flat_map(|f| f.split_whitespace().map(str::to_string))
+    .collect()
+}
+
+fn resolve_basalt_hf_url(file_name: &str) -> Result<String, String> {
+  match file_name {
+    "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt" => Ok(format!(
+      "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/resolve/main/{file_name}"
+    )),
+    _ => Err(format!(
+      "No verified Hugging Face URL is mapped for '{file_name}'. Download it via tools/setup-basalt-ada.ps1 or place it in <app_data>/models/."
+    )),
+  }
+}
+
+#[cfg(test)]
+mod basalt_helper_tests {
+  use super::*;
+
+  #[test]
+  fn normalize_basalt_filename_avoids_double_extension() {
+    assert_eq!(
+      normalize_basalt_filename("Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt"),
+      "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt"
+    );
+    assert_eq!(
+      normalize_basalt_filename("Qwen4-35B-A3B-STQ-2.500bpw-8GB"),
+      "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt"
+    );
+  }
+
+  #[test]
+  fn expand_launch_flags_splits_combined_tokens() {
+    let raw = vec![
+      "--drafter mtp".to_string(),
+      "--ple-io direct".to_string(),
+      "--kv int8".to_string(),
+      "--vision dynamic".to_string(),
+    ];
+    assert_eq!(
+      expand_launch_flags(&raw),
+      vec!["--drafter", "mtp", "--ple-io", "direct", "--kv", "int8", "--vision", "dynamic"]
+    );
+  }
+
+  #[test]
+  fn resolve_basalt_hf_url_maps_stq_and_rejects_unmapped() {
+    let url = resolve_basalt_hf_url("Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt").unwrap();
+    assert_eq!(
+      url,
+      "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/resolve/main/Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt"
+    );
+    assert!(resolve_basalt_hf_url("unknown.basalt").is_err());
+  }
 }
 
 fn stop_basalt_ada(_app: &tauri::AppHandle) -> Result<(), String> {
@@ -925,10 +993,11 @@ async fn download_basalt_pack(app: tauri::AppHandle, pack_name: String) -> Resul
   });
   
   let models_dir = models_dir(&app)?;
-  let pack_path = safe_resolve_path(&models_dir, &format!("{}.basalt", pack_name))?;
+  let file_name = normalize_basalt_filename(&pack_name);
+  let pack_path = safe_resolve_path(&models_dir, &file_name)?;
   
   // Build Hugging Face download URL (catalog or explicit)
-  let hf_url = format!("https://huggingface.co/KurrynDev13/Basalt-Ada/resolve/main/{}.basalt", pack_name);
+  let hf_url = resolve_basalt_hf_url(&file_name)?;
   
   let _ = app.emit("runtime-install-progress", InstallProgress {
     runtime: "basalt-ada".to_string(),
@@ -938,7 +1007,7 @@ async fn download_basalt_pack(app: tauri::AppHandle, pack_name: String) -> Resul
   });
   
   // Use .part temp file for resume safety
-  let part_path = models_dir.join(format!("{}.basalt.part", pack_name));
+  let part_path = safe_resolve_path(&models_dir, &format!("{file_name}.part"))?;
   
   // Check if partial download exists and get its size for Range header
   let existing_size = if part_path.exists() {
