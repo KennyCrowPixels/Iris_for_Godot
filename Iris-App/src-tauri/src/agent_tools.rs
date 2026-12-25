@@ -751,10 +751,20 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             let end = args.get("end_line").and_then(Value::as_u64).unwrap_or((start+159) as u64) as usize;
             if end < start { return Err("end_line must be >= start_line".into()); }
             let lines: Vec<_> = text.lines().collect();
+            // Step 2.5: cap each read at 300 lines so a range read can never cascade
+            // into an unbounded dump; the notice below tells the model exactly how to
+            // continue with ONE bounded follow-up range read.
             let actual_end = end.min(start+299).min(lines.len());
             let content = lines.iter().enumerate().skip(start-1).take(actual_end.saturating_sub(start-1))
                 .map(|(index,line)| format!("{}: {}",index+1,line)).collect::<Vec<_>>().join("\n");
-            Ok(serde_json::json!({"path":relative,"startLine":start,"endLine":actual_end,"totalLines":lines.len(),"complete":start==1 && actual_end==lines.len(),"content":content}))
+            let complete = start==1 && actual_end==lines.len();
+            let mut result = serde_json::json!({"path":relative,"startLine":start,"endLine":actual_end,"totalLines":lines.len(),"complete":complete,"content":content});
+            if !complete {
+                // Step 2.5: single bounded fallback — surface the partial-read notice with
+                // the exact next range so the model makes at most one scoped follow-up read.
+                result["partialReadNotice"] = serde_json::json!(format!("Partial read: lines {start}-{actual_end} of {} shown. At most one bounded follow-up is allowed; continue with start_line {} and end_line {} for the next slice.", lines.len(), actual_end+1, (actual_end+1).saturating_add(299)));
+            }
+            Ok(result)
         }
         "write" => {
             if path.exists() && !args.get("overwrite").and_then(Value::as_bool).unwrap_or(false) { return Err("File exists. Read it and prefer exact replacement, or explicitly set overwrite.".into()); }
@@ -839,6 +849,20 @@ fn extract_web_content(body: &str, content_type: &str, url: &str, offset: usize)
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() { return Err("The page has no readable text; it may require JavaScript or block automated access. Try another source.".into()); }
     Ok(serde_json::json!({"url":url,"title":excerpt(&title,200),"publishedAt":published,"retrievedAt":now_ts(),"evidenceKind":"page_text","page":paged_text(&normalized,offset,6000),"links":links}))
+}
+
+/// Step 2.5: Discovery-first preflight for path/file reads.
+///
+/// When a file read fails (missing path, wrong name), the executor must NOT blindly
+/// repeat the identical read. Instead it requires ONE lightweight inventory/connection
+/// check before any retry of the same path. This pure helper classifies which tools
+/// satisfy that preflight so the retry guard can enforce it deterministically.
+pub(super) fn is_discovery_tool(tool: &str, args: &Value) -> bool {
+    matches!(tool, "project_connections" | "list_project_tools" | "codebase_search")
+        || (tool == "project_files" && matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "search")
+        ))
 }
 
 pub(super) fn requires_plan(tool: &str, args: &Value, tier1_fast_path: bool) -> bool {

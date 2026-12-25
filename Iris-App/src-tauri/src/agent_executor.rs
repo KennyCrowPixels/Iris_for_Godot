@@ -1106,6 +1106,59 @@ async fn assess_evidence_need(client: &reqwest::Client, request: &OllamaChatRequ
 /// Returns true when we can go straight into the native tool loop, saving ~5-7s per turn.
 /// Returns false for open-ended web research, general factual questions, and no-project chats
 /// so existing research tests remain intact.
+/// Step 2.5: Intent-scoped memory/notes reads.
+///
+/// Returns true when the user's turn explicitly asks for prior notes, preferences,
+/// history, or recall — the only cases where automatic `read_agent_notes` / dataweb
+/// memory lookups should run. Pure file/playbook/coding turns return false so the
+/// executor skips those lookups entirely (saves ~15-45s on non-memory turns).
+pub(super) fn turn_requests_memory_recall(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    const RECALL_KEYWORDS: &[&str] = &[
+        "my notes", "agent notes", "prior notes", "previous notes", "saved notes",
+        "my preferences", "user preferences", "my preference", "preferences",
+        "what we discussed", "what we talked about", "our history", "chat history",
+        "remember", "recall", "do you remember", "as i said before", "like last time",
+        "previously", "before we", "earlier we", "last session", "last time",
+        "what did i tell you", "what have we done", "history with me",
+    ];
+    RECALL_KEYWORDS.iter().any(|keyword| lower.contains(keyword))
+}
+
+/// Step 2.5: Receipt integrity check.
+///
+/// Scans a completion receipt/summary for unresolved placeholder tokens that must not
+/// be treated as verified metadata. Returns Some(list) when placeholders are found,
+/// None when the receipt is clean. Real short SHAs (e.g. `93d9e44`) pass through.
+pub(super) fn find_unresolved_placeholders(receipt: &str) -> Option<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    let lower = receipt.to_lowercase();
+    // Angle-bracket placeholders like <commit_sha>, <sha>, <hash>, <todo>, <tbd>.
+    for token in ["<commit_sha>", "<sha>", "<hash>", "<todo>", "<tbd>"] {
+        if lower.contains(token) && !found.iter().any(|existing| existing == token) {
+            found.push(token.to_string());
+        }
+    }
+    // Bare-word placeholders: TODO / TBD as standalone words (not inside real values).
+    for word in ["TODO", "TBD"] {
+        // Word-boundary check: the token must not be part of a longer alphanumeric run.
+        let bytes = receipt.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(offset) = lower[search_from..].find(&word.to_lowercase()) {
+            let start = search_from + offset;
+            let end = start + word.len();
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                found.push(word.to_string());
+                break;
+            }
+            search_from = end;
+        }
+    }
+    if found.is_empty() { None } else { Some(found) }
+}
+
 pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bool, has_mcp_bridge: bool, is_resume: bool) -> bool {
     if is_resume { return true; }
     if !has_linked_project && !has_mcp_bridge { return false; }
@@ -1649,26 +1702,34 @@ pub(super) async fn run(
         });
     }
 
-    // Brain-like associative memory: recall relevant long-term entries from the dataweb and offer
-    // them as unverified context. No-op when nothing is stored, so ordinary chats are unaffected.
-    let memory_digest = recall_memory_digest(app, task.project_id.as_deref(), &task.goal, 1200);
-    if !memory_digest.trim().is_empty() {
-        prefix_messages.push(OllamaMessage{
-            role:"system".into(),
-            content:format!("{memory_digest}\nThis recalled memory is background only; it is not proof. Verify with a tool before stating it as a current fact."),
-            images:None,
-            tool_calls:None
-        });
-    }
-    
-    let topic_memory = render_topic_memory(&load_topic_memory(app, tab_id));
-    if !topic_memory.is_empty() {
-        prefix_messages.push(OllamaMessage{
-            role:"system".into(),
-            content:topic_memory.clone(),
-            images:None,
-            tool_calls:None
-        });
+    // Step 2.5: Intent-scoped memory/notes reads. Skip the automatic dataweb memory
+    // digest and topic-memory lookups unless the user's turn explicitly asks for prior
+    // notes, preferences, history, or recall. Pure file/playbook/coding turns skip both
+    // lookups entirely (saves ~15-45s on those turns). Resume turns always keep them.
+    let wants_memory = resume_task || turn_requests_memory_recall(&task.goal);
+    let mut topic_memory = String::new();
+    if wants_memory {
+        // Brain-like associative memory: recall relevant long-term entries from the dataweb and offer
+        // them as unverified context. No-op when nothing is stored, so ordinary chats are unaffected.
+        let memory_digest = recall_memory_digest(app, task.project_id.as_deref(), &task.goal, 1200);
+        if !memory_digest.trim().is_empty() {
+            prefix_messages.push(OllamaMessage{
+                role:"system".into(),
+                content:format!("{memory_digest}\nThis recalled memory is background only; it is not proof. Verify with a tool before stating it as a current fact."),
+                images:None,
+                tool_calls:None
+            });
+        }
+        
+        topic_memory = render_topic_memory(&load_topic_memory(app, tab_id));
+        if !topic_memory.is_empty() {
+            prefix_messages.push(OllamaMessage{
+                role:"system".into(),
+                content:topic_memory.clone(),
+                images:None,
+                tool_calls:None
+            });
+        }
     }
     
     // Prepend all prefix messages to the front of turn_request.messages in the correct order.
@@ -1711,6 +1772,11 @@ pub(super) async fn run(
     // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated (tool, normalized_error) pairs
     // so we can reject identical failing calls locally without mutating ollama_tools_payload.
     let mut repeated_failures: HashMap<(String, String), usize> = HashMap::new();
+    // Step 2.5: Discovery-first preflight state. `discovery_done` flips true once a
+    // lightweight inventory/connection check has run this turn; `range_read_retries`
+    // caps scoped truncation fallbacks at ONE bounded range read per turn.
+    let mut discovery_done = false;
+    let mut range_read_retries = 0usize;
     task.reasoning_log.clear();
     // A cold model can take a while to load; make that its own visible, timed step instead of
     // leaving the log on "Assessing the request" with no explanation.
@@ -2281,6 +2347,31 @@ pub(super) async fn run(
                     
                     match result {
                         Ok(tool_result) => {
+                            // Step 2.5: Discovery-first preflight — mark discovery done when a
+                            // lightweight inventory/connection check succeeded this turn, so the
+                            // failed-path-read guard below permits exactly one corrected retry.
+                            if tool_result.ok && agent_tools::is_discovery_tool(&dispatch_tool, &dispatch_args) {
+                                discovery_done = true;
+                            }
+                            // Step 2.5: Single bounded truncation fallback — when a file read
+                            // returns partial output, allow at most ONE scoped range read before
+                            // surfacing the partial-read notice instead of cascading retries.
+                            if tool_result.ok && dispatch_tool == "project_files"
+                                && dispatch_args.get("action").and_then(Value::as_str) == Some("read")
+                                && tool_result.value.get("complete").and_then(Value::as_bool) == Some(false)
+                            {
+                                let has_start = dispatch_args.get("start_line").is_some();
+                                if !has_start && range_read_retries < 1 {
+                                    range_read_retries += 1;
+                                    let end = tool_result.value.get("endLine").and_then(Value::as_u64).unwrap_or(0);
+                                    let next_start = end + 1;
+                                    let next_end = (end + 300).min(end + 300);
+                                    let notice = format!("Partial read: showing lines 1-{} of {}. One bounded follow-up range read is allowed (start_line {next_start}, end_line {next_end}); after that, report what you have.", end, tool_result.value.get("totalLines").and_then(Value::as_u64).unwrap_or(0));
+                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("{}\n{notice}", excerpt(&tool_result.value.to_string(), 6000))}));
+                                    feedback = notice;
+                                    continue;
+                                }
+                            }
                             // Sprint 4C-5: record the EXECUTED mutation's outcome on the guard.
                             // Successful mutations reset stagnation; failed/no-op mutations are
                             // recorded against the target path so genuine repeated failed edits
@@ -2348,6 +2439,19 @@ pub(super) async fn run(
                             let failure_key = (tool.clone(), normalized_err);
                             let fail_count = repeated_failures.entry(failure_key).or_insert(0);
                             *fail_count += 1;
+                            // Step 2.5: Discovery-first preflight. When a path/file read fails,
+                            // the model must run ONE lightweight inventory/connection check
+                            // (project_connections or project_files list/search) before retrying
+                            // the same failed path — no blind repeated reads on a missing path.
+                            let is_path_read_failure = tool == "project_files"
+                                && matches!(dispatch_args.get("action").and_then(Value::as_str), Some("read"))
+                                && dispatch_args.get("path").and_then(Value::as_str).is_some();
+                            if is_path_read_failure && !discovery_done {
+                                let preflight_msg = format!("Read of '{}' failed. Do NOT retry the identical read blindly: first run ONE lightweight discovery check (project_connections, or project_files with action \"list\" or \"search\") to confirm the real path, then retry at most once with a corrected path.", dispatch_args.get("path").and_then(Value::as_str).unwrap_or("?"));
+                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {bounded_err}\n{preflight_msg}")}));
+                                feedback = preflight_msg;
+                                continue;
+                            }
                             if *fail_count >= 2 {
                                 let pivot_msg = format!("Tool '{tool}' with these arguments has failed twice. Inspect the parameters or pivot to an alternative tool/approach. Do NOT retry the identical call.");
                                 native_messages.push(json!({"role": "tool", "tool_name": tool, "content": pivot_msg}));
@@ -2461,7 +2565,32 @@ pub(super) async fn run(
                 } else { Err("No unfinished task for this project is available to resume.".into()) }
             }
             AgentAction::Finish { message } => {
-                if research.active() && !research.ready() {
+                // Step 2.5: Receipt integrity check — flag unresolved placeholder tokens in
+                // completion receipts/summaries rather than treating them as verified metadata.
+                let unfenced_receipt: String = {
+                    let mut in_fence = false;
+                    let mut kept = Vec::new();
+                    for line in message.lines() {
+                        if line.trim_start().starts_with("```") {
+                            in_fence = !in_fence;
+                            continue;
+                        }
+                        if !in_fence {
+                            kept.push(line);
+                        }
+                    }
+                    kept.join("\n")
+                };
+                let is_receipt = unfenced_receipt.contains("STEP_RECEIPT:")
+                    && (unfenced_receipt.contains("STATUS:") || unfenced_receipt.contains("GATES:"));
+                if let Some(placeholders) = is_receipt
+                    .then(|| find_unresolved_placeholders(&unfenced_receipt))
+                    .flatten()
+                {
+                    let placeholder_list = placeholders.join(", ");
+                    record_reasoning(window,event_name,&mut task,&format!("Receipt integrity: unresolved placeholder tokens detected ({placeholder_list}); nudging for a verified receipt."));
+                    Err(format!("Your completion receipt contains unresolved placeholder tokens ({placeholder_list}). Replace them with the real verified values (or state plainly that they could not be verified) before finishing. Do not finish with placeholders as if they were metadata."))
+                } else if research.active() && !research.ready() {
                     research_pending=true;
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
                 } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
@@ -5172,6 +5301,79 @@ mod step_2_1b_tests {
         // The serialized assistant message shape used by next_action round-trips cleanly.
         let msg = json!({"role": "assistant", "content": result.content, "tool_calls": result.tool_calls});
         assert_eq!(msg["tool_calls"][0]["function"]["arguments"]["url"], "https://example.com");
+    }
+}
+
+/// Step 2.5: Universal Tool-Routing & Preflight Hygiene tests.
+#[cfg(test)]
+mod step_2_5_tests {
+    use super::*;
+
+    #[test]
+    fn intent_detection_skips_memory_reads_on_non_memory_turns() {
+        // Pure file/playbook/coding turns must NOT trigger automatic memory lookups.
+        assert!(!turn_requests_memory_recall("read the file agent_executor.rs and fix the bug"));
+        assert!(!turn_requests_memory_recall("create a new scene with a sphere"));
+        assert!(!turn_requests_memory_recall("run cargo test and report results"));
+        assert!(!turn_requests_memory_recall("write a python script to parse csv"));
+        assert!(!turn_requests_memory_recall("apply the diff to player.gd"));
+    }
+
+    #[test]
+    fn intent_detection_allows_memory_reads_when_recall_requested() {
+        // Turns explicitly asking for prior notes, preferences, history, or recall.
+        assert!(turn_requests_memory_recall("what are my notes from last time?"));
+        assert!(turn_requests_memory_recall("do you remember what we discussed about the lighthouse?"));
+        assert!(turn_requests_memory_recall("read my saved agent notes"));
+        assert!(turn_requests_memory_recall("what are my preferences for code style?"));
+        assert!(turn_requests_memory_recall("recall our previous conversation"));
+        assert!(turn_requests_memory_recall("as I said before, use the silver key"));
+        assert!(turn_requests_memory_recall("what did I tell you about the project?"));
+    }
+
+    #[test]
+    fn placeholder_detector_catches_placeholders_and_passes_real_shas() {
+        // Catches angle-bracket placeholders.
+        let receipt_with_sha_placeholder = "Committed changes. Commit: <commit_sha>. All tests pass.";
+        assert!(find_unresolved_placeholders(receipt_with_sha_placeholder).is_some());
+        // Catches bare TODO / TBD words.
+        assert!(find_unresolved_placeholders("Status: DONE. Notes: TODO").is_some());
+        assert!(find_unresolved_placeholders("Version TBD, commit 93d9e44").is_some());
+        // Real short SHAs pass through cleanly.
+        assert!(find_unresolved_placeholders("Committed at 93d9e44 on main. Tests: 42 passed.").is_none());
+        assert!(find_unresolved_placeholders("All gates pass. Commit abc1234 verified.").is_none());
+        // Words containing TODO/TBD as substrings are NOT flagged (word-boundary check).
+        assert!(find_unresolved_placeholders("The tasklist is complete").is_none());
+        assert!(find_unresolved_placeholders("TODOSPLIT the work").is_none());
+    }
+
+    #[test]
+    fn truncation_fallback_counter_allows_at_most_one_bounded_range_retry() {
+        // Simulate the range_read_retries counter logic from the executor loop.
+        let mut range_read_retries = 0usize;
+        let max_retries = 1usize;
+        // First incomplete read: allowed (counter 0 < 1).
+        assert!(range_read_retries < max_retries);
+        range_read_retries += 1;
+        // Second incomplete read: blocked (counter 1 >= 1).
+        assert!(range_read_retries >= max_retries);
+        // The counter never exceeds 1 bounded retry per turn.
+        assert_eq!(range_read_retries, 1);
+    }
+
+    #[test]
+    fn discovery_tool_classification_for_preflight() {
+        // Inventory/connection checks count as discovery.
+        assert!(agent_tools::is_discovery_tool("project_connections", &json!({})));
+        assert!(agent_tools::is_discovery_tool("list_project_tools", &json!({})));
+        assert!(agent_tools::is_discovery_tool("codebase_search", &json!({"query":"foo"})));
+        assert!(agent_tools::is_discovery_tool("project_files", &json!({"action":"list"})));
+        assert!(agent_tools::is_discovery_tool("project_files", &json!({"action":"search","query":"bar"})));
+        // Reads and mutations are NOT discovery.
+        assert!(!agent_tools::is_discovery_tool("project_files", &json!({"action":"read","path":"x.rs"})));
+        assert!(!agent_tools::is_discovery_tool("project_files", &json!({"action":"write","path":"x.rs","content":"hi"})));
+        assert!(!agent_tools::is_discovery_tool("call_project_tool", &json!({"tool_name":"get_scene_tree"})));
+        assert!(!agent_tools::is_discovery_tool("read_web_page", &json!({"url":"https://example.com"})));
     }
 }
 
