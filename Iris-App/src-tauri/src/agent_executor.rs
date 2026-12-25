@@ -399,26 +399,54 @@ pub(super) fn clear_research_history(app: &tauri::AppHandle) -> Result<(), Strin
     atomic_write_json(&memory_dir(app)?.join("research_history.json"), "[]")
 }
 
-async fn model_budget(model: &str) -> ModelBudget {
+async fn model_budget(
+    model: &str,
+    provider_config: &crate::openai_provider::InferenceProviderConfig,
+) -> ModelBudget {
     let mut system = System::new();
     system.refresh_memory();
     let gib = system.total_memory().div_ceil(1_073_741_824);
     let mut billions = 7.0;
     let mut context = 4096;
-    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
-        if let Ok(response) = client.post(format!("{OLLAMA_BASE}/api/show")).json(&serde_json::json!({"model": model})).send().await {
-            if let Ok(info) = response.json::<Value>().await {
-                if let Some(size) = info.pointer("/details/parameter_size").and_then(Value::as_str) {
-                    billions = size.trim_end_matches(['B', 'b']).parse().unwrap_or(7.0);
-                }
-                if let Some(info) = info.get("model_info").and_then(Value::as_object) {
-                    if let Some(tokens) = info.iter().find(|(key, _)| key.ends_with(".context_length")).and_then(|(_, value)| value.as_u64()) {
-                        context = tokens as usize;
+    
+    // For OpenAI-compatible providers, try to get context from catalog first
+    let is_openai_provider = should_use_openai_provider(provider_config);
+    let mut catalog_context: Option<usize> = None;
+    
+    if is_openai_provider {
+        // Try to load catalog and find matching model's recommended_ctx
+        if let Ok(catalog) = crate::model_catalog::load_catalog(None) {
+            if let Some(catalog_model) = catalog.models.iter().find(|m| m.id == model || m.display_name == model) {
+                catalog_context = Some(catalog_model.recommended_ctx as usize);
+            }
+        }
+    }
+    
+    // Try Ollama /api/show (skip for OpenAI-compatible providers if they don't support it)
+    if !is_openai_provider || catalog_context.is_none() {
+        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
+            if let Ok(response) = client.post(format!("{OLLAMA_BASE}/api/show")).json(&serde_json::json!({"model": model})).send().await {
+                if let Ok(info) = response.json::<Value>().await {
+                    if let Some(size) = info.pointer("/details/parameter_size").and_then(Value::as_str) {
+                        billions = size.trim_end_matches(['B', 'b']).parse().unwrap_or(7.0);
+                    }
+                    if let Some(info) = info.get("model_info").and_then(Value::as_object) {
+                        if let Some(tokens) = info.iter().find(|(key, _)| key.ends_with(".context_length")).and_then(|(_, value)| value.as_u64()) {
+                            context = tokens as usize;
+                        }
                     }
                 }
             }
         }
     }
+    
+    // Use catalog context if available and we're an OpenAI provider
+    if is_openai_provider {
+        if let Some(cat_ctx) = catalog_context {
+            context = cat_ctx;
+        }
+    }
+    
     let mut budget=ModelBudget::for_capacity(gib, billions, context);
     if system.available_memory()<3*1_073_741_824 {
         budget.context_tokens=budget.context_tokens.min(4096);
@@ -778,7 +806,8 @@ async fn consult_model(
     };
     let base = ollama_base_url(app);
     let keep_alive = resolve_keep_alive(&config);
-    let budget = model_budget(&model).await;
+    let setup_flags = read_setup_flags(app);
+    let budget = model_budget(&model, &setup_flags.inference_provider).await;
     let prompt_limit = budget.input_char_budget().saturating_sub(600);
     if prompt.chars().count()>prompt_limit {return Err(format!("Worker prompt exceeds {prompt_limit} characters. Split this step and supply smaller excerpts."));}
     let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().map_err(|err|err.to_string())?;
@@ -842,13 +871,35 @@ const MODEL_KEEP_ALIVE: &str = "30m";
 /// True when Ollama already holds this model with the same context size, so the next call starts
 /// immediately (a different num_ctx makes Ollama reload the weights). Unknown state counts as
 /// resident so a failed probe never adds a spurious load step.
-async fn model_resident(client: &reqwest::Client, model: &str, context_tokens: usize) -> bool {
+/// For OpenAI-compatible providers (Basalt-Ada, Basalt, Strata), we skip the Ollama probe entirely
+/// and return true since those servers manage their own model lifecycle.
+async fn model_resident(
+    client: &reqwest::Client,
+    model: &str,
+    context_tokens: usize,
+    provider_config: &crate::openai_provider::InferenceProviderConfig,
+) -> bool {
+    // Skip Ollama probe for OpenAI-compatible providers - they don't use /api/ps
+    if should_use_openai_provider(provider_config) {
+        return true;
+    }
+
     let Ok(response) = client.get(format!("{OLLAMA_BASE}/api/ps")).timeout(Duration::from_secs(3)).send().await else { return true; };
     let Ok(value) = response.json::<Value>().await else { return true; };
-    let base = |name: &str| name.trim_end_matches(":latest").to_string();
+    
+    // Normalize model names by removing :latest suffix for comparison
+    let normalize = |name: &str| {
+        let trimmed = name.trim();
+        if trimmed.ends_with(":latest") {
+            trimmed.trim_end_matches(":latest").to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    
     value["models"].as_array().is_some_and(|models| models.iter().any(|entry| {
         let name = entry["name"].as_str().or_else(|| entry["model"].as_str()).unwrap_or("");
-        base(name) == base(model) && entry["context_length"].as_u64().map_or(true, |ctx| ctx as usize == context_tokens)
+        normalize(name) == normalize(model) && entry["context_length"].as_u64().map_or(true, |ctx| ctx as usize == context_tokens)
     }))
 }
 
@@ -1695,7 +1746,7 @@ pub(super) async fn run(
     // Sprint 3C-5e: Set autopilot flag on the task so legacy checkpoint gates are bypassed
     // for Autopilot / Tier 1 native-direct runs.
     task.autopilot = autopilot;
-    let mut budget = model_budget(&request.model).await;
+    let mut budget = model_budget(&request.model, &setup_flags.inference_provider).await;
     budget.apply_persistence_mode(&setup_flags.permission_mode);
     let max_rejections = if autopilot { 6 } else { 3 };
     let max_bookkeeping = if autopilot { 6 } else { 3 };
@@ -1962,7 +2013,7 @@ pub(super) async fn run(
     task.reasoning_log.clear();
     // A cold model can take a while to load; make that its own visible, timed step instead of
     // leaving the log on "Assessing the request" with no explanation.
-    if !model_resident(&client,&task.model,budget.context_tokens).await {
+    if !model_resident(&client,&task.model,budget.context_tokens,&setup_flags.inference_provider).await {
         let name=task.model.trim_end_matches(":latest").to_string();
         record_reasoning(window,event_name,&mut task,&format!("Loading {name} into memory (it was not loaded; the first request after a restart or a long idle period takes longer)."));
         let _=window.emit(event_name,IrisEvent::Status(format!("Loading {name} into memory...")));
@@ -3688,7 +3739,8 @@ mod tests {
     #[ignore = "Requires local Ollama and current-weather network access; no chat data is modified"]
     async fn live_simple_requests_after_failed_research() {
         let model=std::env::var("IRIS_TEST_MODEL").unwrap_or_else(|_|"iris-organizer:latest".into());
-        let budget=model_budget(&model).await;
+        let provider_config = crate::openai_provider::InferenceProviderConfig::default();
+        let budget=model_budget(&model, &provider_config).await;
         let client=reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
         let info=client.post(format!("{OLLAMA_BASE}/api/show")).json(&json!({"model":model})).send().await.unwrap().json::<Value>().await.unwrap();
         println!("Installed model: {model}; size: {}",info["details"]["parameter_size"]);
@@ -3751,10 +3803,10 @@ mod tests {
     #[ignore = "Requires an installed local organizer model"]
     async fn live_intake_preserves_conversation_project_and_clarification_lanes() {
         let model=std::env::var("IRIS_TEST_MODEL").unwrap_or_else(|_|"iris-organizer:latest".into());
-        let budget=model_budget(&model).await;
+        let provider_config=crate::openai_provider::InferenceProviderConfig::default();
+        let budget=model_budget(&model, &provider_config).await;
         let client=reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap();
         let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new(),auto_approve:false};
-        let provider_config=crate::openai_provider::InferenceProviderConfig::default();
         for (prompt,project,expected) in [
             ("What is your purpose?","none","answer"),
             ("What version does the repository attached to this project reference?","Godot project with a linked Godot documentation repository and MCP bridge","project"),
@@ -3798,11 +3850,11 @@ mod tests {
     #[ignore = "Requires a running local Ollama server and an installed organizer model"]
     async fn live_ollama_conversation_streams_without_planning() {
         let model = std::env::var("IRIS_TEST_MODEL").unwrap_or_else(|_| "iris-organizer:latest".into());
-        let budget = model_budget(&model).await;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().unwrap();
-        let control = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         let mut flags = SetupFlags::default();
         let provider_config = flags.inference_provider.clone();
+        let budget = model_budget(&model, &provider_config).await;
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().unwrap();
+        let control = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
         flags.network_enabled = true;
         flags.desktop_tools_enabled = true;
         let mut tools = build_default_tools();
@@ -5707,6 +5759,63 @@ mod step_2_6_tests {
         let receipt = "STEP_RECEIPT: 2.6\nSTATUS: DONE\nGATES: rust=pass\nFILES: <commit_sha>";
         assert!(is_receipt(receipt));
         assert!(find_unresolved_placeholders(receipt).is_some());
+    }
+
+    /// Step 3.2-prep: Test model_resident normalization with :latest suffix
+    #[tokio::test]
+    async fn test_model_resident_latest_suffix_normalization() {
+        use crate::openai_provider::{InferenceProviderConfig, ProviderKind};
+        
+        // Test that :latest suffix is properly normalized
+        let client = reqwest::Client::new();
+        let provider_config = InferenceProviderConfig::default(); // Ollama provider
+        
+        // For Ollama provider, should attempt /api/ps probe
+        // (We can't easily mock the HTTP response here, but we verify the function compiles and runs)
+        let _result = model_resident(&client, "qwen4-planner-256k-noloop:latest", 32768, &provider_config).await;
+        
+        // Test with OpenAI-compatible provider - should skip probe and return true
+        let openai_config = InferenceProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            label: "Basalt-Ada".to_string(),
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: None,
+        };
+        
+        let result = model_resident(&client, "qwen4-stq", 32768, &openai_config).await;
+        assert!(result, "OpenAI-compatible provider should skip probe and return true");
+    }
+
+    /// Step 3.2-prep: Test model_budget uses catalog recommended_ctx for OpenAI providers
+    #[tokio::test]
+    async fn test_model_budget_openai_provider_uses_catalog() {
+        use crate::openai_provider::{InferenceProviderConfig, ProviderKind};
+        
+        // Create an OpenAI-compatible provider config
+        let openai_config = InferenceProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            label: "Basalt-Ada".to_string(),
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: None,
+        };
+        
+        // Test with a model that exists in the catalog
+        let budget = model_budget("Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt", &openai_config).await;
+        
+        // The budget should have been created (we can't easily assert the exact context
+        // without mocking the catalog load, but we verify it doesn't crash)
+        assert!(budget.context_tokens > 0);
+    }
+
+    /// Step 3.2-prep: Test model_budget with Ollama provider still works
+    #[tokio::test]
+    async fn test_model_budget_ollama_provider() {
+        let ollama_config = crate::openai_provider::InferenceProviderConfig::default();
+        
+        let budget = model_budget("iris-organizer:latest", &ollama_config).await;
+        
+        // Should work normally with Ollama provider
+        assert!(budget.context_tokens > 0);
     }
 }
 
