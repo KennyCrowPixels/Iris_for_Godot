@@ -3,7 +3,10 @@ import { invoke } from '@tauri-apps/api/core';
 export const OLLAMA_URL = 'http://127.0.0.1:11434/api/generate';
 
 export async function ensureOllamaServer(): Promise<void> {
-  try { await invoke("ensure_ollama_server"); } catch {}
+  // No-op shim: the backend starts Ollama once at boot via
+  // commands::ensure_ollama_running_once() in main.rs setup; there is no
+  // `ensure_ollama_server` Tauri command (and never was). Kept as a no-op so
+  // existing callers keep working without invoking an unregistered command.
 }
 
 export async function ensureModel(name: string): Promise<void> {

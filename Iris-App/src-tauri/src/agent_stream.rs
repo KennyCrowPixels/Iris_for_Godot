@@ -62,6 +62,12 @@ pub(super) struct ReplyStream {
     pub done: bool,
     pub limit_reached: bool,
     emitted: usize,
+    /// Real Ollama metrics from the final done frame (`prompt_eval_count`,
+    /// `eval_count`, `eval_duration`, `prompt_eval_duration`). `None` when the
+    /// stream completed without a done frame reporting them.
+    pub metrics: Option<Value>,
+    /// Sprint 4B-1b: Accumulated native tool_calls from any stream chunk.
+    pub tool_calls: Vec<Value>,
 }
 
 fn string_prefix(raw: &str) -> Option<(String, usize, bool)> {
@@ -128,9 +134,17 @@ impl ReplyStream {
                 self.content.push_str(&self.filter.push(text));
             }
         }
+        // Sprint 4B-1b: Capture native tool_calls from any stream chunk.
+        if let Some(tool_calls) = frame.pointer("/message/tool_calls").and_then(Value::as_array) {
+            self.tool_calls.extend(tool_calls.iter().cloned());
+        }
         if frame.get("done").and_then(Value::as_bool) == Some(true) {
             self.done = true;
             self.limit_reached = frame.get("done_reason").and_then(Value::as_str) == Some("length");
+            // Capture real Ollama metrics when the done frame reports them.
+            if frame.get("eval_count").is_some() || frame.get("prompt_eval_count").is_some() {
+                self.metrics = Some(frame.clone());
+            }
         }
         Ok(())
     }

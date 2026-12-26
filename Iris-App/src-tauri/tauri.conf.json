@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "iris-app",
+  "productName": "Iris",
   "version": "0.3.6-alpha.0",
   "identifier": "com.pixelcrowgames.iris-app",
   "build": {
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "iris-app",
+        "title": "Iris",
         "width": 1180,
         "height": 780,
         "minWidth": 640,
@@ -34,7 +34,8 @@
     "targets": "all",
     "resources": {
       "../model_files/": "model_files/",
-      "../core_prompts/UserPersonaPrompt.txt": "core_prompts/UserPersonaPrompt.txt"
+      "../core_prompts/UserPersonaPrompt.txt": "core_prompts/UserPersonaPrompt.txt",
+      "../src-tauri/resources/model_catalog.json": "model_catalog.json"
     },
     "macOS": {
       "minimumSystemVersion": "12.0"

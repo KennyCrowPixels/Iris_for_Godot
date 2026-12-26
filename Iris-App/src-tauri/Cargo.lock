@@ -2154,15 +2154,19 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.3.5-alpha.0"
+version = "0.3.6-alpha.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "dirs 5.0.1",
+ "futures-util",
  "ignore",
  "jsonschema",
  "local-ip-address",
  "mdns-sd",
+ "objc2 0.6.2",
+ "objc2-app-kit",
+ "objc2-foundation 0.3.1",
  "regex",
  "reqwest",
  "rfd",
@@ -2177,9 +2181,11 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-utils",
+ "tempfile",
  "time",
  "tokio",
  "uuid",
+ "walkdir",
 ]
 
 [[package]]

@@ -5,16 +5,23 @@ import ts from "typescript";
 
 async function loadTypescript(relative) {
   const source = await readFile(new URL(relative, import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
-  return import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText;
+  // Strip bare-module imports (react, lucide-react) so pure helper modules can be
+  // transpiled and evaluated in a plain Node test without a bundler.
+  const stripped = compiled.replace(/^import\s+\{[^}]*\}\s+from\s+["'][^."'][^"']*["'];?\s*$/gm, "");
+  return import(`data:text/javascript;base64,${Buffer.from(stripped).toString("base64")}`);
 }
 const { readOllamaStream } = await loadTypescript("../src/hooks/useOllamaStream.ts");
 const { themeTokens } = await loadTypescript("../src/lib/theme.ts");
 const { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutcome, taskIsDue } = await loadTypescript("../src/lib/automation.ts");
-const { patchLastLLMBubble, clearProvisionalReply, reorderTabs } = await loadTypescript("../src/state/tabs.ts");
+const { patchLastLLMBubble, clearProvisionalReply, reorderTabs, forceResetGenerationState } = await loadTypescript("../src/state/tabs.ts");
 const { persistSnapshot } = await loadTypescript("../src/state/memory.ts");
 const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/voice.ts");
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
+const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
+const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
+const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
+const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
@@ -114,6 +121,19 @@ test("new replies never append to an earlier conversation turn", () => {
   assert.equal(after[3].text,"second reply");
 });
 
+test("normalizeChatFontScale handles percentages, multipliers, and invalid inputs safely", () => {
+  assert.equal(normalizeChatFontScale(100), 1.0);
+  assert.equal(normalizeChatFontScale(125), 1.25);
+  assert.equal(normalizeChatFontScale(1), 1.0);
+  assert.equal(normalizeChatFontScale(1.2), 1.2);
+  assert.equal(normalizeChatFontScale(14), 1.0);
+  assert.equal(normalizeChatFontScale(0), 1.0);
+  assert.equal(normalizeChatFontScale(undefined), 1.0);
+  assert.equal(normalizeChatFontScale("110%"), 1.1);
+  assert.ok(normalizeChatFontScale(200) <= 1.75);
+  assert.ok(normalizeChatFontScale(50) >= 0.75);
+});
+
 function streamBytes(text) {
   const bytes = new TextEncoder().encode(text);
   return new ReadableStream({ start(controller) {
@@ -180,4 +200,431 @@ test("light mode surfaces are theme-tinted off-white, never harsh pure white", (
   const pink = themeTokens("Pink", "#000000", true)["--app-surface"];
   const blue = themeTokens("Blue", "#000000", true)["--app-surface"];
   assert.notEqual(pink, blue);
+});
+
+// --- Sprint 4C-UI: settings tab split, popover right-align, permission mode helper ---
+
+test("settings child tabs include Permissions, Memory, and Identity across the new groups", async () => {
+  // Step 1.2: the flat 10-tab bar was split into Settings / Workspace / Runtimes
+  // groups; the child-tab lists now live in src/lib/navigation.ts.
+  const navigationSource = await readFile(new URL("../src/lib/navigation.ts", import.meta.url), "utf8");
+  assert.ok(navigationSource.includes('"General", "Identity", "Memory", "LLMs", "Permissions", "Network"'), "settings group must list its six child tabs");
+  assert.ok(navigationSource.includes('"Projects", "Repos", "Bridges", "Devices"'), "workspace group must list its four child tabs");
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(appSource.includes('settingsTab === "Permissions"'), "Permissions tab section must exist");
+  assert.ok(appSource.includes('settingsTab === "Memory"'), "Memory tab section must exist");
+  assert.ok(appSource.includes('settingsTab === "Identity"'), "Identity tab section must exist");
+});
+
+test("auto-approve popover is right-aligned and clamped to the viewport", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  const rule = css.match(/\.auto-approve-popover \{[^}]*\}/);
+  assert.ok(rule, "auto-approve-popover rule must exist");
+  assert.ok(rule[0].includes("right: 0"), "popover must anchor right so it opens leftward");
+  assert.ok(rule[0].includes("left: auto"), "popover must cancel the old left anchor");
+  assert.ok(rule[0].includes("max-width: calc(100vw - 24px)"), "popover must clamp to the viewport");
+});
+
+test("permission mode helper highlights Autopilot only when autoApproveEnabled is true", async () => {
+  const { permissionModeIsActive } = await loadTypescript("../src/components/AutoApprovePopover.tsx");
+  // Autopilot is active only when the master flag is on — never for a bare "testing" mode.
+  assert.equal(permissionModeIsActive({ mode: "testing", autoApproveEnabled: false }, "autopilot"), false);
+  assert.equal(permissionModeIsActive({ mode: "testing", autoApproveEnabled: true }, "autopilot"), true);
+  // Balanced and Ask Often are mutually exclusive and only shown while Autopilot is off.
+  assert.equal(permissionModeIsActive({ mode: "balanced", autoApproveEnabled: false }, "balanced"), true);
+  assert.equal(permissionModeIsActive({ mode: "always_ask", autoApproveEnabled: false }, "balanced"), false);
+  assert.equal(permissionModeIsActive({ mode: "always_ask", autoApproveEnabled: false }, "always_ask"), true);
+  assert.equal(permissionModeIsActive({ mode: "balanced", autoApproveEnabled: true }, "always_ask"), false);
+});
+
+test("bridge-connected CSS rule uses var(--app-accent) and color-mix for theme universality", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Sprint 4C-UI-Fix: bridge-connected is now scoped to .chat-bridge-trigger-btn
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected"), "bridge-connected class must exist in App.css");
+  assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent)"), "bridge-connected must use color-mix with var(--app-accent)");
+  assert.ok(cssSource.includes("color-mix(in srgb, var(--app-accent) 55%, var(--app-border))"), "border must mix accent 55% with border");
+});
+
+test("bridge-connected indicator renders emerald dot via ::before pseudo-element", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Sprint 4C-UI-Fix: ::before is now scoped to .chat-bridge-trigger-btn
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected::before"), "bridge-connected::before must exist");
+  assert.ok(cssSource.includes("background: #22c55e"), "dot must use emerald color #22c55e");
+  assert.ok(cssSource.includes("box-shadow: 0 0 6px rgba(34, 197, 94, 0.6)"), "dot must have subtle glow");
+});
+
+test("Stop/cancel path force-resets generation state when cancel_agent_turn returns false", () => {
+  // Sprint 4C-3: When cancel_agent_turn returns false (Rust has NO active run for that
+  // tab — it already finished, crashed, or desynced) or throws, the frontend must
+  // force-reset all generation state so clicking Stop ALWAYS unblocks the UI.
+  const reset = forceResetGenerationState();
+  assert.equal(reset.isGenerating, false);
+  assert.equal(reset.respondingTab, null);
+  assert.equal(reset.irisStatus, "idle");
+  assert.equal(reset.thinkingStep, "");
+  assert.equal(reset.activeRustRequest, null);
+});
+
+test("agent-status-area does not clip popovers with overflow hidden", async () => {
+  // Sprint 4C-UI-Fix: .agent-status-area must NOT set overflow: hidden so that
+  // AutoApprovePopover (positioned absolutely) can render outside the status bar.
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  const statusAreaMatch = cssSource.match(/\.agent-status-area\s*\{[^}]*\}/);
+  assert.ok(statusAreaMatch, ".agent-status-area rule must exist");
+  assert.ok(!statusAreaMatch[0].includes("overflow: hidden"), ".agent-status-area must NOT have overflow: hidden");
+});
+
+test("bridge indicator dot is scoped to dedicated trigger button class", async () => {
+  // Sprint 4C-UI-Fix: The ::before/::after pseudo-element selectors for the bridge
+  // connected/disconnected dots must be scoped to .chat-bridge-trigger-btn, NOT
+  // generic .setup-btn selectors which would leak onto other buttons in the panel.
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Verify the dot selectors use the dedicated class
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn.bridge-connected::before"), "connected dot must be scoped to .chat-bridge-trigger-btn");
+  assert.ok(cssSource.includes(".chat-bridge-trigger-btn:not(.bridge-connected):not(.primary)::after"), "disconnected dot must be scoped to .chat-bridge-trigger-btn");
+  // Verify the old generic selectors are NOT present
+  assert.ok(!cssSource.includes(".setup-btn.bridge-connected::before"), "old generic .setup-btn.bridge-connected::before must be removed");
+  assert.ok(!cssSource.includes(".setup-btn:not(.bridge-connected):not(.primary)::after"), "old generic .setup-btn:not(...)::after must be removed");
+});
+
+test("background project-list refresh never overwrites an unsaved dirty description draft", () => {
+  // Regression: the old effect rebuilt drafts from repoStore.projects on every
+  // store change, so a background refresh (or the 900ms autosave firing with a
+  // stale closure) wiped freshly typed text ~1 second after typing stopped.
+  const projects = [{ id: "p1", description: "old desc", manipulationRootPath: "/old/root" }];
+  const drafts = { p1: "freshly typed description" };
+  const rootDrafts = { p1: "/new/root" };
+
+  // Simulate a background refresh: merge must keep the existing dirty draft.
+  const merged = mergeProjectDescriptionDrafts(drafts, projects);
+  assert.equal(merged.p1, "freshly typed description", "dirty draft must survive background refresh");
+  const mergedRoots = mergeProjectManipulationRootDrafts(rootDrafts, projects);
+  assert.equal(mergedRoots.p1, "/new/root", "dirty root draft must survive background refresh");
+
+  // Dirty flags stay true while the draft differs from the persisted value.
+  const dirty = computeProjectDescriptionDirty({ p1: true }, merged, mergedRoots, projects);
+  assert.equal(dirty.p1, true, "project stays dirty until explicitly saved");
+
+  // A clean (non-dirty) project's draft is also never clobbered by a refresh.
+  const cleanDrafts = { p2: "user typed but not yet dirty-flagged" };
+  const projects2 = [{ id: "p2", description: "persisted" }];
+  const merged2 = mergeProjectDescriptionDrafts(cleanDrafts, projects2);
+  assert.equal(merged2.p2, "user typed but not yet dirty-flagged");
+});
+
+test("saving a project commits the latest draft text and clears the dirty flag", () => {
+  const store = { projects: [{ id: "p1", description: "old", manipulationRootPath: "/old" }] };
+  const { projects } = applyProjectDraftsToStore(store, "p1", "new description", "/new/root");
+  assert.equal(projects[0].description, "new description");
+  assert.equal(projects[0].manipulationRootPath, "/new/root");
+  // Other projects are untouched.
+  const store2 = { projects: [{ id: "p1", description: "a" }, { id: "p2", description: "b" }] };
+  const { projects: p2 } = applyProjectDraftsToStore(store2, "p1", "updated a", "/root-a");
+  assert.equal(p2[1].description, "b");
+});
+
+test("agent activity summary shows live step count when running", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Sprint 4C-3: Verify the pulsing animation class is defined for the activity icon.
+  assert.ok(css.includes(".agent-progress-pulse"), "CSS must define .agent-progress-pulse animation class");
+  assert.ok(css.includes("@keyframes agent-pulse"), "CSS must define @keyframes agent-pulse");
+});
+
+// --- Step 1.2: top-level navigation, empty-tab CTA, newest-first projects, code-block copy ---
+
+test("top-level navigation maps every child tab to its owning macrotab", () => {
+  // Settings macrotab owns its own six child tabs.
+  for (const tab of SETTINGS_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "settings", `${tab} must map to settings`);
+  // Workspace macrotab owns Projects/Repos/Bridges/Devices.
+  assert.deepEqual([...WORKSPACE_CHILD_TABS], ["Projects", "Repos", "Bridges", "Devices"]);
+  for (const tab of WORKSPACE_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "workspace", `${tab} must map to workspace`);
+  // Runtimes is its own top-level macrotab with no child tabs.
+  assert.equal(MACROTAB_DEFAULT_SUBTAB.runtimes, null);
+  // No overlap between macrotabs.
+  const overlap = SETTINGS_CHILD_TABS.filter((tab) => WORKSPACE_CHILD_TABS.includes(tab));
+  assert.deepEqual(overlap, []);
+});
+
+test("macrotab deep-links sanitize to the owning macrotab's default sub-tab", () => {
+  // A settings key deep-linked into workspace falls back to the workspace default.
+  assert.equal(sanitizeChildTabForMacrotab("workspace", "General"), "Projects");
+  assert.equal(sanitizeChildTabForMacrotab("settings", "Projects"), "General");
+  // A matching key passes through untouched.
+  assert.equal(sanitizeChildTabForMacrotab("settings", "Memory"), "Memory");
+  assert.equal(sanitizeChildTabForMacrotab("workspace", "Bridges"), "Bridges");
+  // Runtimes never renders child content.
+  assert.equal(sanitizeChildTabForMacrotab("runtimes", "General"), null);
+});
+
+test("App.tsx renders separate macrotab views with no nested group switcher", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Tab union includes the three separate macrotab types.
+  assert.ok(appSource.includes('type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats"'), "Tab union must include workspace and runtimes macrotabs");
+  // Separate page headers per macrotab.
+  assert.ok(appSource.includes('`${assistantLabel} • Settings`'), "Settings page header must exist");
+  assert.ok(appSource.includes('`${assistantLabel} • Workspace`'), "Workspace page header must exist");
+  assert.ok(appSource.includes('`${assistantLabel} • Runtimes`'), "Runtimes page header must exist");
+  // Separate macrotab containers rendered by tab type.
+  assert.ok(appSource.includes('currentTab?.type === "settings"'), "settings macrotab view must exist");
+  assert.ok(appSource.includes('currentTab?.type === "workspace"'), "workspace macrotab view must exist");
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes macrotab view must exist");
+  // The nested [Settings | Workspace | Runtimes] pill switcher is gone.
+  assert.ok(!appSource.includes("settings-group-switch"), "nested group switcher must be removed");
+  assert.ok(!appSource.includes("settings-group-tab"), "nested group switcher tabs must be removed");
+  // Runtimes renders its dedicated panel directly, never Projects/Settings content.
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes view must render RuntimesPanel directly");
+});
+
+test("empty-tab CTA routes to the Workspace macrotab on its Projects sub-tab", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The empty-state card CTA must open the Workspace macrotab focused on Projects.
+  assert.ok(appSource.includes('onClick={() => openWorkspaceTab("Projects")}'), "empty-tab CTA must route to Workspace -> Projects");
+  // Open-or-focus helpers exist for all three macrotabs.
+  assert.ok(appSource.includes("function openSettingsTab("), "openSettingsTab helper must exist");
+  assert.ok(appSource.includes("function openWorkspaceTab("), "openWorkspaceTab helper must exist");
+  assert.ok(appSource.includes("function openRuntimesTab("), "openRuntimesTab helper must exist");
+  // Options menu items route through the macrotab helpers.
+  assert.ok(appSource.includes('openSettingsTab(); setOpenMenu(null);'), "Options menu Settings must use openSettingsTab");
+  assert.ok(appSource.includes('openWorkspaceTab(); setOpenMenu(null);'), "Options menu Workspace must use openWorkspaceTab");
+  assert.ok(appSource.includes('openRuntimesTab(); setOpenMenu(null);'), "Options menu Runtimes must use openRuntimesTab");
+});
+
+test("new project creation prepends newest-first without mutating the store", () => {
+  const store = { projects: [{ id: "p1", name: "Project 1" }, { id: "p2", name: "Project 2" }] };
+  const fresh = { id: "p3", name: "Project 3" };
+  const next = prependProject(store, fresh);
+  assert.deepEqual(next.projects.map((p) => p.id), ["p3", "p1", "p2"], "newest project must be at index 0");
+  assert.equal(store.projects.length, 2, "original store must not be mutated");
+  assert.notEqual(next, store, "prependProject must return a new store object");
+});
+
+test("code-block copy helper writes raw text and flips the label for ~1.5s", async () => {
+  let written = "";
+  let resetDelay = -1;
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => { resetDelay = ms; fn(); return 0; };
+  // Node 21+ exposes navigator as a getter-only global; redefine it per case.
+  const setClipboard = (impl) => Object.defineProperty(globalThis, "navigator", {
+    value: { clipboard: impl }, configurable: true, writable: true,
+  });
+  try {
+    setClipboard({ writeText: async (text) => { written = text; } });
+    let copied = false;
+    const ok = await copyCodeBlockToClipboard("fn main() {}", () => { copied = true; }, () => { copied = false; });
+    assert.equal(ok, true);
+    assert.equal(written, "fn main() {}", "exact raw code text must be copied");
+    assert.equal(copied, false, "label must flip back after the reset delay");
+    assert.equal(resetDelay, 1500, "Copied! label must last ~1.5s");
+    // Empty text and clipboard failures never flip the label.
+    assert.equal(await copyCodeBlockToClipboard("", () => { copied = true; }, () => {}), false);
+    assert.equal(copied, false);
+    setClipboard({ writeText: async () => { throw new Error("denied"); } });
+    assert.equal(await copyCodeBlockToClipboard("code", () => { copied = true; }, () => {}), false);
+    assert.equal(copied, false, "failed copy must not flip the label");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+});
+
+test("code block markup uses a header bar with language label, Copy button, and scrolling pre", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  // Markup: wrapper > header (lang label + copy button) + pre body.
+  assert.ok(appSource.includes('className="code-block-wrapper"'), "wrapper container must exist");
+  assert.ok(appSource.includes('className="code-block-header"'), "slim top header bar must exist");
+  assert.ok(appSource.includes('className="code-block-lang"'), "language label must render in the header");
+  assert.ok(appSource.includes('className={`code-copy-btn${copied ? " copied" : ""}`}'), "Copy button must flip to copied state");
+  assert.ok(appSource.includes('{copied ? "Copied!" : "Copy"}'), "button label must flip to Copied!");
+  assert.ok(appSource.includes("language-([\\w+-]+)"), "pre renderer must extract the language from the code className");
+  // CSS: header styling + horizontal scrolling pre so the button never scrolls off.
+  assert.ok(/\.code-block-header\s*\{[^}]*display:\s*flex/.test(css), "header must be a flex bar");
+  assert.ok(/\.code-block-wrapper pre\s*\{[^}]*overflow-x:\s*auto/.test(css), "pre body must scroll horizontally");
+  assert.ok(/\.code-copy-btn\.copied\s*\{/.test(css), "copied state must be styled");
+  assert.ok(css.includes(".chat-root.light-theme .code-copy-btn"), "light theme must style the copy button");
+});
+
+test("workspace macrotab gates real panels and placeholder stub is removed", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The old placeholder stub must be gone.
+  assert.ok(!appSource.includes("Workspace projects with memory, files, and agent context."), "placeholder stub must be removed");
+  // Real workspace panels are gated by currentTab?.type === "workspace" && workspaceTab === "<Tab>".
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Projects"'), "Projects panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Repos"'), "Repos panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Bridges"'), "Bridges panel must be gated by workspace macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "workspace" && workspaceTab === "Devices"'), "Devices panel must be gated by workspace macrotab");
+  // Settings panels are gated by currentTab?.type === "settings" && settingsTab === "<Tab>".
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "General"'), "General panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Identity"'), "Identity panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Memory"'), "Memory panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "LLMs"'), "LLMs panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Permissions"'), "Permissions panel must be gated by settings macrotab");
+  assert.ok(appSource.includes('currentTab?.type === "settings" && settingsTab === "Network"'), "Network panel must be gated by settings macrotab");
+  // The shared outer wrapper covers both settings and workspace.
+  assert.ok(appSource.includes('(currentTab?.type === "settings" || currentTab?.type === "workspace")'), "shared wrapper must cover settings and workspace");
+});
+
+test("Settings -> Permissions exposes the local terminal auto-approve prefix editor", async () => {
+  // Step 1.3: the run_command auto-approve prefix editor lives inside the
+  // Permissions settings card, backed by the terminalAutoApprovePrefixes flag.
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(appSource.includes("Local Terminal (run_command) Auto-Approve Prefixes"), "prefix editor heading must exist");
+  assert.ok(appSource.includes("terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES]"), "Reset Defaults button must restore defaults");
+  assert.ok(appSource.includes("terminalAutoApprovePrefixes: next.terminalAutoApprovePrefixes"), "persistPermissionSettings must sync the flag");
+  assert.ok(appSource.includes("DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES"), "default prefix list must exist");
+  // No native dialogs are introduced by this feature.
+  const permissionsSection = appSource.slice(appSource.indexOf('settingsTab === "Permissions"'), appSource.indexOf('settingsTab === "Memory"'));
+  assert.ok(!permissionsSection.includes("window.alert("), "no window.alert in Permissions");
+  assert.ok(!permissionsSection.includes("window.confirm("), "no window.confirm in Permissions");
+});
+
+// --- Step 2.3b: RuntimesManagerPanel onboarding + manage modes ---
+
+test("RuntimesManagerPanel supports both onboarding and manage modes", async () => {
+  const panelSource = await readFile(new URL("../src/components/RuntimesManagerPanel.tsx", import.meta.url), "utf8");
+  // Panel must accept mode prop with both values
+  assert.ok(panelSource.includes('mode: "onboarding" | "manage"'), "panel must accept onboarding and manage modes");
+  // Onboarding mode renders hardware-matched checkboxes
+  assert.ok(panelSource.includes('mode === "onboarding"'), "onboarding mode branch must exist");
+  assert.ok(panelSource.includes("get_hardware_recommendations"), "onboarding must call get_hardware_recommendations");
+  assert.ok(panelSource.includes("scan_installed_runtimes"), "onboarding must call scan_installed_runtimes");
+  // Manage mode renders live status badges and controls (implicit else branch)
+  assert.ok(panelSource.includes("// ── Manage Mode ──") || panelSource.includes("Runtimes Manager"), "manage mode branch must exist");
+  assert.ok(panelSource.includes("runtime-install-progress"), "manage mode must listen for progress events");
+  // No native dialogs
+  assert.ok(!panelSource.includes("window.alert("), "no window.alert in RuntimesManagerPanel");
+  assert.ok(!panelSource.includes("window.confirm("), "no window.confirm in RuntimesManagerPanel");
+});
+
+test("RuntimesManagerPanel is wired in App.tsx under runtimes macrotab", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Import must exist
+  assert.ok(appSource.includes('import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel"'), "RuntimesManagerPanel import must exist");
+  // Must be rendered under currentTab?.type === "runtimes"
+  assert.ok(appSource.includes('currentTab?.type === "runtimes"'), "runtimes macrotab view must exist");
+  assert.ok(appSource.includes('<RuntimesManagerPanel mode="manage"'), "RuntimesManagerPanel must be rendered in manage mode");
+});
+
+test("OllamaSetupModal integrates RuntimesManagerPanel for onboarding", async () => {
+  const modalSource = await readFile(new URL("../src/components/OllamaSetupModal.tsx", import.meta.url), "utf8");
+  // Import must exist
+  assert.ok(modalSource.includes('import { RuntimesManagerPanel } from "./RuntimesManagerPanel"'), "RuntimesManagerPanel import must exist in OllamaSetupModal");
+  // Must render onboarding mode in need-ollama phase
+  assert.ok(modalSource.includes('<RuntimesManagerPanel'), "RuntimesManagerPanel must be rendered in OllamaSetupModal");
+  assert.ok(modalSource.includes('mode="onboarding"'), "must use onboarding mode");
+});
+
+test("ProjectDef type includes modelOverride field for per-project LLM binding", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The ProjectDef type must include the optional modelOverride field.
+  assert.ok(appSource.includes("modelOverride?: string"), "ProjectDef type must include modelOverride?: string");
+  // The model override selector must be rendered in the Projects UI section.
+  assert.ok(appSource.includes("Model override (optional)"), "Model override selector label must exist");
+  assert.ok(appSource.includes('value={project.modelOverride || ""}'), "Select element must bind to project.modelOverride");
+  assert.ok(appSource.includes("Default / Global binding"), "Select must offer Default / Global binding option");
+});
+
+// ── Settings -> LLM blank-screen crash regressions ─────────────────────────
+
+test("settings normalization degrades null/missing report fields without throwing", () => {
+  // Completely missing payload.
+  const empty = normalizeRecommendationReport(null);
+  assert.deepEqual(empty.installedRuntimes, []);
+  assert.deepEqual(empty.recommendations, []);
+  assert.deepEqual(empty.unlockTips, []);
+  assert.equal(empty.hardware.gpuArch, "unknown");
+  assert.equal(empty.hardware.ramGb, 0);
+  assert.equal(empty.hardware.vramGb, 0);
+
+  // Partial payload: null hardware, missing arrays, snake_case model fields.
+  const partial = normalizeRecommendationReport({
+    hardware: null,
+    recommendations: [{ rank: null, model: { display_name: "Snake Case", min_vram_gb: null } }],
+    unlock_tips: ["tip one"],
+  });
+  assert.equal(partial.hardware.gpuArch, "unknown");
+  assert.equal(partial.recommendations[0].model.displayName, "Snake Case");
+  assert.equal(partial.recommendations[0].model.minVramGb, 0);
+  assert.equal(partial.recommendations[0].runtimeInstalled, false);
+  assert.deepEqual(partial.unlockTips, ["tip one"]);
+
+  // Formatting helpers never throw on missing fields.
+  assert.doesNotThrow(() => formatHardwareLine(null));
+  assert.doesNotThrow(() => formatHardwareLine({ gpuArch: "apple_silicon", ramGb: null }));
+  assert.equal(formatHardwareLine({ gpuArch: "unknown", ramGb: 16 }), "No dedicated GPU · 16 GB RAM");
+
+  // Onboarding hardware recommendations (snake_case JSON from Rust).
+  const recs = normalizeHardwareRecommendations({ profile: "mac-m1-max", recommended: null });
+  assert.equal(recs.profile, "mac-m1-max");
+  assert.deepEqual(recs.recommended, []);
+  assert.equal(recs.basaltHighlighted, false);
+});
+
+test("every invoke() command used by the frontend is registered in generate_handler", async () => {
+  const mainRs = await readFile(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+  const handlerMatch = mainRs.match(/generate_handler!\[([\s\S]*?)\]/);
+  assert.ok(handlerMatch, "main.rs must contain a tauri::generate_handler![...] call");
+  const registered = new Set(
+    handlerMatch[1].split(",").map((entry) => entry.trim().split("::").pop()).filter(Boolean),
+  );
+
+  // Collect every invoke("command_name") across the frontend sources.
+  const { readdir } = await import("node:fs/promises");
+  const srcDir = new URL("../src/", import.meta.url);
+  const files = [];
+  async function walk(dir) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
+      if (entry.isDirectory()) await walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name)) files.push(full);
+    }
+  }
+  await walk(srcDir);
+
+  const invoked = new Map();
+  for (const file of files) {
+    const source = await readFile(file, "utf8");
+    for (const match of source.matchAll(/invoke(?:<[^>]*>)?\(\s*"([a-zA-Z0-9_]+)"/g)) {
+      if (!invoked.has(match[1])) invoked.set(match[1], file.pathname);
+    }
+  }
+
+  const missing = [...invoked.keys()].filter((name) => !registered.has(name));
+  assert.deepEqual(
+    missing,
+    [],
+    `unregistered Tauri commands (invoke() without generate_handler entry): ${missing.map((name) => `${name} (${invoked.get(name)})`).join(", ")}`,
+  );
+
+  // Explicitly pin the three commands that were previously missing.
+  for (const name of ["get_hardware_recommendations", "probe_openai_provider_health", "discover_openai_provider_models"]) {
+    assert.ok(registered.has(name), `${name} must be registered in generate_handler`);
+  }
+});
+
+test("App.tsx persists inferenceProvider to backend via save_model_config", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  
+  // Verify that persistModelConfig includes inferenceProvider in the save call
+  assert.ok(
+    appSource.includes("inferenceProvider: next.inferenceProvider"),
+    "persistModelConfig must include inferenceProvider in save_model_config call"
+  );
+  
+  // Verify that get_model_config hydration includes inferenceProvider
+  assert.ok(
+    appSource.includes("inferenceProvider: cfg?.inferenceProvider ?? cfg?.inference_provider"),
+    "get_model_config hydration must include inferenceProvider field"
+  );
+  
+  // Verify that the Inference Provider card has a Save & Apply Provider button
+  assert.ok(
+    appSource.includes("Save & Apply Provider"),
+    "Inference Provider card must have Save & Apply Provider button"
+  );
+  
+  // Verify that providerSaveStatus state exists
+  assert.ok(
+    appSource.includes("const [providerSaveStatus, setProviderSaveStatus]"),
+    "App.tsx must have providerSaveStatus state for save feedback"
+  );
 });

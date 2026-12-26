@@ -1,0 +1,12 @@
+[package]
+name = "iris-ship"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform Iris build / install / rollback / release CLI"
+
+# Intentionally zero dependencies: this CLI must compile in seconds and run
+# on macOS + Windows without a network fetch.
+
+[profile.release]
+opt-level = 1
+strip = true

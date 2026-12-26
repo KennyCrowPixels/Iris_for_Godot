@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect, useLayoutEffect } from "react";
 import ReactMarkdown from 'react-markdown';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import { listen } from '@tauri-apps/api/event';
 import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import pkg from '../package.json';
 import { DragDropContext, Draggable, Droppable } from "@hello-pangea/dnd";
 import { Activity, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, ClipboardList, Copy, GripVertical, ListChecks, Mic, PanelRightClose, Pause, Pencil, Play, Plus, RefreshCw, Square, Trash2, VolumeX, X } from "lucide-react";
 import irisMark from "../src-tauri/icons/Iris_icon-1024px.png";
@@ -11,6 +13,13 @@ import { themeTokens } from "./lib/theme";
 import { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutcome, taskIsDue } from "./lib/automation";
 import { VoiceRecognizer, speak, cancelSpeech, isSpeechRecognitionSupported, isSpeechSynthesisSupported } from "./lib/voice";
 import { WhisperRecorder, WHISPER_SAMPLE_RATE, isMicCaptureSupported } from "./lib/whisperRecorder";
+import { normalizeChatFontScale } from "./lib/chatFontScale";
+import {
+  mergeProjectDescriptionDrafts,
+  mergeProjectManipulationRootDrafts,
+  computeProjectDescriptionDirty,
+  applyProjectDraftsToStore,
+} from "./lib/projectDrafts";
 import "@fontsource-variable/manrope";
 import "./App.css";
 import type { ChatMessage, Artifact } from "./types/models";
@@ -37,7 +46,30 @@ import useOllamaStream from "./hooks/useOllamaStream";
 import OllamaSetupModal from "./components/OllamaSetupModal";
 import ServerSettings from "./components/ServerSettings";
 import ResearchHistory from "./components/ResearchHistory";
+import { DirectModelPanel, DirectModelBindings } from "./components/DirectModelPanel";
+import { SidecarSettingsPanel } from "./components/SidecarSettingsPanel";
+import { RuntimesPanel } from "./components/RuntimesPanel";
+import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel";
+import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
+import ToolsCenterPanel from "./components/ToolsCenterPanel";
+import { ReasoningDrawer } from "./components/ReasoningDrawer";
+import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
+import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
+import {
+  SETTINGS_CHILD_TABS,
+  WORKSPACE_CHILD_TABS,
+  macrotabForChildTab,
+  sanitizeChildTabForMacrotab,
+  MACROTAB_DEFAULT_SUBTAB,
+  prependProject,
+  copyCodeBlockToClipboard,
+  type MacrotabType,
+  type SettingsChildTab,
+  type WorkspaceChildTab,
+} from "./lib/navigation";
 
 declare global {
   interface Window { __TAURI__?: any }
@@ -49,6 +81,48 @@ const DEBUG_MEMORY = false;
 const ENABLE_DEVELOPER_TOOLS = false;
 
 type ModelStatus = "checking" | "ready" | "loading" | "error";
+
+/**
+ * Step 1.2: wraps every fenced code block in the chat markdown renderer with a
+ * clean container: a slim top header bar showing the language label (when the
+ * fence had one, e.g. `rust`, `zsh`, `gdscript`) plus a one-click Copy button
+ * on the right. The <pre> body keeps horizontal scrolling so the header (and
+ * its Copy button) never scrolls off-screen on wide lines.
+ */
+function CodeBlockShell({ language, children }: { language?: string; children?: React.ReactNode }) {
+  const bodyRef = useRef<HTMLPreElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    // textContent of the <code> element is the exact raw source — the language
+    // label lives only in the header bar and is never included.
+    const text = bodyRef.current?.querySelector("code")?.textContent ?? "";
+    await copyCodeBlockToClipboard(
+      text,
+      () => setCopied(true),
+      () => setCopied(false),
+      1500,
+    );
+  }
+
+  return (
+    <div className="code-block-wrapper">
+      <div className="code-block-header">
+        <span className="code-block-lang">{language || "code"}</span>
+        <button
+          type="button"
+          className={`code-copy-btn${copied ? " copied" : ""}`}
+          title={copied ? "Copied to clipboard" : "Copy code block"}
+          aria-label={copied ? "Copied to clipboard" : "Copy code block"}
+          onClick={(e) => { e.stopPropagation(); void handleCopy(); }}
+        >
+          {copied ? "Copied!" : "Copy"}
+        </button>
+      </div>
+      <pre ref={bodyRef}>{children}</pre>
+    </div>
+  );
+}
 type WorkLogEntry = {
   ts: number;
   text: string;
@@ -500,6 +574,12 @@ type PermissionSettings = {
   alwaysAllowLowRisk: boolean;
   allowIterationWithoutPrompt: boolean;
   testingConfidenceThreshold: number;
+  /** Master Autopilot toggle, synced with the Rust autoApproveEnabled setup flag. */
+  autoApproveEnabled: boolean;
+  /** Per-category auto-approve grants, synced with the Rust autoApproveCategories flag. */
+  autoApproveCategories: AutoApproveState["categories"];
+  /** Step 1.3: auto-approve prefixes for the scoped local terminal tool (run_command). */
+  terminalAutoApprovePrefixes: string[];
 };
 
 type InlinePermissionRequest = {
@@ -776,19 +856,40 @@ function buildConversationMessages(
   return result;
 }
 
+// Top-level macrotabs (Step 1.2) — SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS,
+// macrotabForChildTab, and sanitizeChildTabForMacrotab live in
+// ./lib/navigation so they are unit-testable outside the bundler.
+
 type Tab = {
   id: number;
   title: string;
-  type: "chat" | "settings" | "tools" | "agent-stats";
+  type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats";
   messages?: Message[];
   promptHistory?: string[];
 };
+
+/** Step 1.3: default safe read/verify prefixes for the scoped local terminal tool. */
+const DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES = [
+  "cargo check",
+  "cargo test",
+  "npm run check",
+  "node --test",
+  "git status",
+  "git diff",
+  "git log",
+  "ls",
+  "pwd",
+  "which",
+];
 
 const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = {
   mode: "balanced",
   alwaysAllowLowRisk: true,
   allowIterationWithoutPrompt: false,
   testingConfidenceThreshold: 50,
+  autoApproveEnabled: false,
+  autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories },
+  terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
 };
 
 const DEFAULT_AGENT_PROFICIENCIES: AgentProficiency[] = [
@@ -832,6 +933,8 @@ type RepoFolder = {
   enabled: boolean;
   entries: RepoEntry[];
   selectedEntryIds: string[];
+  /** Per-repo Dataweb toggle (4th "repo" layer). Defaults to ON. */
+  datawebEnabled?: boolean;
 };
 
 type McpConnection = {
@@ -2334,6 +2437,7 @@ type ProjectDef = {
   mcpIds: string[];
   sshIds: string[];
   connectionPriority: string[];
+  modelOverride?: string;
 };
 
 type RepoProjectStore = {
@@ -2373,7 +2477,7 @@ type MemoryLanes = {
 };
 
 type ResolverKind = "none" | "math" | "recall";
-type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacLarge13B" | "MacQuality14B";
+type LlmProfile = "Ultra" | "High" | "MediumHigh" | "Medium" | "Low" | "Minimal" | "MacBalanced" | "MacPro32" | "MacUltra64" | "MacLarge13B" | "MacQuality14B" | "MacStudio512" | "MacStudio256" | "MacStudio128";
 type ThemePreset = "Black" | "Blue" | "Pink" | "Purple" | "Silver" | "Grey" | "Custom";
 
 type HardwareProfile = {
@@ -2411,6 +2515,16 @@ type ModelfileChangeEntry = {
 };
 
 type CustomModelDef = { id: string; filename: string; nickname: string; enabled: boolean; note: string };
+type ModelRuntimeParamsFE = {
+  numCtx?: number;
+  numKeep?: number;
+  numPredict?: number;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  repeatPenalty?: number;
+  repeatLastN?: number;
+};
 type ModelConfigFE = {
   coderEnabled: boolean;
   visionEnabled: boolean;
@@ -2418,7 +2532,47 @@ type ModelConfigFE = {
   customModels: CustomModelDef[];
   modelNotes: Record<string, string>;
   statusVerbs: Record<string, string>;
+  organizerModel?: string;
+  coderModel?: string;
+  summarizerModel?: string;
+  visionModel?: string;
+  fastHelperModel?: string;
+  unifiedSingleModel?: boolean;
+  keepAlive?: string;
+  ollamaBaseUrl?: string;
+  modelParams?: Record<string, ModelRuntimeParamsFE>;
+  // Step 2.1: Inference provider configuration (Ollama or OpenAI-compatible)
+  inferenceProvider?: {
+    kind?: "ollama" | "openai_compatible";
+    label?: string;
+    base_url?: string;
+    api_key?: string | null;
+    selected_model?: string;
+  };
 };
+
+type ProfileBlueprintFE = {
+  profile: string;
+  scaleLabel: string;
+  organizerCtx: number;
+  numPredict: number;
+  plannerBudget: number;
+  reposEnabled: boolean;
+  mcpMode: string;
+  recommendedModel: string;
+  recommendedEmbedder: string;
+  bestInstalledModel?: string | null;
+  recommendedInstalled: boolean;
+};
+
+type SidecarConfigFE = {
+  embedder: { enabled: boolean; provider: string; baseUrl: string; model: string; dimensions: number };
+  qdrant: { enabled: boolean; url: string; collection: string; apiKey?: string };
+  fastHelper: { enabled: boolean; baseUrl: string; model: string; purpose: string };
+  autocompleteFim: { enabled: boolean; baseUrl: string; model: string };
+};
+
+const isLegacyWrapperTag = (name: string) => String(name || "").toLowerCase().startsWith("iris-");
 
 type PendingImage = {
   id: string;
@@ -2438,8 +2592,12 @@ type ProfileContextPlan = {
 
 function profileContextPlan(profile: LlmProfile): ProfileContextPlan {
   switch (profile) {
+    case "MacUltra64":
+      return { organizer: 65536, coder: 32768, summarizer: 8192, vision: 16384, plannerBase: 8400, plannerCap: 12800 };
+    case "MacPro32":
+      return { organizer: 32768, coder: 16384, summarizer: 4096, vision: 8192, plannerBase: 4800, plannerCap: 6400 };
     case "MacBalanced":
-      return { organizer: 8192, coder: 8192, summarizer: 2048, vision: 4096, plannerBase: 2200, plannerCap: 3200 };
+      return { organizer: 16384, coder: 8192, summarizer: 2048, vision: 4096, plannerBase: 2200, plannerCap: 3200 };
     case "MacLarge13B":
     case "MacQuality14B":
       return { organizer: 4096, coder: 4096, summarizer: 2048, vision: 4096, plannerBase: 1200, plannerCap: 1800 };
@@ -2467,7 +2625,9 @@ function derivePlannerTokenBudget(profile: LlmProfile, organizerNumCtx: number):
 
 function readNumericParam(params: ModelfileParamFE[], key: string, fallback: number): number {
   const raw = params.find((p) => p.key === key)?.value;
-  const parsed = Number.parseInt(String(raw ?? ""), 10);
+  // Sanitize: strip commas and whitespace so "65,536" parses as 65536
+  const sanitized = String(raw ?? "").replace(/[,\s]/g, "");
+  const parsed = Number.parseInt(sanitized, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
@@ -2648,20 +2808,39 @@ function computeEffectiveContextFootprint(params: {
   } = params;
 
   const profileBase =
+    profile === "MacStudio512" || profile === "MacStudio256" ? 3.2 :
+    profile === "MacStudio128" ? 2.8 :
     profile === "Ultra" ? 2.8 :
     profile === "High" ? 2.2 :
     profile === "MediumHigh" ? 1.7 :
     profile === "Medium" ? 1.2 :
     profile === "Low" ? 0.8 : 0.5;
 
-  const tokenLoad = Math.max(0, (tokenBudget - 2048) / 2048) * 0.8;
+  // Normalize token load relative to the profile's recommended context size
+  // This prevents 65536 ctx on MacUltra64 from showing as "Very Heavy"
+  const recommendedCtx =
+    profile === "MacStudio512" || profile === "MacStudio256" ? 262144 :
+    profile === "MacStudio128" ? 131072 :
+    profile === "MacUltra64" ? 65536 :
+    profile === "MacPro32" ? 32768 :
+    profile === "MacBalanced" || profile === "MacLarge13B" || profile === "MacQuality14B" ? 16384 :
+    profile === "Ultra" ? 32768 :
+    profile === "High" ? 16384 :
+    profile === "MediumHigh" ? 8192 :
+    profile === "Medium" ? 6144 :
+    profile === "Low" ? 4096 : 4096;
+  
+  const ratio = tokenBudget / recommendedCtx;
+  const tokenLoad = Math.max(0, Math.min(1.5, ratio - 0.5)) * 1.2;
+  
   const repoLoad = reposOn ? (fullRag ? 1.2 : 0.7) : 0.0;
   const mcpLoad = mcpOn ? (multiMcp ? 1.1 : 0.6) : 0.0;
   const reasoningLoad = deepReasoning ? 0.8 : 0.25;
   const netLoad = networkOn ? 0.5 : 0.0;
   const plannerLoad = interpretV2On ? 0.4 : 0.0;
 
-  const score = Number((profileBase + tokenLoad + repoLoad + mcpLoad + reasoningLoad + netLoad + plannerLoad).toFixed(2));
+  const rawScore = profileBase + tokenLoad + repoLoad + mcpLoad + reasoningLoad + netLoad + plannerLoad;
+  const score = Number(Math.min(6.5, Math.max(0.0, rawScore)).toFixed(2));
 
   const level: FootprintLevel =
     score < 2.0 ? "Very Light" :
@@ -2718,19 +2897,32 @@ function readStoredColorMode(): "dark" | "light" {
 }
 
 const UI_SCALE_OPTIONS: { label: string; value: number }[] = [
-  { label: "Small", value: 0.9 },
-  { label: "Default", value: 1.0 },
-  { label: "Large", value: 1.15 },
-  { label: "Larger", value: 1.3 },
-  { label: "Largest", value: 1.5 },
+  { label: "Compact", value: 1.0 },
+  { label: "Default", value: 1.15 },
+  { label: "Large", value: 1.3 },
 ];
+
+// Snap any stored scale onto the nearest kept preset so old saved values
+// (e.g. the removed Small 0.9 / Largest 1.5) migrate gracefully.
+function clampUiScaleToPreset(scale: number): number {
+  let best = UI_SCALE_OPTIONS[0];
+  let bestDist = Math.abs(scale - best.value);
+  for (const option of UI_SCALE_OPTIONS) {
+    const dist = Math.abs(scale - option.value);
+    if (dist < bestDist) {
+      best = option;
+      bestDist = dist;
+    }
+  }
+  return best.value;
+}
 
 function readStoredUiScale(): number {
   try {
     const raw = Number(localStorage.getItem("iris.ui.scale"));
-    if (Number.isFinite(raw) && raw >= 0.8 && raw <= 1.6) return raw;
+    if (Number.isFinite(raw) && raw >= 0.8 && raw <= 1.6) return clampUiScaleToPreset(raw);
   } catch {}
-  return 1.0;
+  return 1.15;
 }
 
 function applyUiScale(scale: number): void {
@@ -3185,6 +3377,14 @@ function App() {
   // Model config (loaded from model_config.json on startup)
   const [modelConfig, setModelConfig] = useState<ModelConfigFE>({ coderEnabled: true, visionEnabled: true, summarizerEnabled: true, customModels: [], modelNotes: {}, statusVerbs: {} });
   const [modelConfigDirty, setModelConfigDirty] = useState(false);
+  
+  // Step 2.1: Inference provider state (OpenAI-compatible support)
+  const [providerHealthChecking, setProviderHealthChecking] = useState(false);
+  const [providerHealthStatus, setProviderHealthStatus] = useState<string | null>(null);
+  const [providerModelsDiscovering, setProviderModelsDiscovering] = useState(false);
+  const [providerModelsStatus, setProviderModelsStatus] = useState<string | null>(null);
+  const [providerSaveStatus, setProviderSaveStatus] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<Array<{ id: string; name?: string }>>([]);
 
   const [interpretV2Enabled, setInterpretV2Enabled] = useState(true);
   const [llmProfile, setLlmProfile] = useState<LlmProfile>("Medium");
@@ -3206,6 +3406,14 @@ function App() {
   const hwToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runtimePhaseTrackerRef = useRef<Record<string, string>>({});
   const [assistantName, setAssistantName] = useState("Iris");
+  const [appVersion, setAppVersion] = useState<string>(pkg.version ?? "0.3.6-alpha.0");
+  useEffect(() => {
+    let cancelled = false;
+    getVersion()
+      .then((v) => { if (!cancelled && v) setAppVersion(v); })
+      .catch(() => { /* outside Tauri: keep package.json version */ });
+    return () => { cancelled = true; };
+  }, []);
   const [permissionSettings, setPermissionSettings] = useState<PermissionSettings>(DEFAULT_PERMISSION_SETTINGS);
   const [inlinePermissionQueue, setInlinePermissionQueue] = useState<InlinePermissionRequest[]>([]);
   const inlinePermissionResolverRef = useRef<Record<string, (value: boolean) => void>>({});
@@ -3215,6 +3423,11 @@ function App() {
   const [lastTaskTags, setLastTaskTags] = useState<string[]>([]);
   const [lastTaskConfidence, setLastTaskConfidence] = useState<number>(50);
   const agentStatsHydratedRef = useRef(false);
+  const [agentTelemetry, setAgentTelemetry] = useState<{
+    samples?: { ts: number; stage: string; inference?: { promptEvalCount?: number; evalCount?: number; tokensPerSecond?: number; wallClockMs?: number; model?: string }; toolLatencyMs?: number; sidecarLatencyMs?: number; ok: boolean }[];
+    summary?: { inferenceCalls?: number; toolCalls?: number; sidecarProbes?: number; lastTokensPerSecond?: number; lastWallClockMs?: number };
+  } | null>(null);
+  const [agentTelemetryStatus, setAgentTelemetryStatus] = useState("");
   const [themePreset, setThemePreset] = useState<ThemePreset>(() => readStoredThemePreset());
   const [customThemeColor, setCustomThemeColor] = useState(() => readStoredThemeColor());
   const [colorMode, setColorMode] = useState<"dark" | "light">(() => readStoredColorMode());
@@ -3225,6 +3438,8 @@ function App() {
   const [networkEnabled, setNetworkEnabled] = useState(false);
   const [universalDatawebEnabled, setUniversalDatawebEnabled] = useState(true);
   const [networkDraftEnabled, setNetworkDraftEnabled] = useState(false);
+  const [pendingNetworkConfirm, setPendingNetworkConfirm] = useState(false);
+  const [networkSaveStatus, setNetworkSaveStatus] = useState<string | null>(null);
   const [manualDownloadUrl, setManualDownloadUrl] = useState("");
   const [releaseNotesUrl, setReleaseNotesUrl] = useState("");
   const [updateFeedUrl, setUpdateFeedUrl] = useState("");
@@ -3243,6 +3458,7 @@ function App() {
   const [bridgeCapabilityBusy, setBridgeCapabilityBusy] = useState(false);
   const [sshConnectStatus, setSshConnectStatus] = useState<Record<string, { connected: boolean; checking: boolean; message?: string }>>({});
   const [chatBridgePanelOpen, setChatBridgePanelOpen] = useState(false);
+  const chatBridgeRef = useRef<HTMLDivElement>(null);
   const [actionTraceByTab, setActionTraceByTab] = useState<Record<number, IrisActionTrace[]>>({});
   const [flowAdjustmentsByTab, setFlowAdjustmentsByTab] = useState<Record<number, string[]>>({});
   // Routine execution state
@@ -3256,10 +3472,28 @@ function App() {
   const [userPersonaPrompt, setUserPersonaPrompt] = useState("");
   const [userPersonaSavedPrompt, setUserPersonaSavedPrompt] = useState("");
   const [userPersonaDirty, setUserPersonaDirty] = useState(false);
+  const [userPersonaActive, setUserPersonaActive] = useState(false);
+  // Sprint 3A general preferences (persisted via SetupFlags)
+  const [historyTurnLimit, setHistoryTurnLimit] = useState<number>(24);
+  const [completionSoundEnabled, setCompletionSoundEnabled] = useState<boolean>(true);
+  const [chatFontScale, setChatFontScale] = useState<number>(100);
+  const [generalPrefsStatus, setGeneralPrefsStatus] = useState<string>("");
+  const [resetUiConfirm, setResetUiConfirm] = useState(false);
+  const completionSoundRef = useRef<boolean>(true);
+  const chatFontScaleRef = useRef<number>(100);
   const [repoStore, setRepoStore] = useState<RepoProjectStore>({ repos: [], mcps: [], sshs: [], projects: [], tools: [] });
   const [projectDescriptionDrafts, setProjectDescriptionDrafts] = useState<Record<string, string>>({});
   const [projectManipulationRootDrafts, setProjectManipulationRootDrafts] = useState<Record<string, string>>({});
   const [projectDescriptionDirty, setProjectDescriptionDirty] = useState<Record<string, boolean>>({});
+  // Ref mirrors so timers/callbacks always read the latest draft + dirty state.
+  const projectDescriptionDraftsRef = useRef<Record<string, string>>({});
+  const projectManipulationRootDraftsRef = useRef<Record<string, string>>({});
+  const projectDescriptionDirtyRef = useRef<Record<string, boolean>>({});
+  const repoStoreRef = useRef<RepoProjectStore>({ repos: [], mcps: [], sshs: [], projects: [], tools: [] });
+  projectDescriptionDraftsRef.current = projectDescriptionDrafts;
+  projectManipulationRootDraftsRef.current = projectManipulationRootDrafts;
+  projectDescriptionDirtyRef.current = projectDescriptionDirty;
+  repoStoreRef.current = repoStore;
   const [repoAssistantMessages, setRepoAssistantMessages] = useState<RepoAssistantMessage[]>([
     {
       role: "assistant",
@@ -3272,6 +3506,11 @@ function App() {
   const [repoTreeExpanded, setRepoTreeExpanded] = useState<Record<string, boolean>>({});
   const [repoAutoSelectingId, setRepoAutoSelectingId] = useState<string | null>(null);
   const [repoAutoStatus, setRepoAutoStatus] = useState<Record<string, string>>({});
+  const [repoActionStatus, setRepoActionStatus] = useState<Record<string, string>>({});
+  const [repoActionBusy, setRepoActionBusy] = useState<Record<string, boolean>>({});
+  const [codebaseIndexStatus, setCodebaseIndexStatus] = useState<Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }>>({});
+  const [codebaseIndexBusy, setCodebaseIndexBusy] = useState<Record<string, boolean>>({});
+  const [codebaseIndexError, setCodebaseIndexError] = useState<Record<string, string>>({});
   const [projectTreeExpanded, setProjectTreeExpanded] = useState<Record<string, boolean>>({});
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
@@ -3355,11 +3594,25 @@ function App() {
           alwaysAllowLowRisk: next.alwaysAllowLowRisk,
           allowIterationWithoutPrompt: next.allowIterationWithoutPrompt,
           testingConfidenceThreshold: next.testingConfidenceThreshold,
+          autoApproveEnabled: next.autoApproveEnabled,
+          autoApproveCategories: next.autoApproveCategories,
+          terminalAutoApprovePrefixes: next.terminalAutoApprovePrefixes,
         },
       });
     } catch (e) {
       console.warn("Failed to persist permission settings", e);
     }
+  }
+
+  /** Chat-footer popover handler: keeps the master toggle and permission mode in sync. */
+  function updateAutoApproveState(next: AutoApproveState) {
+    void persistPermissionSettings({
+      ...permissionSettings,
+      autoApproveEnabled: next.enabled,
+      autoApproveCategories: next.categories,
+      // The master toggle and the "testing" permission mode are two views of Autopilot.
+      mode: next.enabled ? "testing" : permissionSettings.mode === "testing" ? "balanced" : permissionSettings.mode,
+    });
   }
 
   async function persistAgentProficiencies(next: AgentProficiency[]) {
@@ -3409,6 +3662,17 @@ function App() {
     }
   }, [setupResult]);
 
+  // Listen for codebase indexing progress events.
+  useEffect(() => {
+    const unlisten = listen<{ repoId: string; processedFiles: number; totalFiles: number; chunksIndexed: number; status: string }>("codebase-index-progress", (event) => {
+      const { repoId, processedFiles, totalFiles, chunksIndexed, status } = event.payload;
+      if (status === "indexing") {
+        setCodebaseIndexStatus((prev) => ({ ...prev, [repoId]: { totalChunks: chunksIndexed, repoChunks: chunksIndexed, detail: `Indexing: ${processedFiles}/${totalFiles} files, ${chunksIndexed} chunks`, connected: true } }));
+      }
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
+
   // Modelfile editor state
   const [modelfileDatas, setModelfileDatas] = useState<Record<string, ModelfileDataFE>>({});
   const [modelfileEdits, setModelfileEdits] = useState<Record<string, ModelfileParamFE[]>>({});
@@ -3423,6 +3687,26 @@ function App() {
   const modelfileLoadedRef = useRef(false);
   const modelfileBaselineHashRef = useRef<Record<string, string>>({});
   const modelfileChangeLogRef = useRef<Record<string, ModelfileChangeEntry[]>>({});
+  
+  // Direct Model Bindings state (shared with DirectModelPanel)
+  const [directBindings, setDirectBindings] = useState<DirectModelBindings | null>(null);
+  const unifiedSingleModelMode = directBindings?.unifiedSingleModel ?? false;
+
+  // ── Sprint 1D: Transparent profile blueprint + one-click pull + hot-apply params ──
+  const [profileBlueprint, setProfileBlueprint] = useState<ProfileBlueprintFE | null>(null);
+  const [profileApplyStatus, setProfileApplyStatus] = useState<string | null>(null);
+  // Bumped by "Scan Hardware & Recommend" so the collapsed Recommended Models
+  // panel re-runs its hardware/runtime scan alongside the profile refresh.
+  const [recommendationsRefreshKey, setRecommendationsRefreshKey] = useState(0);
+  const [pullProgress, setPullProgress] = useState<{ model: string; status: string; percent: number; done: boolean; error?: string } | null>(null);
+  const [pullingModel, setPullingModel] = useState<string | null>(null);
+  const [sidecarConfig, setSidecarConfig] = useState<SidecarConfigFE | null>(null);
+  const [boundParamsModel, setBoundParamsModel] = useState<string>("");
+  const [boundParamsDraft, setBoundParamsDraft] = useState<Record<string, string>>({});
+  const [boundParamsStatus, setBoundParamsStatus] = useState<string | null>(null);
+  const [boundParamsDirty, setBoundParamsDirty] = useState(false);
+  const [boundParamsSaving, setBoundParamsSaving] = useState(false);
+  const [bridgesSaving, setBridgesSaving] = useState(false);
 
   const MODEFILE_HISTORY_STORAGE_KEY = "iris.modelfiles.history.v1";
   const MODEFILE_CHANGELOG_STORAGE_KEY = "iris.modelfiles.changelog.v1";
@@ -3544,6 +3828,7 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const assistantLabel = assistantName.trim() || "Iris";
+  const versionBadge = import.meta.env.DEV ? `v${appVersion} · dev` : `v${appVersion}`;
   const activeProjectId = tabProjectMap[activeTab] ?? null;
   const chatMessages = currentTab?.messages || [];
   const lastUserMessageIdx = (() => {
@@ -3942,7 +4227,18 @@ function App() {
     interpretV2On: interpretV2Enabled,
   });
 
-  function shouldAskPermissionForAction(risk: ActionRisk, confidence: number): boolean {
+  function shouldAskPermissionForAction(risk: ActionRisk, confidence: number, actionKey?: string): boolean {
+    // Hard approval layer: when Autopilot is on (master toggle or "testing" mode),
+    // bypass interactive approval pauses deterministically for permitted actions.
+    if (permissionSettings.autoApproveEnabled || permissionSettings.mode === "testing") {
+      const category = actionKey ? actionKey.split(".")[0] : "";
+      const categoryKey = category === "filesystem" || category === "desktop" ? "write"
+        : category === "ssh" || category === "mcp" ? "mcp"
+        : category === "project" ? "subtasks"
+        : category === "network" ? "network"
+        : "read";
+      if (permissionSettings.autoApproveCategories[categoryKey as keyof typeof permissionSettings.autoApproveCategories]) return false;
+    }
     if (permissionSettings.alwaysAllowLowRisk && risk === "low") return false;
     if (permissionSettings.mode === "always_ask") return true;
     if (permissionSettings.mode === "testing" && confidence < permissionSettings.testingConfidenceThreshold) return true;
@@ -3958,7 +4254,7 @@ function App() {
     risk: ActionRisk;
     confidence: number;
   }): Promise<boolean> {
-    const ask = shouldAskPermissionForAction(args.risk, args.confidence);
+    const ask = shouldAskPermissionForAction(args.risk, args.confidence, args.actionKey);
     if (!ask) return true;
     return askInlinePermission({
       title: args.title,
@@ -4752,7 +5048,7 @@ function App() {
           }
           if (typeof flags?.modelProfile === "string") {
             const raw = String(flags.modelProfile);
-            if (["Ultra", "High", "MediumHigh", "Medium", "Low", "Minimal", "MacBalanced", "MacLarge13B", "MacQuality14B"].includes(raw)) {
+            if (["Ultra", "High", "MediumHigh", "Medium", "Low", "Minimal", "MacBalanced", "MacPro32", "MacUltra64", "MacLarge13B", "MacQuality14B"].includes(raw)) {
               setLlmProfile(raw as LlmProfile);
             }
           }
@@ -4785,6 +5081,18 @@ function App() {
           }
           if (Number.isFinite(flags?.testingConfidenceThreshold)) {
             setPermissionSettings((prev) => ({ ...prev, testingConfidenceThreshold: clampScore(Number(flags.testingConfidenceThreshold)) }));
+          }
+          if (typeof flags?.autoApproveEnabled === "boolean") {
+            setPermissionSettings((prev) => ({ ...prev, autoApproveEnabled: !!flags.autoApproveEnabled }));
+          }
+          if (flags?.autoApproveCategories && typeof flags.autoApproveCategories === "object") {
+            setPermissionSettings((prev) => ({ ...prev, autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...flags.autoApproveCategories } }));
+          }
+          if (Array.isArray(flags?.terminalAutoApprovePrefixes)) {
+            const prefixes = flags.terminalAutoApprovePrefixes
+              .map((item: any) => String(item ?? "").trim())
+              .filter((item: string) => item.length > 0);
+            setPermissionSettings((prev) => ({ ...prev, terminalAutoApprovePrefixes: prefixes.length ? prefixes : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES] }));
           }
           if (typeof flags?.agentProficienciesJson === "string" && flags.agentProficienciesJson.trim()) {
             try {
@@ -4826,6 +5134,19 @@ function App() {
           }
           if (typeof flags?.universalDatawebEnabled === "boolean") {
             setUniversalDatawebEnabled(flags.universalDatawebEnabled);
+          }
+          if (typeof flags?.historyTurnLimit === "number") {
+            setHistoryTurnLimit(Math.min(100, Math.max(6, Math.round(flags.historyTurnLimit))));
+          }
+          if (typeof flags?.completionSoundEnabled === "boolean") {
+            setCompletionSoundEnabled(flags.completionSoundEnabled);
+            completionSoundRef.current = flags.completionSoundEnabled;
+          }
+          if (typeof flags?.chatFontScale === "number") {
+            const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
+            setChatFontScale(scale);
+            chatFontScaleRef.current = scale;
+            document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(scale)));
           }
           if (flags?.colorMode === "light") {
             setColorMode("light");
@@ -4927,6 +5248,15 @@ function App() {
               : [],
             modelNotes: (cfg?.modelNotes ?? cfg?.model_notes ?? {}) as Record<string, string>,
             statusVerbs: (cfg?.statusVerbs ?? cfg?.status_verbs ?? {}) as Record<string, string>,
+            organizerModel: cfg?.organizerModel ?? cfg?.organizer_model,
+            coderModel: cfg?.coderModel ?? cfg?.coder_model,
+            visionModel: cfg?.visionModel ?? cfg?.vision_model,
+            summarizerModel: cfg?.summarizerModel ?? cfg?.summarizer_model,
+            unifiedSingleModel: cfg?.unifiedSingleModel ?? cfg?.unified_single_model,
+            keepAlive: cfg?.keepAlive ?? cfg?.keep_alive,
+            ollamaBaseUrl: cfg?.ollamaBaseUrl ?? cfg?.ollama_base_url,
+            modelParams: cfg?.modelParams ?? cfg?.model_params,
+            inferenceProvider: cfg?.inferenceProvider ?? cfg?.inference_provider,
           });
         } catch {}
 
@@ -5123,31 +5453,14 @@ function App() {
   }, [tabs]);
 
   useEffect(() => {
-    setProjectDescriptionDrafts((prev) => {
-      const next: Record<string, string> = {};
-      for (const p of repoStore.projects) {
-        next[p.id] = prev[p.id] ?? p.description ?? "";
-      }
-      return next;
-    });
-    setProjectManipulationRootDrafts((prev) => {
-      const next: Record<string, string> = {};
-      for (const p of repoStore.projects) {
-        next[p.id] = prev[p.id] ?? p.manipulationRootPath ?? "";
-      }
-      return next;
-    });
+    // Dirty-guard merge: never overwrite an existing draft (dirty or not) from a
+    // background store refresh; only seed drafts for newly added projects.
+    setProjectDescriptionDrafts((prev) => mergeProjectDescriptionDrafts(prev, repoStore.projects));
+    setProjectManipulationRootDrafts((prev) => mergeProjectManipulationRootDrafts(prev, repoStore.projects));
     setProjectDescriptionDirty((prev) => {
-      const next: Record<string, boolean> = {};
-      for (const p of repoStore.projects) {
-        const draft = projectDescriptionDrafts[p.id] ?? p.description ?? "";
-        const rootDraft = projectManipulationRootDrafts[p.id] ?? p.manipulationRootPath ?? "";
-        next[p.id] = !!prev[p.id] && (
-          draft.trim() !== (p.description ?? "").trim() ||
-          rootDraft.trim() !== (p.manipulationRootPath ?? "").trim()
-        );
-      }
-      return next;
+      const drafts = mergeProjectDescriptionDrafts(projectDescriptionDraftsRef.current, repoStore.projects);
+      const rootDrafts = mergeProjectManipulationRootDrafts(projectManipulationRootDraftsRef.current, repoStore.projects);
+      return computeProjectDescriptionDirty(prev, drafts, rootDrafts, repoStore.projects);
     });
     if (!repoAssistantTargetRepoId && repoStore.repos.length > 0) {
       setRepoAssistantTargetRepoId(repoStore.repos[0].id);
@@ -5221,6 +5534,11 @@ function App() {
           alwaysAllowLowRisk: parsed?.alwaysAllowLowRisk == null ? true : !!parsed.alwaysAllowLowRisk,
           allowIterationWithoutPrompt: !!parsed?.allowIterationWithoutPrompt,
           testingConfidenceThreshold: clampScore(Number(parsed?.testingConfidenceThreshold ?? 50)),
+          autoApproveEnabled: !!parsed?.autoApproveEnabled,
+          autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories, ...(parsed?.autoApproveCategories && typeof parsed.autoApproveCategories === "object" ? parsed.autoApproveCategories : {}) },
+          terminalAutoApprovePrefixes: Array.isArray(parsed?.terminalAutoApprovePrefixes) && parsed.terminalAutoApprovePrefixes.length
+            ? parsed.terminalAutoApprovePrefixes.map((item: any) => String(item ?? "").trim()).filter((item: string) => item.length > 0)
+            : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
         };
         setPermissionSettings(next);
       }
@@ -5272,6 +5590,25 @@ function App() {
     void refreshBridgeCapabilities(false);
   }, [chatBridgePanelOpen, currentTab?.type, activeProjectId, activeTab]);
 
+  // Sprint 4C-UI: close the Bridge Servers panel when clicking outside it or pressing Escape.
+  useEffect(() => {
+    if (!chatBridgePanelOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (chatBridgeRef.current && !chatBridgeRef.current.contains(event.target as Node)) {
+        setChatBridgePanelOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setChatBridgePanelOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [chatBridgePanelOpen]);
+
   useEffect(() => {
     setBridgeCapabilitySnapshot(null);
     setBridgeCapabilityByMcpId({});
@@ -5299,7 +5636,7 @@ function App() {
         await invoke("start_godot_log_watcher", { tabId: currentTabId, logPath });
       } catch {
         try {
-          await invoke("start_godot_watcher", { tabId: currentTabId, logPath });
+          await invoke("start_godot_log_watcher", { tabId: currentTabId, logPath });
         } catch {}
       }
     };
@@ -5309,7 +5646,7 @@ function App() {
         await invoke("stop_godot_log_watcher", { tabId: currentTabId });
       } catch {
         try {
-          await invoke("stop_godot_watcher", { tabId: currentTabId });
+          await invoke("stop_godot_log_watcher", { tabId: currentTabId });
         } catch {}
       }
     };
@@ -5531,7 +5868,27 @@ function App() {
   async function runRuntimeControl(action: "pause" | "resume" | "reset_idle"): Promise<boolean> {
     if (runtimeControlBusy) return false;
     if (useRustEngine && action === "pause" && activeRustRequestRef.current !== null) {
-      return invoke<boolean>("cancel_agent_turn", { tabId: activeRustRequestRef.current });
+      const tabId = activeRustRequestRef.current;
+      try {
+        const cancelled = await invoke<boolean>("cancel_agent_turn", { tabId });
+        if (!cancelled) {
+          // Sprint 4C-3: Rust had NO active run — force-reset so UI never hangs.
+          setIsGenerating(false);
+          setRespondingTab(null);
+          setIrisStatus("idle");
+          setThinkingStep("");
+          activeRustRequestRef.current = null;
+        }
+        return cancelled;
+      } catch (error) {
+        // Sprint 4C-3: cancel threw — force-reset so UI never hangs.
+        setIsGenerating(false);
+        setRespondingTab(null);
+        setIrisStatus("idle");
+        setThinkingStep("");
+        activeRustRequestRef.current = null;
+        return false;
+      }
     }
     if (useRustEngine && action === "resume") {
       if (activeRustRequestRef.current !== null) return false;
@@ -8957,7 +9314,31 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     e.preventDefault();
     if (useRustEngine && activeRustRequestRef.current !== null) {
       setRustEngineStatus("Stopping agent; saving progress...");
-      void invoke("cancel_agent_turn", { tabId: activeRustRequestRef.current });
+      const tabId = activeRustRequestRef.current;
+      // Sprint 4C-3: Unbreakable Stop — always call cancel_agent_turn, and if it
+      // returns false (no active run in Rust) or throws, force-reset frontend state
+      // so clicking Stop ALWAYS unblocks the UI.
+      invoke<boolean>("cancel_agent_turn", { tabId })
+        .then((cancelled) => {
+          if (!cancelled) {
+            // Rust had NO active run for this tab — force-reset so UI never hangs.
+            setRustEngineStatus("Agent had no active run; resetting UI.");
+            setIsGenerating(false);
+            setRespondingTab(null);
+            setIrisStatus("idle");
+            setThinkingStep("");
+            activeRustRequestRef.current = null;
+          }
+        })
+        .catch((error) => {
+          // cancel_agent_turn threw — force-reset so UI never hangs.
+          setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
+          setIsGenerating(false);
+          setRespondingTab(null);
+          setIrisStatus("idle");
+          setThinkingStep("");
+          activeRustRequestRef.current = null;
+        });
       return;
     }
     // mark stopped so in-flight async work can bail early
@@ -9017,27 +9398,67 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     } catch {}
   }
 
-  const [settingsTab, setSettingsTab] = useState<"General" | "Projects" | "Repos" | "Bridges" | "LLMs" | "Network" | "Server">("General");
+  // Step 1.2: Settings, Workspace, and Runtimes are three completely separate
+  // top-level macrotabs, each with its own independent child-tab state so
+  // switching tabs never leaks content across macrotabs.
+  const [settingsTab, setSettingsTab] = useState<SettingsChildTab>("General");
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceChildTab>("Projects");
+  const [lastCreatedProjectName, setLastCreatedProjectName] = useState<string | null>(null);
 
-  function handleSettings() {
+  // Open-or-focus helper: opens the macrotab as its own closeable tab in the
+  // top tab bar (or focuses it if already open) without touching any other
+  // open macrotab. `subTab` deep-links to a specific child tab.
+  function openMacrotab(macrotab: MacrotabType, subTab?: SettingsChildTab | WorkspaceChildTab) {
     if (menuLocked) return;
-    const existingSettingsTab = tabs.find(tab => tab.type === "settings");
-    if (existingSettingsTab) {
-      if (tabs[tabs.length - 1].id !== existingSettingsTab.id) {
+    if (macrotab === "settings") setSettingsTab(sanitizeChildTabForMacrotab("settings", subTab) as SettingsChildTab);
+    if (macrotab === "workspace") setWorkspaceTab(sanitizeChildTabForMacrotab("workspace", subTab) as WorkspaceChildTab);
+    const existing = tabs.find(tab => tab.type === macrotab);
+    if (existing) {
+      if (tabs[tabs.length - 1].id !== existing.id) {
         setTabs([
-          ...tabs.filter(tab => tab.id !== existingSettingsTab.id),
-          existingSettingsTab
+          ...tabs.filter(tab => tab.id !== existing.id),
+          existing
         ]);
       }
-      setActiveTab(existingSettingsTab.id);
-    } else {
-      if (tabs.length >= 10) return;
-      const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
-      const newSettingsTab: Tab = { id: newId, title: "Settings", type: "settings" };
-      setTabs([...tabs, newSettingsTab]);
-      setActiveTab(newId);
+      setActiveTab(existing.id);
+      return;
     }
+    if (tabs.length >= 10) return;
+    const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+    const title = macrotab === "settings" ? "Settings" : macrotab === "workspace" ? "Workspace" : "Runtimes";
+    setTabs([...tabs, { id: newId, title, type: macrotab }]);
+    setActiveTab(newId);
   }
+
+  function openSettingsTab(subTab?: SettingsChildTab) {
+    openMacrotab("settings", subTab);
+  }
+
+  function openWorkspaceTab(subTab?: WorkspaceChildTab) {
+    openMacrotab("workspace", subTab);
+  }
+
+  function openRuntimesTab() {
+    openMacrotab("runtimes");
+  }
+
+  // Load codebase index status when the Workspace -> Repos tab is open.
+  useEffect(() => {
+    if (workspaceTab !== "Repos" || repoStore.repos.length === 0) return;
+    void (async () => {
+      try {
+        const status = await invoke<{ totalChunks: number; connected: boolean; detail: string }> ("get_codebase_index_status", {});
+        const next: Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }> = {};
+        for (const repo of repoStore.repos) {
+          const repoStatus = await invoke<{ totalChunks: number; repoChunks: number; detail: string; connected: boolean }> ("get_codebase_index_status", { repoId: repo.id });
+          next[repo.id] = { totalChunks: status.totalChunks, repoChunks: repoStatus.repoChunks, detail: repoStatus.detail, connected: repoStatus.connected };
+        }
+        setCodebaseIndexStatus(next);
+      } catch {
+        // Silently ignore; status will remain "unknown"
+      }
+    })();
+  }, [workspaceTab, repoStore.repos.length]);
 
   function handleToolsCenter() {
     if (menuLocked) return;
@@ -9240,9 +9661,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   function updateModelfileParam(filename: string, key: string, nextValue: string) {
     recordModelfileStep(filename, `param:${key}`);
+    // Sanitize numeric params: strip commas and whitespace before storing
+    let sanitized = nextValue;
+    if (/^(num_|top_|repeat_)/i.test(key)) {
+      sanitized = nextValue.replace(/[,\s]/g, "");
+    }
     setModelfileEdits((prev) => ({
       ...prev,
-      [filename]: (prev[filename] || []).map((p) => (p.key === key ? { ...p, value: nextValue } : p)),
+      [filename]: (prev[filename] || []).map((p) => (p.key === key ? { ...p, value: sanitized } : p)),
     }));
     markModelfileDirtyState(filename);
   }
@@ -9530,7 +9956,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   async function handleCloseTab(tabId: number) {
     const tabObj = tabs.find(t => t.id === tabId);
-    if (tabObj?.type === "settings" || tabObj?.type === "tools" || tabObj?.type === "agent-stats") {
+    if (tabObj?.type === "settings" || tabObj?.type === "workspace" || tabObj?.type === "runtimes" || tabObj?.type === "tools" || tabObj?.type === "agent-stats") {
       setTabs(prevTabs => {
         const idx = prevTabs.findIndex(tab => tab.id === tabId);
         const newTabs = prevTabs.filter(tab => tab.id !== tabId);
@@ -9541,6 +9967,22 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         return newTabs;
       });
       return;
+    }
+
+    // Sprint 4C-3: If closing a tab that currently matches respondingTab, cancel that
+    // tab's agent run and reset generation state cleanly instead of leaving "Busy in
+    // another tab" stuck forever.
+    if (useRustEngine && respondingTab === tabId && activeRustRequestRef.current === tabId) {
+      try {
+        await invoke("cancel_agent_turn", { tabId });
+      } catch {
+        // Ignore cancel errors on tab close — we are force-resetting anyway.
+      }
+      setIsGenerating(false);
+      setRespondingTab(null);
+      setIrisStatus("idle");
+      setThinkingStep("");
+      activeRustRequestRef.current = null;
     }
 
     let backendOk = false;
@@ -9655,6 +10097,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     });
   }
 
+  /** Subtle Web Audio chime when a generation finishes (no external audio file). */
+  function playCompletionChime() {
+    if (!completionSoundRef.current) return;
+    try {
+      const Ctor = window.AudioContext || (window as any).webkitAudioContext;
+      if (!Ctor) return;
+      const ctx = new Ctor();
+      const now = ctx.currentTime;
+      [880, 1174.66].forEach((freq, index) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = now + index * 0.12;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.28);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.3);
+      });
+      setTimeout(() => { void ctx.close().catch(() => {}); }, 800);
+    } catch {
+      // Audio is best-effort; never block a finished turn on it.
+    }
+  }
+
   function maybeFinalizeRustStream(tabId: number) {
     const queued = rustDeltaQueueByTabRef.current[tabId] || "";
     const done = !!rustStreamDoneByTabRef.current[tabId];
@@ -9664,6 +10133,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     stopRustDeltaDrain(tabId);
     setIsGenerating(false);
     setRustEngineStatus("");
+    playCompletionChime();
     maybeSpeakReply(tabId);
   }
 
@@ -10007,11 +10477,311 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           customModels: next.customModels,
           modelNotes: next.modelNotes,
           statusVerbs: next.statusVerbs,
+          organizerModel: next.organizerModel,
+          coderModel: next.coderModel,
+          summarizerModel: next.summarizerModel,
+          visionModel: next.visionModel,
+          unifiedSingleModel: next.unifiedSingleModel ?? false,
+          keepAlive: next.keepAlive,
+          ollamaBaseUrl: next.ollamaBaseUrl,
+          modelParams: next.modelParams ?? {},
+          inferenceProvider: next.inferenceProvider,
         },
       });
       setModelConfigDirty(false);
     } catch (e) {
       console.warn("Failed to persist model config", e);
+    }
+  }
+
+  // ── Sprint 1D helpers: profile blueprint, auto-bind, one-click pull, hot-apply params ──
+
+  /** Load the transparent blueprint for a profile and store it for the summary card. */
+  async function refreshProfileBlueprint(profile: LlmProfile) {
+    try {
+      const blueprint = await invoke<ProfileBlueprintFE>("get_profile_blueprint", { profile });
+      setProfileBlueprint(blueprint);
+      return blueprint;
+    } catch (e) {
+      console.warn("Failed to load profile blueprint", e);
+      return null;
+    }
+  }
+
+  /**
+   * Apply profile defaults & auto-bind: updates the profile, binds the organizer to the
+   * best installed model (unified single-model mode ON), writes num_ctx/num_predict into
+   * modelParams[boundModel], saves ModelConfig, and reports every changed setting inline.
+   */
+  async function applyProfileDefaultsAndAutoBind(profile: LlmProfile): Promise<string | null> {
+    try {
+      const blueprint = await invoke<ProfileBlueprintFE>("get_profile_blueprint", { profile });
+      setProfileBlueprint(blueprint);
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const boundModel = (blueprint.bestInstalledModel || "").trim();
+      const next: ModelConfigFE = {
+        ...current,
+        organizerModel: boundModel || current.organizerModel,
+        unifiedSingleModel: boundModel ? true : (current.unifiedSingleModel ?? false),
+        modelParams: { ...(current.modelParams || {}) },
+      };
+      const changed: string[] = [];
+      if (boundModel && next.organizerModel !== current.organizerModel) {
+        changed.push(`Bound -> ${boundModel}`);
+      }
+      
+      // Seed Primary model params via get_recommended_model_params
+      if (boundModel) {
+        const primaryParams = await fetchRecommendedParams(boundModel, "primary", profile);
+        next.modelParams![boundModel] = { ...primaryParams };
+        changed.push(`Primary ctx ${primaryParams.numCtx?.toLocaleString() || blueprint.organizerCtx.toLocaleString()}`);
+        changed.push(`Primary predict ${primaryParams.numPredict?.toLocaleString() || blueprint.numPredict.toLocaleString()}`);
+      }
+      
+      // Seed Fast Helper params if enabled in sidecar config
+      if (sidecarConfig?.fastHelper?.enabled && sidecarConfig.fastHelper.model) {
+        const helperModel = sidecarConfig.fastHelper.model.trim();
+        const helperParams = await fetchRecommendedParams(helperModel, "fast_helper", profile);
+        next.modelParams![helperModel] = { ...helperParams };
+        changed.push(`FastHelper ctx ${helperParams.numCtx?.toLocaleString() || "8192"}`);
+        changed.push(`FastHelper predict ${helperParams.numPredict?.toLocaleString() || "1024"}`);
+      }
+      
+      changed.push(`Repos ${blueprint.reposEnabled ? "ON" : "OFF"}`);
+      changed.push(`MCP ${blueprint.mcpMode}`);
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setDirectBindings({
+        organizerModel: next.organizerModel || "",
+        coderModel: next.coderModel || "",
+        visionModel: next.visionModel || "",
+        summarizerModel: next.summarizerModel || "",
+        fastHelperModel: next.fastHelperModel || "",
+        unifiedSingleModel: next.unifiedSingleModel ?? false,
+      });
+      const summary = `Applied ${blueprint.scaleLabel}: ${changed.join(" · ")}`;
+      setProfileApplyStatus(summary);
+      return summary;
+    } catch (e) {
+      const msg = "Profile apply failed: " + (e instanceof Error ? e.message : String(e));
+      setProfileApplyStatus(msg);
+      return null;
+    }
+  }
+
+  /** One-click pull of a recommended model with live progress from "ollama-pull-progress". */
+  async function pullRecommendedModel(model: string) {
+    if (!model || pullingModel) return;
+    setPullingModel(model);
+    setPullProgress({ model, status: "starting…", percent: 0, done: false });
+    try {
+      await invoke("pull_ollama_model", { model });
+      setPullProgress({ model, status: "pulled", percent: 100, done: true });
+      // Refresh installed models so the blueprint/binding UI reflects the new model.
+      await refreshProfileBlueprint(llmProfile);
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      setModelConfig(current);
+    } catch (e) {
+      setPullProgress({ model, status: "error", percent: 0, done: true, error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setPullingModel(null);
+    }
+  }
+
+  // Live pull progress listener.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    listen<{ model: string; status: string; completed: number; total: number; percent: number; done: boolean; error?: string }>(
+      "ollama-pull-progress",
+      (event) => {
+        setPullProgress({
+          model: event.payload.model,
+          status: event.payload.status,
+          percent: event.payload.percent,
+          done: event.payload.done,
+          error: event.payload.error,
+        });
+      },
+    ).then((fn) => {
+      if (cancelled) { fn(); return; }
+      unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Load blueprint + sidecar config when the LLMs tab opens.
+  useEffect(() => {
+    if (settingsTab !== "LLMs") return;
+    void refreshProfileBlueprint(llmProfile);
+    invoke<SidecarConfigFE>("get_sidecar_config")
+      .then((cfg) => setSidecarConfig(cfg))
+      .catch(() => setSidecarConfig(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsTab, llmProfile]);
+
+  /** Distinct models currently bound (primary + distinct roles when unified is OFF + fast helper). */
+  function computeBoundModelList(): { model: string; label: string; role: string }[] {
+    const list: { model: string; label: string; role: string }[] = [];
+    const seen = new Set<string>();
+    const push = (model: string | undefined, label: string, role: string) => {
+      const tag = (model || "").trim();
+      if (!tag || seen.has(tag)) return;
+      seen.add(tag);
+      list.push({ model: tag, label, role });
+    };
+    push(directBindings?.organizerModel || modelConfig.organizerModel, "Primary", "primary");
+    if (!unifiedSingleModelMode) {
+      push(directBindings?.coderModel || modelConfig.coderModel, "Coder", "coder");
+      push(directBindings?.visionModel || modelConfig.visionModel, "Vision", "vision");
+      push(directBindings?.summarizerModel || modelConfig.summarizerModel, "Summarizer", "summarizer");
+    }
+    if (sidecarConfig?.fastHelper?.enabled) {
+      push(sidecarConfig.fastHelper.model, "Fast Helper", "fast_helper");
+    }
+    return list;
+  }
+
+  /** Draft field descriptors for the bound-model parameter editor. */
+  const BOUND_PARAM_FIELDS: { key: string; label: string; numeric: boolean }[] = [
+    { key: "numCtx", label: "num_ctx", numeric: true },
+    { key: "numKeep", label: "num_keep", numeric: true },
+    { key: "numPredict", label: "num_predict", numeric: true },
+    { key: "temperature", label: "temperature", numeric: true },
+    { key: "topP", label: "top_p", numeric: true },
+    { key: "topK", label: "top_k", numeric: true },
+    { key: "repeatPenalty", label: "repeat_penalty", numeric: true },
+    { key: "repeatLastN", label: "repeat_last_n", numeric: true },
+  ];
+
+  /** Build the draft editor state for a bound model from saved params or profile defaults. */
+  function buildBoundParamsDraft(model: string): Record<string, string> {
+    const saved = (modelConfig.modelParams || {})[model];
+    const blueprintDefaults = profileBlueprint;
+    const draft: Record<string, string> = {};
+    for (const field of BOUND_PARAM_FIELDS) {
+      const value = saved?.[field.key as keyof ModelRuntimeParamsFE];
+      if (value !== undefined && value !== null) {
+        draft[field.key] = String(value);
+      } else if (field.key === "numCtx" && blueprintDefaults) {
+        draft[field.key] = String(blueprintDefaults.organizerCtx);
+      } else if (field.key === "numPredict" && blueprintDefaults) {
+        draft[field.key] = String(blueprintDefaults.numPredict);
+      } else {
+        draft[field.key] = "";
+      }
+    }
+    return draft;
+  }
+
+  /** Fetch recommended params from Rust backend for a given model+role+profile, with safe fallback. */
+  async function fetchRecommendedParams(model: string, role: string, profile: LlmProfile): Promise<ModelRuntimeParamsFE> {
+    try {
+      const result = await invoke<ModelRuntimeParamsFE>("get_recommended_model_params", { model, role, profile });
+      return result || {};
+    } catch {
+      // Fallback when not in Tauri or command unavailable
+      const fallback: ModelRuntimeParamsFE = {};
+      if (role === "fast_helper" || role === "summarizer") {
+        fallback.numCtx = 8192;
+        fallback.numPredict = 1024;
+        fallback.temperature = 0.15;
+      } else {
+        // Use profile blueprint defaults as fallback
+        if (profileBlueprint) {
+          fallback.numCtx = profileBlueprint.organizerCtx;
+          fallback.numPredict = profileBlueprint.numPredict;
+          fallback.temperature = 0.15;
+        }
+      }
+      return fallback;
+    }
+  }
+
+  /** Persist the draft params for the selected bound model (hot-apply, no restart). */
+  async function saveBoundModelParams(model: string) {
+    setBoundParamsSaving(true);
+    try {
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const params: ModelRuntimeParamsFE = {};
+      for (const field of BOUND_PARAM_FIELDS) {
+        const raw = String(boundParamsDraft[field.key] ?? "").replace(/[,\s]/g, "");
+        if (!raw) continue;
+        if (field.numeric) {
+          const num = Number(raw);
+          if (!Number.isFinite(num)) continue;
+          if (field.key === "temperature" || field.key === "topP" || field.key === "repeatPenalty") {
+            (params as any)[field.key] = num;
+          } else {
+            (params as any)[field.key] = Math.round(num);
+          }
+        }
+      }
+      const next: ModelConfigFE = {
+        ...current,
+        modelParams: { ...(current.modelParams || {}), [model]: params },
+      };
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setBoundParamsDirty(false);
+      setBoundParamsStatus(`Saved ${model} — hot-applied, no restart needed.`);
+      setTimeout(() => setBoundParamsStatus(null), 4000);
+    } catch (e) {
+      setBoundParamsStatus("Failed to save: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBoundParamsSaving(false);
+    }
+  }
+
+  /** Reset the draft for the selected bound model to profile defaults and persist via save_model_config. */
+  async function resetBoundParamsToProfileDefaults(model: string) {
+    // Find the role for this model from bound models list
+    const boundModels = computeBoundModelList();
+    const boundModel = boundModels.find((b) => b.model === model);
+    const role = boundModel?.role || "primary";
+    
+    // Fetch recommended params from Rust backend
+    const recommended = await fetchRecommendedParams(model, role, llmProfile);
+    
+    // Build draft with recommended values
+    const draft: Record<string, string> = {};
+    for (const field of BOUND_PARAM_FIELDS) {
+      const val = recommended[field.key as keyof ModelRuntimeParamsFE];
+      draft[field.key] = val !== undefined && val !== null ? String(val) : "";
+    }
+    setBoundParamsDraft(draft);
+    setBoundParamsDirty(true);
+    
+    // Persist the reset params immediately via save_model_config
+    try {
+      const current = await invoke<ModelConfigFE>("get_model_config");
+      const params: ModelRuntimeParamsFE = {};
+      for (const field of BOUND_PARAM_FIELDS) {
+        const raw = draft[field.key];
+        if (!raw) continue;
+        if (field.numeric) {
+          const num = Number(raw);
+          if (!Number.isFinite(num)) continue;
+          if (field.key === "temperature" || field.key === "topP" || field.key === "repeatPenalty") {
+            (params as any)[field.key] = num;
+          } else {
+            (params as any)[field.key] = Math.round(num);
+          }
+        }
+      }
+      const next: ModelConfigFE = {
+        ...current,
+        modelParams: { ...(current.modelParams || {}), [model]: params },
+      };
+      await invoke("save_model_config", { config: next });
+      setModelConfig(next);
+      setBoundParamsStatus(`Reset ${model} to profile defaults — hot-applied.`);
+      setTimeout(() => setBoundParamsStatus(null), 4000);
+    } catch (e) {
+      setBoundParamsStatus("Failed to persist reset: " + (e instanceof Error ? e.message : String(e)));
     }
   }
 
@@ -10033,21 +10803,19 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     return triggers.some((k) => t.includes(k));
   }
 
-  async function saveNetworkSettings() {
-    if (!networkDraftEnabled && networkEnabled) {
-      // disabling does not need a warning confirmation
+  async function saveNetworkSettings(force = false) {
+    if (networkDraftEnabled && !networkEnabled && !force) {
+      setPendingNetworkConfirm(true);
+      return;
     }
-    if (networkDraftEnabled && !networkEnabled) {
-      const proceed = window.confirm(
-        "Enabling Network features will allow Iris to contact internet services. This may improve freshness and breadth of answers, but introduces normal network risks such as data exposure to third-party services, metadata leakage, and attack surface from connected services. Continue?"
-      );
-      if (!proceed) return;
-    }
-    setNetworkEnabled(networkDraftEnabled);
     try {
       await invoke("set_setup_flags", { args: { networkEnabled: networkDraftEnabled } });
+      setNetworkEnabled(networkDraftEnabled);
+      setPendingNetworkConfirm(false);
+      setNetworkSaveStatus("Saved");
+      setTimeout(() => setNetworkSaveStatus(null), 3000);
     } catch (e: any) {
-      alert("Failed to save network setting: " + (e?.message || e));
+      setNetworkSaveStatus("Failed to save: " + (e?.message || e));
     }
   }
 
@@ -10129,6 +10897,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function saveBridgeSettings() {
+    setBridgesSaving(true);
+    try {
     // Enrich each MCP entry with parsed connectionType/launchCommand/launchArgs before persisting.
     const enriched: McpConnection[] = (Array.isArray(mcpDraft) ? mcpDraft : []).map((mcp) => {
       const parsed = parseMcpTarget(mcp?.target);
@@ -10162,6 +10932,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     setSshDraft(normalized);
     // Single atomic save prevents the two separate snapshots from clobbering each other.
     await persistRepoStore({ ...repoStore, mcps: enriched, sshs: normalized });
+    } finally {
+      setBridgesSaving(false);
+    }
   }
 
   async function saveToolRegistry() {
@@ -10407,13 +11180,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function saveProjectDescription(projectId: string) {
-    const draft = (projectDescriptionDrafts[projectId] ?? "").trim();
-    const manipulationRootPath = (projectManipulationRootDrafts[projectId] ?? "").trim();
-    const next: RepoProjectStore = {
-      ...repoStore,
-      projects: repoStore.projects.map((p) => (p.id === projectId ? { ...p, description: draft, manipulationRootPath } : p)),
-    };
+    // Read the LATEST drafts from refs — never from a stale render closure.
+    const draft = (projectDescriptionDraftsRef.current[projectId] ?? "").trim();
+    const manipulationRootPath = (projectManipulationRootDraftsRef.current[projectId] ?? "").trim();
+    const latestStore = repoStoreRef.current;
+    const { projects } = applyProjectDraftsToStore(latestStore, projectId, draft, manipulationRootPath);
+    const next: RepoProjectStore = { ...latestStore, projects };
     await persistRepoStore(next);
+    // Keep the exact saved text visible in the textarea and flip the button back to "Saved".
     setProjectDescriptionDrafts((prev) => ({ ...prev, [projectId]: draft }));
     setProjectManipulationRootDrafts((prev) => ({ ...prev, [projectId]: manipulationRootPath }));
     setProjectDescriptionDirty((prev) => ({ ...prev, [projectId]: false }));
@@ -10423,8 +11197,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     const existing = projectDraftSaveTimerRef.current[projectId];
     if (existing) clearTimeout(existing);
     projectDraftSaveTimerRef.current[projectId] = setTimeout(() => {
-      void saveProjectDescription(projectId);
       delete projectDraftSaveTimerRef.current[projectId];
+      // Only autosave when the field is currently dirty; a background refresh
+      // can never race the user's typing because drafts are ref-guarded.
+      if (projectDescriptionDirtyRef.current[projectId]) {
+        void saveProjectDescription(projectId);
+      }
     }, 900);
   }
 
@@ -10433,9 +11211,71 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       await invoke("save_user_persona_prompt", { content: userPersonaPrompt });
       setUserPersonaSavedPrompt(userPersonaPrompt);
       setUserPersonaDirty(false);
+      setUserPersonaActive(userPersonaPrompt.trim().length > 0);
     } catch (e: any) {
       alert("Failed to save user persona prompt: " + (e?.message || String(e)));
     }
+  }
+
+  /** Persist a General preference (history depth / chime / font scale) via SetupFlags. */
+  async function persistGeneralPreference(args: { historyTurnLimit?: number; completionSoundEnabled?: boolean; chatFontScale?: number }) {
+    try {
+      const flags: any = await invoke("set_setup_flags", { args });
+      if (typeof flags?.historyTurnLimit === "number") setHistoryTurnLimit(flags.historyTurnLimit);
+      if (typeof flags?.completionSoundEnabled === "boolean") {
+        setCompletionSoundEnabled(flags.completionSoundEnabled);
+        completionSoundRef.current = flags.completionSoundEnabled;
+      }
+      if (typeof flags?.chatFontScale === "number") {
+        const scale = Math.min(135, Math.max(85, Math.round(flags.chatFontScale)));
+        setChatFontScale(scale);
+        chatFontScaleRef.current = scale;
+        document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(scale)));
+      }
+      setGeneralPrefsStatus("Saved");
+    } catch (e: any) {
+      setGeneralPrefsStatus("Failed to save: " + (e?.message || String(e)));
+    }
+  }
+
+  /** Download current non-secret preferences as JSON. */
+  async function exportSettingsJson() {
+    try {
+      const flags: any = await invoke("get_setup_flags");
+      const exportPayload = {
+        assistantName: flags?.assistantName ?? assistantLabel,
+        themePreset: flags?.themePreset ?? themePreset,
+        themeColor: flags?.themeColor ?? appBgColor,
+        colorMode: flags?.colorMode ?? colorMode,
+        historyTurnLimit: flags?.historyTurnLimit ?? historyTurnLimit,
+        completionSoundEnabled: flags?.completionSoundEnabled ?? completionSoundEnabled,
+        chatFontScale: flags?.chatFontScale ?? chatFontScale,
+        universalDatawebEnabled: flags?.universalDatawebEnabled ?? universalDatawebEnabled,
+        permissionMode: flags?.permissionMode ?? permissionSettings.mode,
+        exportedAt: new Date().toISOString(),
+      };
+      const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "iris-settings.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setGeneralPrefsStatus("Settings exported");
+    } catch (e: any) {
+      setGeneralPrefsStatus("Export failed: " + (e?.message || String(e)));
+    }
+  }
+
+  /** Inline (no window.confirm) reset of UI-only defaults. */
+  async function resetUiDefaults() {
+    setResetUiConfirm(false);
+    setUiScale(1.15);
+    try { localStorage.removeItem("iris.ui.scale"); } catch {}
+    await persistGeneralPreference({ historyTurnLimit: 24, completionSoundEnabled: true, chatFontScale: 100 });
+    setGeneralPrefsStatus("UI defaults restored");
   }
 
   async function persistTabProjectAssociation(tabId: number, projectId: string | null) {
@@ -10909,8 +11749,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function openProjectsTabFromChat() {
-    handleSettings();
-    setSettingsTab("Projects");
+    openWorkspaceTab("Projects");
   }
 
   return (
@@ -10987,7 +11826,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               onClick={e => e.stopPropagation()}
               onMouseLeave={() => { setOpenMenu(null); setOpenSubmenu(null); }}
             >
-              <div className="dropdown-item" onClick={handleSettings} title="Open Iris settings: models, projects, bridges, appearance, and voice">Settings</div>
+              <div className="dropdown-item" onClick={() => { openSettingsTab(); setOpenMenu(null); }} title="Open Iris settings: appearance, identity, memory, LLMs, permissions, and network">Settings</div>
+              <div className="dropdown-item" onClick={() => { openWorkspaceTab(); setOpenMenu(null); }} title="Manage projects, reference repos, MCP bridges, and devices">Workspace</div>
+              <div className="dropdown-item" onClick={() => { openRuntimesTab(); setOpenMenu(null); }} title="View detected local inference runtimes and sidecars">Runtimes</div>
               <div className="dropdown-item" onClick={handleToolsCenter} title="Browse and manage available tools, bridges, and integrations">Tools Center</div>
               <div className="dropdown-item" onClick={() => { handleAgentStats(); setOpenMenu(null); }} title="View agent activity metrics and per-turn runtime stats">Agent Stats</div>
               <div className="dropdown-item" onClick={() => { void copyChatActivityLogs(); setOpenMenu(null); }} title="Copy to clipboard all reasoning logs from the open chat log">Copy Reasoning Logs</div>
@@ -11098,6 +11939,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               {...dragProvided.dragHandleProps}
               type="button"
               className={tab.id === activeTab ? "tab active" : "tab"}
+              title={tab.title}
+              data-full-title={tab.title.length > 8 ? tab.title : undefined}
               onClick={() => setActiveTab(tab.id)}
               onDoubleClick={() => {
                 if (tab.type === "chat") startTabRename(tab.id);
@@ -11127,7 +11970,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </span>
               )}
             </button>
-            {(tab.type === "chat" || tab.type === "settings" || tab.type === "tools" || tab.type === "agent-stats") && (
+            {(tab.type === "chat" || tab.type === "settings" || tab.type === "workspace" || tab.type === "runtimes" || tab.type === "tools" || tab.type === "agent-stats") && (
               <button
                 className="tab-close"
                 onClick={e => {
@@ -11162,13 +12005,16 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         {currentTab?.type === "chat" && (
           <div style={{ marginLeft: "auto", paddingRight: 12, display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
             {showChatBridgeControls && (
-              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+              <div ref={chatBridgeRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <button
-                  className={`setup-btn${chatBridgePanelOpen ? " primary" : ""}`}
+                  className={`setup-btn chat-bridge-trigger-btn${chatBridgePanelOpen ? " primary" : ""}${isProjectBridgeConnected(activeProject) ? " bridge-connected" : ""}`}
                   onClick={() => setChatBridgePanelOpen((v) => !v)}
                   disabled={menuLocked}
+                  title={isProjectBridgeConnected(activeProject)
+                    ? `Bridge connected${activeProject?.mcpIds?.length ? ` (${activeProject.mcpIds.length} MCP)` : ""}${activeProject?.sshIds?.length ? ` (${activeProject.sshIds.length} SSH)` : ""}`
+                    : "No bridges connected"}
                 >
-                  Bridge Servers
+                  Bridge Servers{isProjectBridgeConnected(activeProject) && activeProject?.mcpIds?.length ? ` · ${activeProject.mcpIds.length}` : ""}
                 </button>
                 {chatBridgePanelOpen && (
                   <div style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 320, maxWidth: 460, maxHeight: 420, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8, background: "var(--app-panel-bg)", display: "flex", flexDirection: "column", gap: 6, boxShadow: "0 6px 18px rgba(0,0,0,0.35)", zIndex: 280 }}>
@@ -11361,25 +12207,41 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <h2>
           {currentTab?.type === "settings"
             ? `${assistantLabel} • Settings`
+            : currentTab?.type === "workspace"
+            ? `${assistantLabel} • Workspace`
+            : currentTab?.type === "runtimes"
+            ? `${assistantLabel} • Runtimes`
             : currentTab?.type === "tools"
             ? `${assistantLabel} • Tools Center`
             : currentTab?.type === "agent-stats"
             ? `${assistantLabel} • Agent Stats`
             : `${assistantLabel} • Chat`}
         </h2>
+        <span className="version-corner-badge" title={`Iris ${appVersion}`}>{versionBadge}</span>
         {currentTab?.type === "settings" && (
           <div className="settings-subtab-bar">
-            {["General", "Projects", "Repos", "Bridges", "LLMs", "Network", "Server"].map(subtab => {
-              return (
-                <button
-                  key={subtab}
-                  className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
-                  onClick={() => setSettingsTab(subtab as any)}
-                >
-                  {subtab}
-                </button>
-              );
-            })}
+            {SETTINGS_CHILD_TABS.map(subtab => (
+              <button
+                key={subtab}
+                className={settingsTab === subtab ? "settings-subtab active" : "settings-subtab"}
+                onClick={() => setSettingsTab(subtab)}
+              >
+                {subtab}
+              </button>
+            ))}
+          </div>
+        )}
+        {currentTab?.type === "workspace" && (
+          <div className="settings-subtab-bar">
+            {WORKSPACE_CHILD_TABS.map(subtab => (
+              <button
+                key={subtab}
+                className={workspaceTab === subtab ? "settings-subtab active" : "settings-subtab"}
+                onClick={() => setWorkspaceTab(subtab)}
+              >
+                {subtab}
+              </button>
+            ))}
           </div>
         )}
         {startupStatus.active && (
@@ -11769,12 +12631,22 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       </div>
                     </div>
                   ) : (
-                    <ReactMarkdown components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
-                      if (!href || !/^https?:\/\//i.test(href)) return;
-                      event.preventDefault();
-                      if ((window as any).__TAURI__) void openUrl(href).catch((error) => showRuntimeToast(`Could not open source: ${String(error)}`));
-                      else window.open(href, "_blank", "noopener,noreferrer");
-                    }}>{children}</a> }}>{msg.text}</ReactMarkdown>
+                    <ReactMarkdown components={{
+                      a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+                        if (!href || !/^https?:\/\//i.test(href)) return;
+                        event.preventDefault();
+                        if ((window as any).__TAURI__) void openUrl(href).catch((error) => showRuntimeToast(`Could not open source: ${String(error)}`));
+                        else window.open(href, "_blank", "noopener,noreferrer");
+                      }}>{children}</a>,
+                      pre: (props) => {
+                        const codeChild = (Array.isArray(props.children) ? props.children : [props.children]).find(
+                          (child: any) => child?.type === "code",
+                        );
+                        const className = typeof codeChild?.props?.className === "string" ? codeChild.props.className : "";
+                        const language = className.match(/language-([\w+-]+)/)?.[1] ?? "";
+                        return <CodeBlockShell language={language}>{props.children}</CodeBlockShell>;
+                      },
+                    }}>{msg.text}</ReactMarkdown>
                   )}
 
                   {Array.isArray((msg as any).images) && (msg as any).images.length > 0 && (
@@ -11786,6 +12658,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       ))}
                     </div>
                   )}
+
+                  {msg.role === "llm" && msg.thinkingLog && typeof msg.thinkingLog === "object" ? (
+                    <ReasoningDrawer
+                      log={msg.thinkingLog as IrisMessageThinkingLog}
+                      title={`${assistantLabel} reasoning`}
+                      timestamp={formatMessageTimestamp(msg.time) || undefined}
+                    />
+                  ) : null}
                 </div>
               );
             })}
@@ -11820,6 +12700,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <PanelRightClose size={16} />
                     </button>
                   </div>
+
+                  <TrudgeStatusPanel />
 
                   <div className="autonomous-panel-list">
                     {autonomousTasks.map((task, idx) => (
@@ -11930,7 +12812,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                 {resource.mcpCount > 0 && <span>{resource.mcpCount} MCP</span>}
                                 {resource.sshCount > 0 && <span>{resource.sshCount} SSH</span>}
                                 {resource.repoCount > 0 && <span>{resource.repoCount} repos</span>}
-                                {runtime.linkedTabId > 0 && <button type="button" className="task-chat-link" onClick={() => {
+                                {runtime.linkedTabId > 0 && <button type="button" className="task-chat-link" title="Open linked chat tab" aria-label="Open linked chat tab" onClick={() => {
                                   if (tabs.some((tab) => tab.id === runtime.linkedTabId)) setActiveTab(runtime.linkedTabId);
                                 }}>Open chat</button>}
                               </div>
@@ -12168,18 +13050,38 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           })()}
         </div>
       )}
-      {!hasChatTabs && currentTab?.type !== "settings" && (
+      {!hasChatTabs && currentTab?.type !== "settings" && currentTab?.type !== "workspace" && currentTab?.type !== "runtimes" && (
         <div className="chat-history" ref={historyRef}>
-          <div className="bubble llm">
-            <strong>{assistantLabel}:</strong>{" "}
-            No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+          <div className="empty-state-row">
+            <div className="bubble llm empty-state-bubble">
+              <strong>{assistantLabel}:</strong>{" "}
+              No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+            </div>
+            <div className="empty-workspace-card">
+              <div className="empty-workspace-title">Open Workspace</div>
+              <div className="empty-workspace-subtitle">
+                Connect projects, reference repos, MCP bridges, and paired devices.
+              </div>
+              <button
+                type="button"
+                className="setup-btn primary"
+                onClick={() => openWorkspaceTab("Projects")}
+              >
+                Open Workspace
+              </button>
+            </div>
           </div>
           <div ref={chatEndRef} />
         </div>
       )}
-      {currentTab?.type === "settings" && (
+      {currentTab?.type === "runtimes" && (
         <div className="settings-container">
-          {settingsTab === "General" && (
+          <RuntimesManagerPanel mode="manage" />
+        </div>
+      )}
+      {(currentTab?.type === "settings" || currentTab?.type === "workspace") && (
+        <div className="settings-container">
+          {currentTab?.type === "settings" && settingsTab === "General" && (
             <div className="llm-settings-card">
               <h3>General</h3>
               <p>Customize appearance and persona wiring for this app instance.</p>
@@ -12306,6 +13208,103 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
 
               <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Recent History Depth</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="range"
+                    min={6}
+                    max={100}
+                    step={1}
+                    value={historyTurnLimit}
+                    onChange={(e) => setHistoryTurnLimit(Number(e.target.value))}
+                    onMouseUp={() => void persistGeneralPreference({ historyTurnLimit })}
+                    onTouchEnd={() => void persistGeneralPreference({ historyTurnLimit })}
+                    onKeyUp={() => void persistGeneralPreference({ historyTurnLimit })}
+                    style={{ width: 220 }}
+                  />
+                  <input
+                    type="number"
+                    min={6}
+                    max={100}
+                    step={1}
+                    value={historyTurnLimit}
+                    onChange={(e) => setHistoryTurnLimit(Math.min(100, Math.max(6, Number(e.target.value) || 24)))}
+                    onBlur={() => void persistGeneralPreference({ historyTurnLimit })}
+                    style={{ width: 72, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)" }}
+                  />
+                  <span style={{ color: "var(--app-text)", fontSize: 12 }}>turns (6–100, default 24)</span>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  How many recent conversation turns Iris packs into live context before relying on summaries and Dataweb recall.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Chat Font Size</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="range"
+                    min={85}
+                    max={135}
+                    step={5}
+                    value={chatFontScale}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setChatFontScale(next);
+                      chatFontScaleRef.current = next;
+                      document.documentElement.style.setProperty("--chat-font-scale", String(normalizeChatFontScale(next)));
+                    }}
+                    onMouseUp={() => void persistGeneralPreference({ chatFontScale })}
+                    onTouchEnd={() => void persistGeneralPreference({ chatFontScale })}
+                    style={{ width: 220 }}
+                  />
+                  <span style={{ color: "var(--app-text)", fontSize: 12 }}>{chatFontScale}% (85%–135%)</span>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Scales chat message text only, via a CSS variable on the chat transcript.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Completion Chime</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    className={`setup-btn${completionSoundEnabled ? " primary" : ""}`}
+                    onClick={() => void persistGeneralPreference({ completionSoundEnabled: !completionSoundEnabled })}
+                  >
+                    Completion Chime: {completionSoundEnabled ? "ON" : "OFF"}
+                  </button>
+                  <button className="setup-btn" onClick={() => playCompletionChime()}>
+                    Test Sound
+                  </button>
+                </div>
+                <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Plays a subtle Web Audio chime when an Iris turn finishes — helpful when the window or tab is in the background.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Settings Backup</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button className="setup-btn" onClick={() => void exportSettingsJson()}>Export Settings JSON</button>
+                  {!resetUiConfirm ? (
+                    <button className="setup-btn" onClick={() => setResetUiConfirm(true)}>Reset UI Defaults</button>
+                  ) : (
+                    <>
+                      <span style={{ fontSize: 12, color: "#d8b26c" }}>Restore default UI scale and preferences?</span>
+                      <button className="setup-btn primary" onClick={() => void resetUiDefaults()}>Yes, reset</button>
+                      <button className="setup-btn" onClick={() => setResetUiConfirm(false)}>Cancel</button>
+                    </>
+                  )}
+                </div>
+                {!!generalPrefsStatus && (
+                  <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: generalPrefsStatus.startsWith("Failed") || generalPrefsStatus.startsWith("Export failed") ? "#e08a8a" : "#6fbf73" }}>
+                    {generalPrefsStatus}
+                  </p>
+                )}
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Keep Iris on top</label>
                 <button
                   className={`setup-btn${pinnedOnTop ? " primary" : ""}`}
@@ -12356,27 +13355,59 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </p>
               </div>}
 
+            </div>
+          )}
+          {currentTab?.type === "settings" && settingsTab === "Permissions" && (
+            <div className="llm-settings-card">
+              <h3>Permissions</h3>
+              <p>Control how Iris asks for approval before acting. These settings sync 1:1 with the chat-footer Auto-approve popover.</p>
+
               <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Permissions</label>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "balanced" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "balanced" })}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "balanced") ? " primary" : ""}`}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "balanced", autoApproveEnabled: false })}
                   >
                     Balanced
                   </button>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "always_ask" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "always_ask" })}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "always_ask") ? " primary" : ""}`}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "always_ask", autoApproveEnabled: false })}
                   >
                     Ask Often
                   </button>
                   <button
-                    className={`setup-btn${permissionSettings.mode === "testing" ? " primary" : ""}`}
-                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "testing" })}
+                    className={`setup-btn${permissionModeIsActive(permissionSettings, "autopilot") ? " primary" : ""}`}
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, mode: "testing", autoApproveEnabled: true })}
                   >
                     Autopilot
                   </button>
+                </div>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
+                  <label style={{ color: "var(--app-text)", fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={permissionSettings.autoApproveEnabled}
+                      onChange={(e) => void persistPermissionSettings({ ...permissionSettings, autoApproveEnabled: e.target.checked, mode: e.target.checked ? "testing" : permissionSettings.mode === "testing" ? "balanced" : permissionSettings.mode })}
+                      style={{ marginRight: 6 }}
+                    />
+                    Enabled (Autopilot) — bypass approval pauses for granted categories
+                  </label>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px 12px", marginBottom: 8, maxWidth: 360 }}>
+                  {(["read", "write", "mcp", "execute", "subtasks", "network"] as const).map((category) => (
+                    <label key={category} style={{ color: "var(--app-text)", fontSize: 12, opacity: permissionSettings.autoApproveEnabled ? 1 : 0.45 }}>
+                      <input
+                        type="checkbox"
+                        disabled={!permissionSettings.autoApproveEnabled}
+                        checked={permissionSettings.autoApproveCategories[category]}
+                        onChange={(e) => void persistPermissionSettings({ ...permissionSettings, autoApproveCategories: { ...permissionSettings.autoApproveCategories, [category]: e.target.checked } })}
+                        style={{ marginRight: 6 }}
+                      />
+                      {category === "mcp" ? "MCP / Bridges" : category === "subtasks" ? "Subtasks" : category.charAt(0).toUpperCase() + category.slice(1)}
+                    </label>
+                  ))}
                 </div>
 
                 <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
@@ -12421,6 +13452,39 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </p>
               </div>
 
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Local Terminal (run_command) Auto-Approve Prefixes</label>
+                <p style={{ marginTop: 0, marginBottom: 8, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Commands starting with one of these prefixes run without a prompt inside the active project folder. Destructive commands are always rejected. One prefix per line, or comma-separated.
+                </p>
+                <textarea
+                  value={permissionSettings.terminalAutoApprovePrefixes.join("\n")}
+                  onChange={(e) => {
+                    const prefixes = e.target.value
+                      .split(/[\n,]/)
+                      .map((item) => item.trim())
+                      .filter((item) => item.length > 0);
+                    void persistPermissionSettings({ ...permissionSettings, terminalAutoApprovePrefixes: prefixes });
+                  }}
+                  rows={6}
+                  style={{ width: "100%", maxWidth: 420, padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontFamily: "monospace", fontSize: 12, resize: "vertical" }}
+                />
+                <div style={{ marginTop: 8 }}>
+                  <button
+                    className="setup-btn"
+                    onClick={() => void persistPermissionSettings({ ...permissionSettings, terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES] })}
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {currentTab?.type === "settings" && settingsTab === "Memory" && (
+            <div className="llm-settings-card">
+              <h3>Memory</h3>
+              <p>Universal cross-project memory, the IrisWeb inspector, and the Cognitive Doc transparency editor.</p>
+
               <div style={{ marginBottom: 14 }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Universal dataweb</label>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -12451,6 +13515,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   When OFF, Iris will ignore and stop writing universal cross-project memory.
                 </p>
               </div>
+
+              <IrisWebInspectorPanel activeProjectId={activeProjectId} isLightMode={isLightMode} />
 
               <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                 <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700, fontSize: 12 }}>
@@ -12537,8 +13603,13 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+          {currentTab?.type === "settings" && settingsTab === "Identity" && (
+            <div className="llm-settings-card">
+              <h3>Identity</h3>
+              <p>Core persona, user persona overlay, and companion identity wiring for this app instance.</p>
 
-              <hr style={{ opacity: 0.2, margin: "12px 0" }} />
               <div style={{ marginBottom: 8, fontSize: 13, color: "var(--app-text)" }}>Core persona prompt</div>
               <textarea
                 value={corePersonaPrompt}
@@ -12569,17 +13640,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       setUserPersonaPrompt(String(user || ""));
                       setUserPersonaSavedPrompt(String(user || ""));
                       setUserPersonaDirty(false);
+                      setUserPersonaActive(String(user || "").trim().length > 0);
                     } catch (e: any) {
-                      alert("Failed to reload user persona prompt: " + (e?.message || e));
+                      setGeneralPrefsStatus("Failed to reload user persona prompt: " + (e?.message || e));
                     }
                   }}
                 >
                   Reload
                 </button>
+                {userPersonaActive && (
+                  <span style={{ fontSize: 11, color: "#6fbf73" }}>Active in live agent turns</span>
+                )}
               </div>
             </div>
           )}
-          {settingsTab === "Repos" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Repos" && (
             <div className="llm-settings-card">
               <h3>Repositories</h3>
               <p>Add one or more repository folders, then choose files/folders Iris should reference. Repositories are reference-only and are not used as the direct write root.</p>
@@ -12601,6 +13676,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
                 <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
                   Turning this off can significantly improve speed and reduce cognitive bandwidth usage, especially on lower-powered devices.
+                </div>
+              </div>
+              <div style={{ marginBottom: 12, border: "1px solid var(--app-border)", background: isLightMode ? "rgba(86, 112, 138, 0.14)" : "#17202a", borderRadius: 8, padding: "9px 10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 12, color: isLightMode ? "#2f4359" : "#cfd9e8" }}>
+                    Semantic codebase index: {Object.keys(codebaseIndexStatus).length > 0 ? `${codebaseIndexStatus[Object.keys(codebaseIndexStatus)[0]]?.totalChunks ?? 0} chunks indexed` : "loading..."}
+                  </span>
+                  <button
+                    className="setup-btn"
+                    onClick={async () => {
+                      for (const repo of repoStore.repos) {
+                        if (!repo.enabled) continue;
+                        setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
+                        setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                        try {
+                          const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
+                          setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files`, connected: true } }));
+                        } catch (err) {
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                        } finally {
+                          setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
+                        }
+                      }
+                    }}
+                  >
+                    Index All for Semantic Search
+                  </button>
                 </div>
               </div>
               <div className="llm-settings-actions" style={{ marginBottom: 12 }}>
@@ -12692,6 +13794,111 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <div style={{ fontSize: 12, color: "#8fb2ff", marginBottom: 8 }}>{repoAutoStatus[repo.id]}</div>
                     )}
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                      <button
+                        className="setup-btn"
+                        onClick={async () => {
+                          try {
+                            await invoke("open_repo_dataweb", { repoId: repo.id });
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Open Dataweb failed: ${String(err)}` }));
+                          }
+                        }}
+                      >
+                        Open Repo Dataweb
+                      </button>
+                      <button
+                        className={`setup-btn${repo.datawebEnabled !== false ? " primary" : ""}`}
+                        onClick={async () => {
+                          const next = repo.datawebEnabled === false;
+                          const updated: RepoProjectStore = {
+                            ...repoStore,
+                            repos: repoStore.repos.map((r) => r.id === repo.id ? { ...r, datawebEnabled: next } : r),
+                          };
+                          await persistRepoStore(updated);
+                        }}
+                      >
+                        Dataweb {repo.datawebEnabled !== false ? "ON" : "OFF"}
+                      </button>
+                      <button
+                        className="setup-btn"
+                        disabled={!!repoActionBusy[repo.id]}
+                        onClick={async () => {
+                          setRepoActionBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setRepoActionStatus((prev) => ({ ...prev, [repo.id]: "Updating from remote..." }));
+                          try {
+                            const result = await invoke<string>("update_repo_from_remote", { repoPath: repo.path });
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: result }));
+                            await handleRefreshRepo(repo.id);
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Update failed: ${String(err)}` }));
+                          } finally {
+                            setRepoActionBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        Update from Remote
+                      </button>
+                      <button
+                        className="setup-btn"
+                        disabled={!!repoActionBusy[repo.id]}
+                        onClick={async () => {
+                          setRepoActionBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setRepoActionStatus((prev) => ({ ...prev, [repo.id]: "Installing dependencies..." }));
+                          try {
+                            const result = await invoke<string>("install_repo_dependencies");
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: result }));
+                          } catch (err) {
+                            setRepoActionStatus((prev) => ({ ...prev, [repo.id]: `Install failed: ${String(err)}` }));
+                          } finally {
+                            setRepoActionBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        Install Dependencies
+                      </button>
+                      {!!repoActionStatus[repo.id] && (
+                        <div style={{ width: "100%", fontSize: 12, color: repoActionStatus[repo.id].startsWith("Update failed") || repoActionStatus[repo.id].startsWith("Install failed") || repoActionStatus[repo.id].startsWith("Open Dataweb failed") ? "#e08a8a" : "#6fbf73" }}>
+                          {repoActionStatus[repo.id]}
+                        </div>
+                      )}
+                      <span style={{ fontSize: 11, color: codebaseIndexStatus[repo.id]?.connected ? "#6fbf73" : "#c98a4b", border: "1px solid var(--app-border)", borderRadius: 999, padding: "2px 8px" }}>
+                        {codebaseIndexStatus[repo.id] ? `${codebaseIndexStatus[repo.id].repoChunks} chunks` : "index: unknown"}
+                      </span>
+                      <button
+                        className="setup-btn"
+                        disabled={!!codebaseIndexBusy[repo.id]}
+                        onClick={async () => {
+                          setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                          try {
+                            const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number; elapsedMs: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
+                            setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files in ${report.elapsedMs}ms`, connected: true } }));
+                          } catch (err) {
+                            setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          } finally {
+                            setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
+                          }
+                        }}
+                      >
+                        {codebaseIndexBusy[repo.id] ? "Indexing..." : "Index for Semantic Search"}
+                      </button>
+                      <button
+                        className="setup-btn"
+                        onClick={async () => {
+                          setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                          try {
+                            await invoke<string> ("clear_repo_codebase_index", { repoId: repo.id });
+                            setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: 0, repoChunks: 0, detail: "Index cleared", connected: true } }));
+                          } catch (err) {
+                            setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          }
+                        }}
+                      >
+                        Clear Index
+                      </button>
+                      {!!codebaseIndexError[repo.id] && (
+                        <div style={{ fontSize: 12, color: "#e08a8a", marginBottom: 4 }}>{codebaseIndexError[repo.id]}</div>
+                      )}
                       <button
                         className="setup-btn"
                         onClick={async () => {
@@ -12831,7 +14038,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Projects" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Projects" && (
             <div className="llm-settings-card">
               <h3>Projects</h3>
               <p>
@@ -12864,13 +14071,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       sshIds: [],
                       connectionPriority: [],
                     };
-                    await persistRepoStore({ ...repoStore, projects: [...repoStore.projects, p] });
+                    // Newest-first: prepend so the new card is visible without scrolling.
+                    await persistRepoStore(prependProject(repoStore, p));
+                    setLastCreatedProjectName(p.name);
+                    showRuntimeToast(`Added "${p.name}"`, 3200);
                   }}
                 >
                   New Project
                 </button>
+                {lastCreatedProjectName && (
+                  <span style={{ fontSize: 12, color: isLightMode ? "#2f6b2f" : "#7dd87d", alignSelf: "center" }}>
+                    Added "{lastCreatedProjectName}"
+                  </span>
+                )}
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: "min(72vh, 760px)", overflowY: "auto", overflowX: "hidden", paddingRight: 4 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {repoStore.projects.map((project) => {
                   const linkedRepos = repoStore.repos.filter((r) => project.repoIds.includes(r.id));
                   const availableEntries = linkedRepos.flatMap((r) => r.entries.filter((e) => r.selectedEntryIds.includes(e.id)));
@@ -12967,6 +14182,33 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           Remove
                         </button>
                       </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <label style={{ display: "block", fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                          Model override (optional)
+                        </label>
+                        <select
+                          value={project.modelOverride || ""}
+                          onChange={async (e) => {
+                            const modelOverride = e.target.value.trim() || undefined;
+                            await persistRepoStore({
+                              ...repoStore,
+                              projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, modelOverride } : p),
+                            });
+                          }}
+                          style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
+                        >
+                          <option value="">Default / Global binding</option>
+                          {discoveredModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name || m.id}
+                            </option>
+                          ))}
+                        </select>
+                        <div style={{ marginTop: 4, fontSize: 11, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
+                          When set, this model wins over the global organizer binding for turns in this project.
+                        </div>
+                      </div>
                       <div style={{ marginBottom: 8 }}>
                         <label style={{ display: "block", fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>Description</label>
                         <textarea
@@ -12980,7 +14222,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           rows={3}
                           style={{ width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", padding: 8 }}
                         />
-                        <div style={{ marginTop: 8 }}>
+                        <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                           <button
                             className={`setup-btn${projectDescriptionDirty[project.id] ? " primary" : ""}`}
                             disabled={!projectDescriptionDirty[project.id]}
@@ -12990,6 +14232,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           >
                             {projectDescriptionDirty[project.id] ? "Save Project" : "Saved"}
                           </button>
+                          <span style={{ fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
+                            Toggles, repos & bridges save automatically.
+                          </span>
                         </div>
                       </div>
 
@@ -13296,7 +14541,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Bridges" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Bridges" && (
             <div className="llm-settings-card">
               <h3>Bridge Connections</h3>
               <p>
@@ -13384,12 +14629,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   Add SSH
                 </button>
                 <button
-                  className={`setup-btn${(mcpDirty || sshDirty) ? " primary" : ""}`}
-                  disabled={!(mcpDirty || sshDirty)}
+                  className={`setup-btn${(mcpDirty || sshDirty) ? " primary" : ""}${bridgesSaving ? " saving" : ""}`}
+                  disabled={!(mcpDirty || sshDirty) || bridgesSaving}
                   onClick={saveBridgeSettings}
                   title="Persist MCP and SSH draft edits"
                 >
-                  {(mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
+                  {bridgesSaving ? "Saving…" : (mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
                 </button>
               </div>
 
@@ -13657,7 +14902,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "Network" && (
+          {currentTab?.type === "settings" && settingsTab === "Network" && (
             <div className="llm-settings-card">
               <h3>Network</h3>
               <p style={{ color: isLightMode ? "#7a531b" : "#ffd9a3", fontWeight: 700 }}>
@@ -13679,12 +14924,28 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               <div className="llm-settings-actions">
                 <button
                   className={`setup-btn${networkDraftEnabled !== networkEnabled ? " primary" : ""}`}
-                  onClick={saveNetworkSettings}
+                  onClick={() => saveNetworkSettings(false)}
                   disabled={networkDraftEnabled === networkEnabled}
                 >
                   {networkDraftEnabled !== networkEnabled ? "Save Network Setting" : "Saved"}
                 </button>
               </div>
+              {pendingNetworkConfirm && (
+                <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 7, background: isLightMode ? "rgba(255, 193, 7, 0.12)" : "#2d2416", border: `1px solid ${isLightMode ? "rgba(255, 193, 7, 0.34)" : "#5a4a1f"}`, color: isLightMode ? "#7a531b" : "#ffd9a3", fontSize: 12, lineHeight: 1.45 }}>
+                  <div style={{ marginBottom: 8 }}>
+                    Enabling Network features will allow Iris to contact internet services. This may improve freshness and breadth of answers, but introduces normal network risks such as data exposure to third-party services, metadata leakage, and attack surface from connected services.
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="setup-btn primary" onClick={() => saveNetworkSettings(true)}>Confirm & Enable Network</button>
+                    <button className="setup-btn" onClick={() => { setPendingNetworkConfirm(false); setNetworkDraftEnabled(networkEnabled); }}>Cancel</button>
+                  </div>
+                </div>
+              )}
+              {networkSaveStatus && (
+                <div style={{ marginTop: 8, fontSize: 12, color: networkSaveStatus.startsWith("Failed") ? "#ff9999" : "#7dd87d" }}>
+                  {networkSaveStatus}
+                </div>
+              )}
               <div style={{ marginTop: 10, fontSize: 12, color: isLightMode ? "#4c6074" : "#b1b1b1", lineHeight: 1.45 }}>
                 Behavior: Iris checks local project context first. For time-sensitive or internet-only topics, Iris may run a lightweight network lookup and
                 blend those hints into its response.
@@ -13778,12 +15039,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             </div>
           )}
-          {settingsTab === "LLMs" && (
+          {currentTab?.type === "settings" && settingsTab === "LLMs" && (
+            <ErrorBoundary label="Settings · LLMs">
             <div className="llm-settings-card">
-              <h3>Model Files</h3>
+              {/* ── Card 1: Hardware Profile & Quick Scan ── */}
+              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+              <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Hardware Profile & Quick Scan</div>
               <p>
-                Choose a default performance profile, then optionally fine-tune files manually.
-                Apply and Restart recreates the Iris models from the current modelfiles.
+                Choose a hardware profile to auto-match your local Ollama models and sidecars, then tune bound-model parameters with instant hot-apply.
               </p>
               <div style={{ marginBottom: 12, fontSize: 12, color: isLightMode ? "#516579" : "#9fb2c9", border: `1px solid ${isLightMode ? "rgba(89, 118, 150, 0.32)" : "#344a63"}`, background: isLightMode ? "rgba(93, 128, 168, 0.10)" : "#142131", borderRadius: 8, padding: "8px 10px" }}>
                 Vision functions (paste/drag image analysis) require the Vision model to be correctly created from its modelfile and enabled in Active Models.
@@ -13805,6 +15068,10 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       setHwToast(msg);
                       if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
                       hwToastTimerRef.current = setTimeout(() => setHwToast(null), 7000);
+                      // Auto-apply profile defaults & auto-bind the best installed model.
+                      await applyProfileDefaultsAndAutoBind(next);
+                      // Refresh the collapsed Recommended Models panel with the fresh scan.
+                      setRecommendationsRefreshKey((k) => k + 1);
                     } catch (err: any) {
                       setHwToast("Hardware scan failed: " + (err?.message || String(err)));
                       if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
@@ -13833,21 +15100,28 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     try {
                       await invoke("apply_model_profile", { profile: next });
                       await invoke("set_setup_flags", { args: { modelProfile: next } });
+                      // Confirming a profile change auto-applies defaults & auto-binds.
+                      await applyProfileDefaultsAndAutoBind(next);
                     } catch (err: any) {
-                      alert("Failed to apply profile defaults: " + (err?.message || err));
+                      setProfileApplyStatus("Failed to apply profile defaults: " + (err?.message || String(err)));
                     }
                   }}
                   style={{ minWidth: 240, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
                 >
-                  <option value="MacBalanced">Apple Silicon - 7B Q4 / 16 GB</option>
-                  <option value="MacLarge13B">Apple Silicon - 13B Q4 / 4K context</option>
-                  <option value="MacQuality14B">Apple Silicon - Qwen 14B Q4 / 4K context</option>
+                  <option value="MacStudio512">Apple Silicon — 384–512 GB Unified (256K ctx / 120B–400B+ MoE)</option>
+                  <option value="MacStudio256">Apple Silicon — 192–256 GB Unified (256K ctx / 70B–120B+)</option>
+                  <option value="MacStudio128">Apple Silicon — 96–128 GB Unified (128K ctx / 70B Q4 or 35B+ MoE)</option>
+                  <option value="MacUltra64">Apple Silicon — 48–64+ GB Unified (64K–128K ctx / MoE 35B+)</option>
+                  <option value="MacPro32">Apple Silicon — 24–32 GB Unified (32K ctx / 14B–32B)</option>
+                  <option value="MacBalanced">Apple Silicon — 16 GB Unified (16K ctx / 7B–14B)</option>
                   <option value="Ultra">Ultra — VRAM ≥ 16 GB</option>
                   <option value="High">High — VRAM ≥ 12 GB</option>
                   <option value="MediumHigh">Medium-High — 8 GB VRAM + 32 GB RAM (Developer Baseline)</option>
                   <option value="Medium">Medium — 6–8 GB VRAM + 16 GB RAM</option>
                   <option value="Low">Low — VRAM ≤ 4 GB or RAM &lt; 16 GB</option>
                   <option value="Minimal">Minimal — CPU only</option>
+                  <option value="MacLarge13B" style={{ display: "none" }}>Legacy: 13B Q4 / 4K context</option>
+                  <option value="MacQuality14B" style={{ display: "none" }}>Legacy: Qwen 14B Q4 / 4K context</option>
                 </select>
                 <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e", lineHeight: 1.4 }}>
                   Profile presets update base models and inference parameters across organizer, coder, summarizer, and vision modelfiles
@@ -13856,459 +15130,481 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               </div>
 
-              {/* ── Modelfile editor ── */}
-              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
-                <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700 }}>Dynamic Modelfile Editor</div>
-                <div style={{ marginBottom: 10, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
-                  Organizer is always active. Summarizer, Coder, and Vision can be toggled. Add custom models, then set per-model note text that is appended to organizer routing instructions.
-                </div>
-
-                {modelfileLoadError && (
-                  <div style={{ marginBottom: 10, fontSize: 12, color: "#ffb2b2" }}>
-                    Could not load modelfiles: {modelfileLoadError}
+              {/* ── What This Profile Controls (transparent blueprint) ── */}
+              {profileBlueprint && (
+                <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>
+                    What This Profile Controls — {profileBlueprint.scaleLabel}
                   </div>
-                )}
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Active Models</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 }}>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input type="checkbox" checked disabled />
-                      Organizer (always active)
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.summarizerEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, summarizerEnabled: e.target.checked })}
-                      />
-                      Summarizer
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.coderEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, coderEnabled: e.target.checked })}
-                      />
-                      Coder
-                    </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={modelConfig.visionEnabled}
-                        onChange={async (e) => await persistModelConfig({ ...modelConfig, visionEnabled: e.target.checked })}
-                      />
-                      Vision
-                    </label>
-                    {modelConfig.customModels.map((m) => (
-                      <label key={`active_${m.id}`} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <input
-                          type="checkbox"
-                          checked={m.enabled}
-                          onChange={async (e) => {
-                            const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, enabled: e.target.checked } : x);
-                            await persistModelConfig({ ...modelConfig, customModels: nextCustom });
-                          }}
-                        />
-                        {m.nickname || m.filename}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Iris is... Status Verbs</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Optional verbs used by the status indicator. Leave empty to use automatic defaults.
-                  </div>
-                  {["iris-organizer", "iris-coder", "iris-summarizer", "iris-vision"].map((modelKey) => (
-                    <div key={`verb_${modelKey}`} style={{ marginBottom: 6 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>{modelKey}</label>
-                      <input
-                        value={modelConfig.statusVerbs?.[modelKey] || ""}
-                        onChange={(e) => {
-                          const next = {
-                            ...modelConfig,
-                            statusVerbs: { ...modelConfig.statusVerbs, [modelKey]: e.target.value },
-                          };
-                          setModelConfig(next);
-                        }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        placeholder="e.g. orchestrating"
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Routing Preview</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Configured orchestration route based on enabled models. The backend planner may skip stages per request intent.
-                  </div>
-                  <div style={{ fontSize: 12, color: "#d8e6ff", marginBottom: 6 }}>
-                    {configuredRouteSummary}
-                  </div>
-                  {!!plannerRouteSummary && plannerRouteSummary !== configuredRouteSummary && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Last planner-selected route: {plannerRouteSummary.replace(/^Planner route:\s*/i, "")}
-                    </div>
-                  )}
-                  {!!plannerPhase && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 6 }}>
-                      Planner phase: {plannerPhase.replace(/_/g, " ")} {plannerCheckpointCount > 0 ? `| checkpoints: ${plannerCheckpointCount}` : ""}
-                    </div>
-                  )}
-                  {!!plannerResumeHint && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Resume hint: {plannerResumeHint}
-                    </div>
-                  )}
-                  {!!plannerSelectedProfile && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 6 }}>
-                      Planner thinking profile: {plannerSelectedProfile}
-                    </div>
-                  )}
-                  {!!plannerProfileReason && plannerProfileReason !== "specified_via_request_or_settings" && (
-                    <div style={{ fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9", marginBottom: 8 }}>
-                      Profile rationale: {plannerProfileReason}
-                    </div>
-                  )}
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {configuredRouteModels.map((m, i) => (
-                      <span key={`route_${m}_${i}`} style={{ border: "1px solid rgba(151,176,214,0.45)", borderRadius: 999, padding: "2px 8px", fontSize: 11, color: "#d4e4ff" }}>{m}</span>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Organizer Dispatch Notes</div>
-                  <div style={{ marginBottom: 8, fontSize: 11, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>
-                    Notes here are appended to organizer routing instructions before it iterates through enabled models.
-                  </div>
-                  {["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].map((filename) => (
-                    <div key={filename} style={{ marginBottom: 6 }}>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>
-                        {(modelfileDatas[filename]?.displayName || filename)} note
-                      </label>
-                      <input
-                        value={modelConfig.modelNotes[filename] || ""}
-                        onChange={async (e) => {
-                          const next = {
-                            ...modelConfig,
-                            modelNotes: { ...modelConfig.modelNotes, [filename]: e.target.value },
-                          };
-                          setModelConfig(next);
-                        }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.25)", borderRadius: 8, padding: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                    <div style={{ color: "#cde0ff", fontWeight: 600, fontSize: 12 }}>Custom Models</div>
-                    <button className="setup-btn" onClick={addCustomModel}>Add Model</button>
-                  </div>
-                  {modelConfig.customModels.length === 0 && (
-                    <div style={{ fontSize: 12, color: isLightMode ? "#3f556d" : "#9fb2c9" }}>No custom models yet.</div>
-                  )}
-                  {modelConfig.customModels.map((m) => (
-                    <div key={m.id} style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: 8, marginBottom: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <input
-                            type="checkbox"
-                            checked={m.enabled}
-                            onChange={async (e) => {
-                              const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, enabled: e.target.checked } : x);
-                              await persistModelConfig({ ...modelConfig, customModels: nextCustom });
-                            }}
-                          />
-                          Enabled
-                        </label>
-                        <span style={{ fontWeight: 600 }}>{m.nickname || m.filename}</span>
-                        <button className="setup-btn" onClick={async () => removeCustomModel(m.id)}>Remove</button>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, fontSize: 12 }}>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Context & Output</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>num_ctx {profileBlueprint.organizerCtx.toLocaleString()}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>num_predict {profileBlueprint.numPredict.toLocaleString()}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px" }}>Planner {profileBlueprint.plannerBudget.toLocaleString()}</span>
                       </div>
-                      <div style={{ marginBottom: 6, fontSize: 12, color: "#a6bbdc" }}>{m.filename}</div>
-                      <label style={{ display: "block", fontSize: 12, marginBottom: 4, color: "#c8d5ea" }}>Organizer note for this model</label>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Capabilities</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px", marginRight: 6 }}>Repos {profileBlueprint.reposEnabled ? "ON" : "OFF"}</span>
+                        <span style={{ background: "rgba(122,148,187,0.2)", borderRadius: 999, padding: "2px 8px" }}>MCP {profileBlueprint.mcpMode}</span>
+                      </div>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Active / Best Installed Match</div>
+                      <div style={{ color: "#d8e6ff" }}>
+                        {profileBlueprint.bestInstalledModel || "No local chat model installed"}
+                      </div>
+                    </div>
+                    <div style={{ border: "1px solid rgba(122,148,187,0.25)", borderRadius: 6, padding: "6px 10px" }}>
+                      <div style={{ color: "#9fb2c9", fontSize: 11, marginBottom: 2 }}>Recommended Model</div>
+                      <div style={{ color: "#d8e6ff", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span>{profileBlueprint.recommendedModel}</span>
+                        {!profileBlueprint.recommendedInstalled && (
+                          <button
+                            className="setup-btn primary"
+                            style={{ fontSize: 11, padding: "4px 10px" }}
+                            disabled={!!pullingModel}
+                            onClick={() => void pullRecommendedModel(profileBlueprint.recommendedModel)}
+                          >
+                            {pullingModel === profileBlueprint.recommendedModel ? "Pulling…" : `Pull ${profileBlueprint.recommendedModel}`}
+                          </button>
+                        )}
+                      </div>
+                      {pullProgress && pullProgress.model === profileBlueprint.recommendedModel && (
+                        <div style={{ marginTop: 6 }}>
+                          <div style={{ height: 6, borderRadius: 3, background: "rgba(122,148,187,0.25)", overflow: "hidden" }}>
+                            <div style={{ height: "100%", width: `${Math.max(0, Math.min(100, pullProgress.percent))}%`, background: pullProgress.error ? "#ff9999" : "#7dd87d", transition: "width 0.2s" }} />
+                          </div>
+                          <div style={{ marginTop: 4, fontSize: 11, color: pullProgress.error ? "#ff9999" : "#9fb2c9" }}>
+                            {pullProgress.error || `${pullProgress.status} · ${pullProgress.percent.toFixed(0)}%`}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {profileApplyStatus && (
+                    <div style={{ marginTop: 8, fontSize: 12, color: profileApplyStatus.startsWith("Applied") ? "#7dd87d" : "#ffb2b2" }}>
+                      {profileApplyStatus}
+                    </div>
+                  )}
+                  <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
+                    <button
+                      className="setup-btn"
+                      style={{ fontSize: 11, padding: "5px 12px" }}
+                      onClick={() => void applyProfileDefaultsAndAutoBind(llmProfile)}
+                    >
+                      Apply Profile Defaults & Auto-Bind
+                    </button>
+                  </div>
+                </div>
+              )}
+              </div>
+
+              {/* ── Card 2: Model Assignments (Dropdowns) ── */}
+              <DirectModelPanel onBindingsChange={setDirectBindings} />
+
+              {/* ── Inference Provider (Step 2.1) — directly below model assignments ── */}
+              <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Inference Provider</div>
+                <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
+                  Choose between Ollama (default) or an OpenAI-compatible local server (e.g., Basalt-Ada, Basalt, Strata at http://127.0.0.1:8080/v1).
+                </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+                  <button
+                    className={`setup-btn${(modelConfig.inferenceProvider?.kind || "ollama") === "ollama" ? " primary" : ""}`}
+                    style={{ fontSize: 11, padding: "5px 12px" }}
+                    onClick={() => {
+                      setModelConfig({
+                        ...modelConfig,
+                        inferenceProvider: {
+                          kind: "ollama",
+                          label: "Ollama",
+                          base_url: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:11434",
+                          api_key: modelConfig.inferenceProvider?.api_key || null,
+                        },
+                      });
+                    }}
+                  >
+                    Ollama
+                  </button>
+                  <button
+                    className={`setup-btn${(modelConfig.inferenceProvider?.kind || "ollama") === "openai_compatible" ? " primary" : ""}`}
+                    style={{ fontSize: 11, padding: "5px 12px" }}
+                    onClick={() => {
+                      setModelConfig({
+                        ...modelConfig,
+                        inferenceProvider: {
+                          kind: "openai_compatible",
+                          label: "OpenAI-Compatible",
+                          base_url: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                          api_key: modelConfig.inferenceProvider?.api_key || null,
+                        },
+                      });
+                    }}
+                  >
+                    OpenAI-Compatible
+                  </button>
+                </div>
+                {(modelConfig.inferenceProvider?.kind || "ollama") === "openai_compatible" && (
+                  <div style={{ display: "grid", gap: 10 }}>
+                    <div>
+                      <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>Base URL</label>
                       <input
-                        value={m.note || ""}
+                        value={modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1"}
                         onChange={(e) => {
-                          const nextCustom = modelConfig.customModels.map((x) => x.id === m.id ? { ...x, note: e.target.value } : x);
-                          setModelConfig({ ...modelConfig, customModels: nextCustom });
+                          setModelConfig({
+                            ...modelConfig,
+                            inferenceProvider: {
+                              ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                              base_url: e.target.value,
+                            },
+                          });
                         }}
-                        onBlur={async () => {
-                          await persistModelConfig(modelConfig);
-                        }}
-                        style={{ width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)", marginBottom: 6 }}
+                        placeholder="http://127.0.0.1:8080/v1"
+                        style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
                       />
                     </div>
-                  ))}
-                </div>
-
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
-                  {modelfileFilenames.map((filename) => {
-                    const item = modelfileDatas[filename];
-                    return (
-                      <button
-                        key={filename}
-                        className="setup-btn"
-                        style={{
-                          opacity: modelfileSubTab === filename ? 1 : 0.85,
-                          borderColor: modelfileSubTab === filename ? "#87b4ff" : undefined,
+                    <div>
+                      <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>API Key (optional)</label>
+                      <input
+                        type="password"
+                        value={modelConfig.inferenceProvider?.api_key || ""}
+                        onChange={(e) => {
+                          setModelConfig({
+                            ...modelConfig,
+                            inferenceProvider: {
+                              ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                              api_key: e.target.value || null,
+                            },
+                          });
                         }}
-                        onClick={() => setModelfileSubTab(filename)}
-                      >
-                        {item?.nickname || item?.displayName || filename}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!!modelfileSubTab && modelfileDatas[modelfileSubTab] && (
-                  <div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                        placeholder="sk-... (leave blank for local servers)"
+                        style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
                       <button
                         className="setup-btn"
-                        onClick={() => applyAutomaticModelfileSettings(modelfileSubTab)}
-                        title="Auto-detect practical settings from active profile and base model size"
+                        disabled={providerHealthChecking}
+                        onClick={async () => {
+                          setProviderHealthChecking(true);
+                          setProviderHealthStatus(null);
+                          try {
+                            const result = await invoke<{ healthy: boolean; latency_ms?: number; error?: string }>("probe_openai_provider_health", {
+                              baseUrl: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                              apiKey: modelConfig.inferenceProvider?.api_key || null,
+                            });
+                            if (result.healthy) {
+                              setProviderHealthStatus(`✓ Connected (${result.latency_ms}ms)`);
+                            } else {
+                              setProviderHealthStatus(`✗ ${result.error || "Unreachable"}`);
+                            }
+                          } catch (err: any) {
+                            setProviderHealthStatus(`✗ ${err?.message || String(err)}`);
+                          } finally {
+                            setProviderHealthChecking(false);
+                          }
+                        }}
                       >
-                        Automatic
+                        {providerHealthChecking ? "Testing…" : "Test Connection"}
                       </button>
                       <button
                         className="setup-btn"
-                        disabled={!((modelfileHistory[modelfileSubTab] || []).length)}
-                        onClick={() => undoModelfileStep(modelfileSubTab)}
-                        title="Undo one recorded modelfile edit step"
+                        disabled={providerModelsDiscovering}
+                        onClick={async () => {
+                          setProviderModelsDiscovering(true);
+                          setProviderModelsStatus(null);
+                          try {
+                            const models = await invoke<Array<{ id: string; name?: string }>>("discover_openai_provider_models", {
+                              baseUrl: modelConfig.inferenceProvider?.base_url || "http://127.0.0.1:8080/v1",
+                              apiKey: modelConfig.inferenceProvider?.api_key || null,
+                            });
+                            setDiscoveredModels(models);
+                            setProviderModelsStatus(`✓ Found ${models.length} model(s)`);
+                          } catch (err: any) {
+                            setProviderModelsStatus(`✗ ${err?.message || String(err)}`);
+                          } finally {
+                            setProviderModelsDiscovering(false);
+                          }
+                        }}
                       >
-                        Undo
+                        {providerModelsDiscovering ? "Discovering…" : "Discover Models"}
                       </button>
-                      <button
-                        className="setup-btn"
-                        onClick={() => clearModelfileDraft(modelfileSubTab)}
-                        title="Clear current draft values for this modelfile"
-                      >
-                        Clear
-                      </button>
+                    </div>
+                    {providerHealthStatus && (
+                      <div style={{ fontSize: 12, color: providerHealthStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                        {providerHealthStatus}
+                      </div>
+                    )}
+                    {providerModelsStatus && (
+                      <div style={{ fontSize: 12, color: providerModelsStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                        {providerModelsStatus}
+                      </div>
+                    )}
+                    {discoveredModels.length > 0 && (
+                      <div>
+                        <label style={{ display: "block", marginBottom: 4, fontSize: 12, color: "#c8d5ea" }}>Discovered Models</label>
+                        <select
+                          value={modelConfig.inferenceProvider?.selected_model || ""}
+                          onChange={(e) => {
+                            setModelConfig({
+                              ...modelConfig,
+                              inferenceProvider: {
+                                ...(modelConfig.inferenceProvider || { kind: "openai_compatible", label: "OpenAI-Compatible" }),
+                                selected_model: e.target.value,
+                              },
+                            });
+                          }}
+                          style={{ width: "100%", padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                        >
+                          <option value="">Select a model</option>
+                          {discoveredModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name || m.id}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    
+                    {/* Save & Apply Provider button */}
+                    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(122,148,187,0.2)" }}>
                       <button
                         className="setup-btn primary"
-                        disabled={!!modelfileSaving[modelfileSubTab] || (!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab])}
-                        style={!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab]
-                          ? { background: "#6a6f78", borderColor: "#6a6f78", color: "#e7eaef", cursor: "default" }
-                          : undefined}
-                        onClick={() => saveModelfile(modelfileSubTab, {
-                          systemPrompt: ["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)
-                            ? undefined
-                            : modelfileDatas[modelfileSubTab]?.systemPrompt,
-                          nickname: ["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)
-                            ? undefined
-                            : modelfileDatas[modelfileSubTab]?.nickname,
-                        })}
-                      >
-                        {modelfileSaving[modelfileSubTab]
-                          ? "Saving..."
-                          : (!!modelfileSavedStatus[modelfileSubTab] && !modelfileDirty[modelfileSubTab] ? "Saved!" : "Save Modelfile")}
-                      </button>
-                    </div>
-                    <div style={{ marginBottom: 10 }}>
-                      <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>FROM model</label>
-                      <input
-                        value={modelfileFromEdits[modelfileSubTab] || ""}
-                        onChange={(e) => {
-                          recordModelfileStep(modelfileSubTab, "from-model");
-                          setModelfileFromEdits((prev) => ({
-                            ...prev,
-                            [modelfileSubTab]: e.target.value,
-                          }));
-                          markModelfileDirtyState(modelfileSubTab);
+                        style={{ fontSize: 12, padding: "7px 16px", width: "100%" }}
+                        onClick={async () => {
+                          try {
+                            // Save the inference provider to SetupFlags via save_model_config
+                            await invoke("save_model_config", {
+                              config: {
+                                ...modelConfig,
+                                inferenceProvider: modelConfig.inferenceProvider,
+                              },
+                            });
+                            setProviderSaveStatus("Saved ✓");
+                            setTimeout(() => setProviderSaveStatus(null), 3000);
+                          } catch (err: any) {
+                            setProviderSaveStatus(`✗ ${err?.message || String(err)}`);
+                          }
                         }}
-                        style={{ width: "100%", maxWidth: 520, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                      />
-                      {!(["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab)) && (
-                        <div style={{ marginTop: 8 }}>
-                          <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Display nickname (from modelfile note)</label>
-                          <input
-                            value={modelfileDatas[modelfileSubTab]?.nickname || ""}
-                            onChange={(e) => {
-                              recordModelfileStep(modelfileSubTab, "nickname");
-                              const nextNick = e.target.value;
-                              setModelfileDatas((prev) => ({
-                                ...prev,
-                                [modelfileSubTab]: {
-                                  ...(prev[modelfileSubTab] || { filename: modelfileSubTab, displayName: modelfileSubTab, nickname: "", fromModel: "", systemPrompt: "", params: [] }),
-                                  nickname: nextNick,
-                                  displayName: nextNick || prev[modelfileSubTab]?.displayName || modelfileSubTab,
-                                },
-                              }));
-                              markModelfileDirtyState(modelfileSubTab);
-                            }}
-                            style={{ width: "100%", maxWidth: 520, padding: "8px 10px", borderRadius: 6, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)" }}
-                          />
-
-                          <label style={{ display: "block", margin: "8px 0 6px", color: "var(--app-text)" }}>System prompt (custom models only)</label>
-                          <textarea
-                            rows={6}
-                            value={modelfileDatas[modelfileSubTab]?.systemPrompt || ""}
-                            onChange={(e) => {
-                              recordModelfileStep(modelfileSubTab, "system-prompt");
-                              const nextPrompt = e.target.value;
-                              setModelfileDatas((prev) => ({
-                                ...prev,
-                                [modelfileSubTab]: {
-                                  ...(prev[modelfileSubTab] || { filename: modelfileSubTab, displayName: modelfileSubTab, nickname: "", fromModel: "", systemPrompt: "", params: [] }),
-                                  systemPrompt: nextPrompt,
-                                },
-                              }));
-                              markModelfileDirtyState(modelfileSubTab);
-                            }}
-                            style={{ width: "100%", boxSizing: "border-box", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", padding: 8 }}
-                          />
-                        </div>
-                      )}
-                      {["modelfile_organizer.txt", "modelfile_coder.txt", "modelfile_summarizer.txt", "modelfile_vision.txt"].includes(modelfileSubTab) && (
-                        <div style={{ marginTop: 6, fontSize: 11, color: "#8fa4c6" }}>
-                          For default models, system prompt and nickname should be edited directly in their modelfiles.
+                      >
+                        Save & Apply Provider
+                      </button>
+                      {providerSaveStatus && (
+                        <div style={{ marginTop: 6, fontSize: 12, color: providerSaveStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                          {providerSaveStatus}
                         </div>
                       )}
                     </div>
+                  </div>
+                )}
+              </div>
 
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "minmax(160px, 220px) minmax(160px, 1fr)",
-                        gap: 8,
-                        alignItems: "center",
-                        marginBottom: 10,
-                      }}
-                    >
-                      {(modelfileEdits[modelfileSubTab] || []).map((p) => (
-                        <div key={`${modelfileSubTab}_${p.key}`} style={{ display: "contents" }}>
-                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{p.key}</div>
-                          {isBooleanParamValue(p.value) ? (
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "#d6e5ff" }}>
-                              <input
-                                type="checkbox"
-                                checked={boolParamChecked(p.value)}
-                                onChange={(e) => updateModelfileParam(modelfileSubTab, p.key, e.target.checked ? "true" : "false")}
-                              />
-                              {boolParamChecked(p.value) ? "true" : "false"}
-                            </label>
-                          ) : (
-                            <input
-                              value={p.value}
-                              onChange={(e) => updateModelfileParam(modelfileSubTab, p.key, e.target.value)}
-                              inputMode={/^(num_|mirostat|top_k|repeat_last_n|seed)/i.test(p.key) ? "numeric" : "text"}
-                              style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
-                            />
-                          )}
+              {/* ── Card 3: Bound Model Parameters (Hot-Apply) ── */}
+              {(() => {
+                const boundModels = computeBoundModelList();
+                if (boundModels.length === 0) return null;
+                const selectedModel = boundModels.some((b) => b.model === boundParamsModel)
+                  ? boundParamsModel
+                  : boundModels[0].model;
+                return (
+                  <div style={{ marginBottom: 18, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: 12, background: "rgba(14,20,30,0.35)" }}>
+                    <div style={{ marginBottom: 8, color: "#cde0ff", fontWeight: 700, fontSize: 13 }}>Bound Model Parameters (Hot-Apply)</div>
+                    <div style={{ marginBottom: 10, fontSize: 12, color: "#9fb2c9", lineHeight: 1.45 }}>
+                      Edit runtime parameters for the models currently bound below. Changes persist to the active model config and hot-apply with zero restart and zero legacy Modelfiles.
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+                      {boundModels.map((b) => (
+                        <button
+                          key={b.model}
+                          className="setup-btn"
+                          style={{
+                            borderColor: selectedModel === b.model ? "#87b4ff" : undefined,
+                            opacity: selectedModel === b.model ? 1 : 0.8,
+                            fontSize: 11,
+                            padding: "5px 10px",
+                          }}
+                          onClick={async () => {
+                            setBoundParamsModel(b.model);
+                            setBoundParamsStatus(null);
+                            // Check if there's a saved override; if not, fetch recommended params
+                            const saved = (modelConfig.modelParams || {})[b.model];
+                            if (!saved || Object.keys(saved).length === 0) {
+                              const recommended = await fetchRecommendedParams(b.model, b.role, llmProfile);
+                              const draft: Record<string, string> = {};
+                              for (const field of BOUND_PARAM_FIELDS) {
+                                const val = recommended[field.key as keyof ModelRuntimeParamsFE];
+                                draft[field.key] = val !== undefined && val !== null ? String(val) : "";
+                              }
+                              setBoundParamsDraft(draft);
+                            } else {
+                              setBoundParamsDraft(buildBoundParamsDraft(b.model));
+                            }
+                          }}
+                        >
+                          {b.model} ({b.label})
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 200px) minmax(160px, 1fr)", gap: 8, alignItems: "center", marginBottom: 12 }}>
+                      {BOUND_PARAM_FIELDS.map((field) => (
+                        <div key={`${selectedModel}_${field.key}`} style={{ display: "contents" }}>
+                          <div style={{ fontSize: 12, color: "#c8d5ea" }}>{field.label}</div>
+                          <input
+                            value={boundParamsDraft[field.key] ?? ""}
+                            onChange={(e) => {
+                              const next = { ...boundParamsDraft, [field.key]: e.target.value };
+                              setBoundParamsDraft(next);
+                              setBoundParamsDirty(true);
+                            }}
+                            inputMode={field.numeric ? "numeric" : "text"}
+                            placeholder={field.key === "numCtx" && profileBlueprint ? String(profileBlueprint.organizerCtx) : field.key === "numPredict" && profileBlueprint ? String(profileBlueprint.numPredict) : ""}
+                            style={{ padding: "7px 9px", borderRadius: 6, background: "#131313", color: "#ebebeb", border: "1px solid #3a3a3a" }}
+                          />
                         </div>
                       ))}
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {/* ── Performance Guide ── */}
-              <div style={{ marginBottom: 18 }}>
-                <div style={{ marginBottom: 8, fontSize: 12, color: "#a8d7ff" }}>
-                  Current capability mode: Repos {reposContextActive ? "ON" : "OFF"}, MCP {mcpContextActive ? "ON" : "OFF"},
-                  {llmCapabilities.fullRagEnabled ? " Full RAG" : " Basic RAG"}, {llmCapabilities.multiMcpEnabled ? "Multi-MCP" : "Single-MCP"}.
-                </div>
-                <div className="footprint-card" style={{ marginBottom: 10 }}>
-                  <div className="footprint-top-row">
-                    <span style={{ color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      Effective Context Footprint
-                      <span
-                        className="footprint-help"
-                        title="The Footprint Score estimates the cognitive load on your hardware. Scores > 5.0 require significant VRAM/RAM but allow for deeper RAG (Repos) and Multi-tool MCP usage."
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        className="setup-btn"
+                        onClick={() => resetBoundParamsToProfileDefaults(selectedModel)}
                       >
-                        ?
+                        Reset to Profile Defaults
+                      </button>
+                      <button
+                        className={`setup-btn primary${boundParamsSaving ? " saving" : ""}`}
+                        disabled={!boundParamsDirty || boundParamsSaving}
+                        onClick={() => void saveBoundModelParams(selectedModel)}
+                      >
+                        {boundParamsSaving ? "Saving…" : "Save & Hot-Apply"}
+                      </button>
+                    </div>
+                    {boundParamsStatus && (
+                      <div style={{ marginTop: 8, fontSize: 12, color: boundParamsStatus.startsWith("Failed") ? "#ffb2b2" : "#7dd87d" }}>
+                        {boundParamsStatus}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* ── Card 4: Sidecar Services ── */}
+              <SidecarSettingsPanel onSidecarChange={setSidecarConfig} />
+
+              {/* ── Collapsed reference sections ── */}
+              <ModelRecommendationsPanel refreshKey={recommendationsRefreshKey} />
+
+              <details style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: "10px 12px", background: "rgba(14,20,30,0.35)" }}>
+                <summary style={{ cursor: "pointer", color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, fontSize: 13 }}>
+                  Effective Context Footprint — {effectiveFootprint.level} · {effectiveFootprint.score.toFixed(2)} / 6.50
+                </summary>
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ marginBottom: 8, fontSize: 12, color: "#a8d7ff" }}>
+                    Current capability mode: Repos {reposContextActive ? "ON" : "OFF"}, MCP {mcpContextActive ? "ON" : "OFF"},
+                    {llmCapabilities.fullRagEnabled ? " Full RAG" : " Basic RAG"}, {llmCapabilities.multiMcpEnabled ? "Multi-MCP" : "Single-MCP"}.
+                  </div>
+                  <div className="footprint-card" style={{ marginBottom: 10 }}>
+                    <div className="footprint-top-row">
+                      <span style={{ color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        Effective Context Footprint
+                        <span
+                          className="footprint-help"
+                          title="The Footprint Score estimates the cognitive load on your hardware. Scores > 5.0 require significant VRAM/RAM but allow for deeper RAG (Repos) and Multi-tool MCP usage."
+                        >
+                          ?
+                        </span>
                       </span>
-                    </span>
-                    <span className="footprint-badge">{effectiveFootprint.level}</span>
-                  </div>
-                  <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#2b3c52" : "#b9cae7" }}>
-                    Score {effectiveFootprint.score.toFixed(2)} / 6.50
-                  </div>
-                  <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#314a66" : "#9bb1d3" }}>
-                    {effectiveFootprint.rationale}
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
-                    This score estimates cognitive bandwidth load for the active profile and tools. Inputs:
-                    profile base + live Organizer context (`num_ctx`) + planner memory budget + repo load + MCP load + planner + network.
-                    Lower scores favor responsiveness on constrained hardware; higher scores favor richer context handling.
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
-                    This score represents the estimated VRAM and cognitive load on your system. Higher scores allow for deeper project memory but may increase response latency.
-                  </div>
-                  <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
-                    Active context windows (live): Organizer {organizerNumCtxLive.toLocaleString()} · Coder {coderNumCtxLive.toLocaleString()} · Summarizer {summarizerNumCtxLive.toLocaleString()} · Vision {visionNumCtxLive.toLocaleString()}.
-                    Planner memory budget: {livePlannerTokenBudget.toLocaleString()} tokens.
-                  </div>
-                  <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
-                    Recommended profile baseline: Organizer {contextPlan.organizer.toLocaleString()} · Coder {contextPlan.coder.toLocaleString()} · Summarizer {contextPlan.summarizer.toLocaleString()} · Vision {contextPlan.vision.toLocaleString()}.
+                      <span className="footprint-badge">{effectiveFootprint.level}</span>
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#2b3c52" : "#b9cae7" }}>
+                      Score {effectiveFootprint.score.toFixed(2)} / 6.50
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#314a66" : "#9bb1d3" }}>
+                      {effectiveFootprint.rationale}
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
+                      This score estimates cognitive bandwidth load for the active profile and tools. Inputs:
+                      profile base + live Organizer context (`num_ctx`) + planner memory budget + repo load + MCP load + planner + network.
+                      Lower scores favor responsiveness on constrained hardware; higher scores favor richer context handling.
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9" }}>
+                      This score represents the estimated VRAM and cognitive load on your system. Higher scores allow for deeper project memory but may increase response latency.
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
+                      Active context windows (live): Organizer {organizerNumCtxLive.toLocaleString()} · Coder {coderNumCtxLive.toLocaleString()} · Summarizer {summarizerNumCtxLive.toLocaleString()} · Vision {visionNumCtxLive.toLocaleString()}.
+                      Planner memory budget: {livePlannerTokenBudget.toLocaleString()} tokens.
+                    </div>
+                    <div style={{ marginTop: 6, fontSize: 12, color: isLightMode ? "#2f465f" : "#9fb2c9", lineHeight: 1.45 }}>
+                      Recommended profile baseline: Organizer {contextPlan.organizer.toLocaleString()} · Coder {contextPlan.coder.toLocaleString()} · Summarizer {contextPlan.summarizer.toLocaleString()} · Vision {contextPlan.vision.toLocaleString()}.
+                    </div>
                   </div>
                 </div>
-                <div style={{ marginBottom: 8, color: "var(--app-text)", fontWeight: 600, fontSize: 13 }}>Performance Guide</div>
-                <div style={{ marginBottom: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e" }}>
-                  Use these baselines to compare your specs via online tools to find the best fit.
+              </details>
+
+              <details style={{ marginBottom: 12, border: "1px solid rgba(122,148,187,0.35)", borderRadius: 8, padding: "10px 12px", background: "rgba(14,20,30,0.35)" }}>
+                <summary style={{ cursor: "pointer", color: isLightMode ? "#1d2b3a" : "#dbe9ff", fontWeight: 700, fontSize: 13 }}>
+                  Performance Guide
+                </summary>
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ marginBottom: 8, fontSize: 12, color: isLightMode ? "#4e6175" : "#9e9e9e" }}>
+                    Use these baselines to compare your specs via online tools to find the best fit.
+                  </div>
+                  <div className="perf-guide-table-sidebyside">
+                    <div className="perf-guide-header-scale">Scale</div>
+                    <div className="perf-guide-header-mac">Apple Silicon (Unified Memory)</div>
+                    <div className="perf-guide-header-pc">PC (GPU VRAM + System RAM)</div>
+                    <div className="perf-guide-header-cap">Capabilities</div>
+                  
+                    <div className="perf-guide-row-scale">Max (384–512 GB)</div>
+                    <div className="perf-guide-row-mac">384–512 GB Unified (M3/M5 Ultra) — 120B–400B+ MoE, 256K ctx</div>
+                    <div className="perf-guide-row-pc">384+ GB VRAM (4× RTX PRO 6000 Blackwell 96 GB) — 120B–400B+ MoE, 256K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Studio 256 (192–256 GB)</div>
+                    <div className="perf-guide-row-mac">192–256 GB Unified (M-Ultra) — 70B–200B+ models, 256K ctx</div>
+                    <div className="perf-guide-row-pc">192–256 GB VRAM (2×–3× RTX PRO 6000 Blackwell or 6×–8× RTX 5090) — 70B–200B+ models, 128K–256K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Studio 128 (96–128 GB)</div>
+                    <div className="perf-guide-row-mac">96–128 GB Unified (M-Max / Ultra) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                    <div className="perf-guide-row-pc">96–128 GB VRAM (RTX PRO 6000 96 GB, 4× RTX 5090, or DGX Spark 128 GB) — 70B Q8 or 120B Q4 / MoE, 128K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Pro 64 (48–64 GB)</div>
+                    <div className="perf-guide-row-mac">48–64 GB Unified (M1–M5 Max) — 35B MoE (qwen4-planner-256k), 64K–256K ctx</div>
+                    <div className="perf-guide-row-pc">48–64 GB VRAM (2× RTX 3090/4090/5090 or RTX 6000 Ada 48 GB) — 35B MoE or 70B Q4, 64K–128K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Deep loops</div>
+                  
+                    <div className="perf-guide-row-scale">Standard 32 (24–32 GB)</div>
+                    <div className="perf-guide-row-mac">24–32 GB Unified (M-Pro) — 14B–35B Q4, 32K–64K ctx</div>
+                    <div className="perf-guide-row-pc">24–32 GB VRAM (RTX 5090 32 GB / RTX 4090 / 3090 24 GB) — 14B–35B Q4, 32K–64K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Extended loops</div>
+                  
+                    <div className="perf-guide-row-scale">Baseline 16 (12–16 GB)</div>
+                    <div className="perf-guide-row-mac">16 GB Unified (M-Base) — 7B–14B Q4, 16K ctx</div>
+                    <div className="perf-guide-row-pc">12–16 GB VRAM + 32 GB RAM (RTX 4080 / 5070 Ti / 4070 / 3060 12G) — 7B–14B Q4, 16K–32K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG · Multi-MCP · Standard loops</div>
+                  
+                    <div className="perf-guide-row-scale">Light (8 GB)</div>
+                    <div className="perf-guide-row-mac">8 GB Unified — 3B–4B Q4, 4K–8K ctx</div>
+                    <div className="perf-guide-row-pc">8 GB VRAM + 16–32 GB RAM (RTX 4060 Baseline) — 4B–8B Q4, 8K–16K ctx</div>
+                    <div className="perf-guide-row-cap">Full RAG (32 GB RAM) · Selective MCP</div>
+                  
+                    <div className="perf-guide-row-scale">Minimal (≤ 4 GB / CPU)</div>
+                    <div className="perf-guide-row-mac">Constrained / CPU fallback — 1.5B–3B, 2K ctx</div>
+                    <div className="perf-guide-row-pc">≤ 4 GB VRAM or CPU-only — 1.5B–3B, 2K–4K ctx</div>
+                    <div className="perf-guide-row-cap">Repos OFF · MCP OFF (auto-gated)</div>
+                  </div>
                 </div>
-                <div className="perf-guide-table">
-                  <div className="perf-guide-header">Profile</div>
-                  <div className="perf-guide-header">Recommended Specs</div>
-                  <div className="perf-guide-header">Performance Expectation</div>
-                  <div className="perf-guide-header">Enabled Capabilities</div>
+              </details>
 
-                  <div className="perf-guide-cell perf-guide-profile ultra">Ultra</div>
-                  <div className="perf-guide-cell">VRAM ≥ 16 GB (e.g., RTX 3090 / 4090)</div>
-                  <div className="perf-guide-cell">Fastest quality, very large context (16K organizer baseline)</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Deep reasoning loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile high">High</div>
-                  <div className="perf-guide-cell">VRAM ≥ 12 GB (e.g., RTX 3060 12 GB / 4070 Ti)</div>
-                  <div className="perf-guide-cell">Excellent quality, large context (12K organizer baseline)</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Extended loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile mediumhigh">Medium-High</div>
-                  <div className="perf-guide-cell">VRAM ≈ 8 GB + RAM ≥ 32 GB — Developer Baseline</div>
-                  <div className="perf-guide-cell">Solid 7B performance, 8K organizer baseline</div>
-                  <div className="perf-guide-cell">Full RAG · Multi-MCP · Standard loops</div>
-
-                  <div className="perf-guide-cell perf-guide-profile medium">Medium</div>
-                  <div className="perf-guide-cell">VRAM 6–8 GB + RAM ≥ 16 GB</div>
-                  <div className="perf-guide-cell">Balanced 3B–7B models, 6K organizer baseline</div>
-                  <div className="perf-guide-cell">Basic Repo context · Single-tool MCP</div>
-
-                  <div className="perf-guide-cell perf-guide-profile low">Low</div>
-                  <div className="perf-guide-cell">VRAM ≤ 4 GB or RAM &lt; 16 GB</div>
-                  <div className="perf-guide-cell">Lightweight 1.5–3B models, 3K organizer baseline</div>
-                  <div className="perf-guide-cell">Repos OFF · MCP OFF (auto-gated)</div>
-
-                  <div className="perf-guide-cell perf-guide-profile minimal">Minimal</div>
-                  <div className="perf-guide-cell">CPU only / no dedicated GPU</div>
-                  <div className="perf-guide-cell">Smallest footprint, 2K organizer baseline</div>
-                  <div className="perf-guide-cell">Repos OFF · MCP OFF (auto-gated)</div>
-                </div>
-              </div>
-
-              <div className="llm-settings-actions">
-                <button className="setup-btn" onClick={handleOpenModelfiles}>
-                  Open Modelfiles Folder
-                </button>
-                <button className="setup-btn primary" onClick={handleApplyModelsAndRestart}>
-                  Apply and Restart
-                </button>
-              </div>
             </div>
+            </ErrorBoundary>
           )}
-          {settingsTab === "Server" && (
+          {currentTab?.type === "workspace" && workspaceTab === "Devices" && (
             <>
               <ServerSettings />
             <div className="llm-settings-card runtime-preferences">
@@ -14399,6 +15695,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <div className="settings-container">
           <div className="llm-settings-card">
             <h3>Tools Center</h3>
+            <ToolsCenterPanel />
             <p>
               Built-in tools are fixed guidance for Iris. Custom tools are instruction-only and let you add project-specific rules for how Iris should choose actions.
             </p>
@@ -14541,6 +15838,53 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <div className="llm-settings-card">
             <h3>Agent Stats</h3>
             <ResearchHistory />
+            <h4>Live Telemetry</h4>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8, marginBottom: 12 }}>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Generation (tok/s)</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.lastTokensPerSecond != null ? agentTelemetry.summary.lastTokensPerSecond.toFixed(1) : "—"}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Last call (ms)</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.lastWallClockMs ?? "—"}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Inference calls</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.inferenceCalls ?? 0}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Tool calls</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.toolCalls ?? 0}</strong>
+              </div>
+              <div style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                <div style={{ fontSize: 11, color: isLightMode ? "#5e7488" : "#93a8bf" }}>Sidecar probes</div>
+                <strong style={{ color: "var(--app-text)" }}>{agentTelemetry?.summary?.sidecarProbes ?? 0}</strong>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+              <button className="setup-btn" onClick={async () => {
+                try {
+                  const value = await invoke<any>("get_agent_telemetry");
+                  setAgentTelemetry(value ?? null);
+                  setAgentTelemetryStatus("");
+                } catch (error) {
+                  setAgentTelemetryStatus(`Telemetry load failed: ${String(error)}`);
+                }
+              }}>Refresh Telemetry</button>
+              {agentTelemetryStatus && <span role="status" style={{ fontSize: 12, color: "var(--app-text)" }}>{agentTelemetryStatus}</span>}
+            </div>
+            {!!agentTelemetry?.samples?.length && (
+              <div style={{ marginBottom: 12, maxHeight: 180, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8 }}>
+                {agentTelemetry.samples.slice(-12).reverse().map((sample, index) => (
+                  <div key={`${sample.ts}_${index}`} style={{ display: "flex", gap: 10, fontSize: 12, color: "var(--app-text)", padding: "3px 0", borderBottom: "1px solid var(--app-border)" }}>
+                    <span style={{ minWidth: 150 }}>{sample.stage}</span>
+                    <span>{sample.inference?.tokensPerSecond != null ? `${sample.inference.tokensPerSecond.toFixed(1)} tok/s` : sample.toolLatencyMs != null ? `${sample.toolLatencyMs} ms` : sample.sidecarLatencyMs != null ? `${sample.sidecarLatencyMs} ms` : "—"}</span>
+                    <span>{sample.inference?.promptEvalCount != null ? `prefill ${sample.inference.promptEvalCount}` : sample.inference?.evalCount != null ? `gen ${sample.inference.evalCount}` : "pending"}</span>
+                    <span>{sample.ok ? "ok" : "failed"}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <h4>Observed Tool Outcomes</h4>
             <div className="skill-outcomes">
               <div className="skill-outcome-row"><strong>Tool</strong><span>Success</span><span>Failed</span><span>Verified</span></div>
@@ -14637,19 +15981,28 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           const progress = agentProgressByTab[activeTab];
           const running = isGenerating && respondingTab === activeTab;
           const resumable = !!progress && !running && progress.status !== "completed";
-          const status = running ? activeInlinePermission ? "Awaiting approval" : "Working" : resumable ? "Paused: progress saved" : "Ready";
+          const status = running ? activeInlinePermission ? "Awaiting approval" : "Working" : resumable ? "Paused: progress saved" : (respondingTab !== null && respondingTab !== activeTab && isGenerating) ? `Busy in ${tabs.find(t => t.id === respondingTab)?.title || "another tab"}` : "Ready";
           const elapsed = Math.max(0, Math.floor((runtimeNow - (agentStartedAtByTab[activeTab] || runtimeNow)) / 1000));
           const task = autonomousTasks.find((item) => autonomousRuntimeById[item.id]?.linkedTabId === activeTab);
           const activity = (workLogByTab[activeTab] || []).slice(-8);
+          // Sprint 4C-3: Live step visibility — show the current thinking step or latest activity entry prominently.
+          const liveStep = running ? (thinkingStep || activity[activity.length - 1]?.text || "Starting turn...") : null;
+          const showActivity = running || activity.length > 0;
           return <div className="agent-status-area">
           <div className={`agent-progress-strip${resumable ? " paused" : ""}`}>
-            <Activity size={15} aria-hidden="true" />
+            <Activity size={15} aria-hidden="true" className={running ? "agent-progress-pulse" : ""} />
             <span className="agent-progress-status" role="status" aria-live="polite">{status}</span>
-            <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{running ? agentStatusByTab[activeTab] || "Preparing" : progress?.currentStep || progress?.model || "Local agent"}</span>
+            {running && liveStep && <span className="agent-progress-step" title={liveStep}>{liveStep}</span>}
+            {!running && <span className="agent-progress-step" title={agentStatusByTab[activeTab]}>{(modelConfig.inferenceProvider?.kind === "openai_compatible" ? (modelConfig.inferenceProvider?.selected_model || "").trim() : "") || (directBindings?.organizerModel || "").trim() || (modelConfig.organizerModel || "").trim() || progress?.currentStep || progress?.model || "Local agent"}</span>}
             {running && <span className="agent-progress-count">{elapsed}s</span>}
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
             <span className="agent-network-state">{networkEnabled && (!task || task.networkAllowed) ? "Network on" : "Offline"}</span>
+            <AutoApprovePopover
+              state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories }}
+              onChange={updateAutoApproveState}
+              onOpenSettings={() => { openSettingsTab("Permissions"); }}
+            />
             {progress && <>
             <button type="button" className="icon-button" title="Open saved task notes" aria-label="Open saved task notes" onClick={async () => {
               try {
@@ -14664,7 +16017,29 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {running ? (
               <button type="button" className="agent-task-control" title="Pause and save progress" aria-label="Pause and save progress" onClick={() => {
                 if (task) void toggleAutonomousPause(task.id);
-                else void invoke("cancel_agent_turn", { tabId: activeTab }).catch((error) => showRuntimeToast(String(error)));
+                else {
+                  // Sprint 4C-3: Unbreakable Stop — always call cancel_agent_turn, and if it
+                  // returns false or throws, force-reset frontend state so the UI never hangs.
+                  invoke<boolean>("cancel_agent_turn", { tabId: activeTab })
+                    .then((cancelled) => {
+                      if (!cancelled) {
+                        setRustEngineStatus("Agent had no active run; resetting UI.");
+                        setIsGenerating(false);
+                        setRespondingTab(null);
+                        setIrisStatus("idle");
+                        setThinkingStep("");
+                        activeRustRequestRef.current = null;
+                      }
+                    })
+                    .catch((error) => {
+                      setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
+                      setIsGenerating(false);
+                      setRespondingTab(null);
+                      setIrisStatus("idle");
+                      setThinkingStep("");
+                      activeRustRequestRef.current = null;
+                    });
+                }
               }}><Pause size={18} /> Pause</button>
             ) : progress.status !== "completed" ? (
               <button type="button" className="agent-task-control resume" title="Resume saved task" aria-label="Resume saved task" disabled={isGenerating} onClick={() => {
@@ -14674,9 +16049,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             ) : null}
             </>}
           </div>
-          {!!activity.length && (() => {
+          {showActivity && (() => {
             const durations = workLogDurations(activity);
-            return <details className="agent-activity"><summary>Reasoning log</summary><ol>{activity.map((entry, index) => {
+            const stepCount = activity.length;
+            const summaryText = running ? `Reasoning log (${stepCount > 0 ? `${stepCount} step${stepCount === 1 ? "" : "s"}` : "starting..."})` : "Reasoning log";
+            return <details className="agent-activity"><summary>{summaryText}</summary><ol>{activity.map((entry, index) => {
               const current = running && index === activity.length - 1;
               const took = current ? `${formatStepDuration(Math.max(0, runtimeNow - entry.ts))}…` : formatStepDuration(durations[index]);
               return <li key={`${entry.ts}_${index}`}>{entry.text}{took && <span className="agent-step-duration" title={current ? "Time on this step so far" : "Time this step took"}>{took}</span>}</li>;
@@ -14782,7 +16159,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <div key={img.id} className="image-attachment-card">
                   <img src={img.dataUrl} alt={img.name} className="image-attachment-preview" />
                   <div className="image-attachment-meta">{img.name}</div>
-                  <button type="button" className="image-attachment-remove" onClick={() => removePendingImage(img.id)}>×</button>
+                  <button type="button" className="image-attachment-remove" title="Remove attachment" aria-label={`Remove attachment ${img.name}`} onClick={() => removePendingImage(img.id)}>×</button>
                 </div>
               ))}
 

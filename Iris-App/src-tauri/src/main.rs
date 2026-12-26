@@ -3,17 +3,65 @@
 
 use crate::commands::ensure_model;
 mod agent_runtime;
+mod agent_guards;
+mod model_catalog;
+mod ollama_tools;
+mod openai_provider;
 mod dataweb;
 mod platform_macos;
 mod commands;
+mod ollama_discovery;
+mod sidecars;
+mod qdrant_memory;
+mod qdrant_codebase;
+mod trudge_runner;
+mod irisweb_graph;
+mod self_edit_sandbox;
+mod local_command;
+mod runtime_manager;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
+
+/// Set the macOS Dock icon at runtime so `tauri dev` (bare binary, no .app bundle)
+/// shows the Iris flame icon instead of the generic placeholder. Fail-soft: any
+/// error is swallowed so the app always launches. Only compiled on macOS.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    // Padded, Apple-style squircle flame icon (transparent 1024x1024 canvas).
+    static DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+    let result = (|| -> Result<(), String> {
+        // SAFETY: AppKit calls on the main thread during setup; NSApplication
+        // and NSImage are process-wide singletons here.
+        unsafe {
+            let mtm = objc2::MainThreadMarker::new().ok_or("not on main thread")?;
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let data = objc2_foundation::NSData::dataWithBytes_length(
+                DOCK_ICON_PNG.as_ptr().cast(),
+                DOCK_ICON_PNG.len(),
+            );
+            let image = objc2_app_kit::NSImage::initWithData(
+                objc2::AnyThread::alloc(),
+                &data,
+            )
+            .ok_or_else(|| "NSImage init failed".to_string())?;
+            app.setApplicationIconImage(Some(&image));
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("[iris] dock icon not set: {err}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|_app| {
             ensure_ollama_running_once();
+            set_dock_icon();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -90,6 +138,9 @@ fn main() {
             commands::read_project_dataweb,
             commands::write_project_dataweb,
             commands::open_project_dataweb,
+            commands::read_repo_dataweb,
+            commands::write_repo_dataweb,
+            commands::open_repo_dataweb,
             commands::read_universal_dataweb,
             commands::write_universal_dataweb,
             commands::open_universal_dataweb,
@@ -106,6 +157,7 @@ fn main() {
                     commands::save_model_config,
                     commands::create_custom_modelfile,
                     commands::delete_custom_modelfile,
+                    commands::get_modelfiles_dir_path,
                     commands::list_windows,
                     commands::launch_desktop_item,
                     commands::focus_window_by_title,
@@ -132,6 +184,9 @@ fn main() {
                     commands::record_research_feedback,
                     commands::clear_research_learning,
                     commands::get_agent_proficiency,
+                    commands::get_agent_telemetry,
+                    commands::get_tool_catalog,
+                    commands::ping_tool,
                     commands::controller_server::get_controller_status,
                     commands::controller_server::start_controller_server,
                     commands::controller_server::stop_controller_server,
@@ -139,6 +194,49 @@ fn main() {
                     commands::controller_server::controller_frontend_ready,
                     commands::controller_server::rotate_controller_token,
                     commands::controller_server::rotate_controller_pin,
+                    ollama_discovery::list_ollama_models,
+                    ollama_discovery::pull_ollama_model,
+                    ollama_discovery::restart_ollama_server,
+                    commands::get_profile_blueprint,
+                    commands::get_recommended_model_params,
+                    model_catalog::get_model_catalog,
+                    model_catalog::get_runtime_aware_recommendations,
+                    sidecars::get_sidecar_config,
+                    sidecars::save_sidecar_config,
+                    sidecars::get_zoo_sidecar_preset,
+                    sidecars::probe_sidecar_health,
+                    qdrant_memory::get_dataweb_qdrant_status,
+                    qdrant_memory::sync_local_datawebs_to_qdrant,
+                    qdrant_codebase::index_repo_codebase,
+                    qdrant_codebase::clear_repo_codebase_index,
+                    qdrant_codebase::get_codebase_index_status,
+                    trudge_runner::trudge_get_active_run,
+                    trudge_runner::trudge_classify_prompt,
+                    trudge_runner::trudge_resume_run,
+                    trudge_runner::trudge_cancel_run,
+                    trudge_runner::trudge_list_adaptation_notes,
+                    trudge_runner::trudge_clear_adaptation_note,
+                    irisweb_graph::irisweb_get_stats,
+                    irisweb_graph::irisweb_list_nodes,
+                    irisweb_graph::irisweb_upsert_node,
+                    irisweb_graph::irisweb_apply_correction,
+                    irisweb_graph::irisweb_export_snapshot,
+                    irisweb_graph::irisweb_import_snapshot,
+                    irisweb_graph::irisweb_rebuild_qdrant_index,
+                    irisweb_graph::irisweb_hybrid_query,
+                    self_edit_sandbox::self_edit_create_worktree,
+                    self_edit_sandbox::self_edit_inspect_diff,
+                    self_edit_sandbox::self_edit_run_gates,
+                    self_edit_sandbox::self_edit_cleanup_worktree,
+                    runtime_manager::scan_installed_runtimes,
+                    runtime_manager::install_runtime,
+                    runtime_manager::uninstall_runtime,
+                    runtime_manager::start_runtime,
+                    runtime_manager::stop_runtime,
+                    runtime_manager::download_catalog_model,
+                    runtime_manager::get_hardware_recommendations,
+                    commands::probe_openai_provider_health,
+                    commands::discover_openai_provider_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

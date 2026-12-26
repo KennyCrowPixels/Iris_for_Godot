@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { RuntimesManagerPanel } from "./RuntimesManagerPanel";
 
 type SetupPhase =
   | "checking"
@@ -218,8 +219,15 @@ export default function OllamaSetupModal({ onComplete }: Props) {
     return (
       <div className="setup-overlay">
         <div className="setup-modal">
-          <h2>Ollama Not Installed</h2>
-          <p>Ollama is not installed on this device. Do you wish to download and install it?</p>
+          <h2>Optional Components</h2>
+          <p>
+            Ollama is not installed on this device. Based on your hardware, we recommend
+            installing these optional components for the best Iris experience.
+          </p>
+          <RuntimesManagerPanel
+            mode="onboarding"
+            onComplete={() => onComplete("missing-ollama")}
+          />
           <div className="setup-buttons">
             <button className="setup-btn primary" onClick={handleInstallOllama}>
               Yes, Download &amp; Install

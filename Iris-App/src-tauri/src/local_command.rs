@@ -1,0 +1,406 @@
+//! Step 1.3: Scoped local terminal tool (`run_command`).
+//!
+//! Gives Iris a safe, cross-platform shell runner that can only execute inside the
+//! active project's `manipulation_root_path`, a linked enabled repository root, or an
+//! active `git_worktree_sandbox` worktree path. Hard destructive commands are always
+//! rejected (even under Autopilot); safe read/verify prefixes can auto-approve.
+
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Default child-process timeout.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+/// Maximum configurable timeout.
+pub const MAX_TIMEOUT_SECS: u64 = 300;
+/// Hard cap on combined stdout/stderr characters returned to the model.
+pub const MAX_OUTPUT_CHARS: usize = 6_000;
+/// Lines kept from the head of oversized output.
+const HEAD_LINES: usize = 25;
+/// Lines kept from the tail of oversized output.
+const TAIL_LINES: usize = 45;
+
+/// Default safe read/verify prefixes that may run without an interactive prompt.
+/// User-editable via `SetupFlags.terminal_auto_approve_prefixes`.
+pub fn default_auto_approve_prefixes() -> Vec<String> {
+    [
+        "cargo check",
+        "cargo test",
+        "npm run check",
+        "node --test",
+        "git status",
+        "git diff",
+        "git log",
+        "ls",
+        "pwd",
+        "which",
+    ]
+    .iter()
+    .map(|prefix| prefix.to_string())
+    .collect()
+}
+
+/// Result of one scoped command run, serialized back to the model.
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResult {
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub cwd: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Why a command was rejected before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    /// Matches the hard destructive blocklist (never runnable, even in Autopilot).
+    Blocked(String),
+}
+
+/// Hard destructive blocklist patterns (lowercased substring match). Always rejected.
+fn blocked_patterns() -> Vec<&'static str> {
+    vec![
+        "rm -rf /",
+        "rm -rf ~",
+        "sudo ",
+        "mkfs",
+        "dd if=",
+        "shutdown",
+        "reboot",
+        "format ",
+        "git push --force",
+        "git push -f",
+    ]
+}
+
+/// Normalize a command for safety inspection: collapse whitespace runs to single
+/// spaces and lowercase, so `rm  -rf  /` still matches the blocklist.
+fn normalize(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// True when the command matches a hard destructive blocklist pattern.
+pub fn is_blocked(command: &str) -> bool {
+    let normalized = normalize(command);
+    blocked_patterns().iter().any(|pattern| normalized.contains(pattern))
+}
+
+/// True when the command chains into another command (`;`, `&&`, `|`, backtick, `$(`).
+/// Chaining is allowed only when EVERY chained segment starts with an allowlisted prefix.
+fn has_chaining(command: &str) -> bool {
+    command.contains(';')
+        || command.contains("&&")
+        || command.contains('|')
+        || command.contains('`')
+        || command.contains("$(")
+}
+
+/// Split a command into chained segments on `;`, `&&`, `|`.
+fn split_segments(command: &str) -> Vec<String> {
+    command
+        .split([';', '\n'])
+        .flat_map(|part| part.split("&&"))
+        .flat_map(|part| part.split('|'))
+        .map(|segment| segment.trim().to_string())
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// True when a single (un-chained) command starts with one of the allowlisted prefixes.
+fn matches_allowlist(command: &str, prefixes: &[String]) -> bool {
+    let normalized = normalize(command);
+    prefixes.iter().any(|prefix| {
+        let prefix = normalize(prefix);
+        if prefix.is_empty() { return false; }
+        normalized == prefix || normalized.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+/// Classify a command for the permission flow.
+///
+/// - `Err(Rejection::Blocked(_))` for hard destructive patterns.
+/// - `Ok(true)` when the command (and every chained segment) is allowlisted and can
+///   run without a prompt.
+/// - `Ok(false)` when the command is safe but needs interactive approval.
+pub fn classify_command(command: &str, prefixes: &[String]) -> Result<bool, Rejection> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() { return Err(Rejection::Blocked("empty command".into())); }
+    if is_blocked(trimmed) {
+        return Err(Rejection::Blocked(format!("'{trimmed}' matches a destructive command blocklist and can never run")));
+    }
+    if has_chaining(trimmed) {
+        // Chained commands auto-approve only when every segment is allowlisted.
+        let segments = split_segments(trimmed);
+        if !segments.is_empty() && segments.iter().all(|segment| matches_allowlist(segment, prefixes)) {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(matches_allowlist(trimmed, prefixes))
+}
+
+/// Resolve the scoped working directory for a run.
+///
+/// `requested` (optional) must be an existing directory inside one of the allowed
+/// roots; otherwise the first allowed root is used. Path traversal outside every
+/// allowed root is rejected.
+pub fn resolve_cwd(requested: Option<&str>, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    if allowed_roots.is_empty() {
+        return Err("No scoped project root is available; attach a project folder or linked repository first.".into());
+    }
+    let canonical_root = |path: &PathBuf| -> Option<PathBuf> {
+        std::fs::canonicalize(path).ok()
+    };
+    match requested.map(str::trim).filter(|value| !value.is_empty()) {
+        None => allowed_roots.iter().find_map(canonical_root)
+            .ok_or_else(|| "The scoped project root does not exist on disk.".to_string()),
+        Some(requested) => {
+            let candidate = Path::new(requested);
+            let candidate_canonical = std::fs::canonicalize(candidate)
+                .map_err(|_| format!("cwd '{requested}' does not exist or cannot be resolved"))?;
+            if !candidate_canonical.is_dir() {
+                return Err(format!("cwd '{requested}' is not a directory"));
+            }
+            let inside = allowed_roots.iter().filter_map(canonical_root).any(|root| candidate_canonical.starts_with(&root));
+            if !inside {
+                return Err(format!("cwd '{requested}' is outside the active project, linked repository, or worktree sandbox root"));
+            }
+            Ok(candidate_canonical)
+        }
+    }
+}
+
+/// Cap combined output cleanly: head 25 lines + tail 45 lines, and at most
+/// MAX_OUTPUT_CHARS characters total. Returns (capped_text, truncated).
+///
+/// Truncation triggers when the text exceeds MAX_OUTPUT_CHARS **or** has more
+/// lines than the head+tail window keeps.
+pub fn cap_output(text: &str) -> (String, bool) {
+    let total_chars = text.chars().count();
+    let lines: Vec<&str> = text.lines().collect();
+    let too_many_lines = lines.len() > HEAD_LINES + TAIL_LINES;
+    if total_chars <= MAX_OUTPUT_CHARS && !too_many_lines { return (text.to_string(), false); }
+    let mut capped = String::new();
+    if too_many_lines {
+        let head: Vec<&str> = lines.iter().take(HEAD_LINES).copied().collect();
+        let tail: Vec<&str> = lines[lines.len() - TAIL_LINES..].iter().copied().collect();
+        let omitted = lines.len() - HEAD_LINES - TAIL_LINES;
+        capped.push_str(&head.join("\n"));
+        capped.push_str(&format!("\n[... {omitted} lines truncated ...]\n"));
+        capped.push_str(&tail.join("\n"));
+    } else {
+        capped = text.to_string();
+    }
+    if capped.chars().count() > MAX_OUTPUT_CHARS {
+        capped = capped.chars().take(MAX_OUTPUT_CHARS).collect();
+    }
+    (capped, true)
+}
+
+/// Build the environment for the child process, prepending Homebrew and Cargo
+/// paths so non-interactive shells find `cargo`, `node`, etc.
+fn build_env() -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    if let Ok(path) = std::env::var("PATH") {
+        let mut entries: Vec<String> = vec!["/opt/homebrew/bin".to_string(), format!("{}/.cargo/bin", std::env::var("HOME").unwrap_or_default())];
+        entries.push(path);
+        env.insert("PATH".to_string(), entries.join(":"));
+    }
+    if let Ok(home) = std::env::var("HOME") { env.insert("HOME".to_string(), home); }
+    if let Ok(lang) = std::env::var("LANG") { env.insert("LANG".to_string(), lang); }
+    env
+}
+
+/// Run a scoped command synchronously (call from a blocking task).
+///
+/// The caller must have already classified the command (blocked/allowlisted) and
+/// resolved+validated the cwd. macOS/Linux run via a login shell; Windows via
+/// PowerShell with no profile.
+pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResult {
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
+    let env = build_env();
+    let mut process = if cfg!(target_os = "windows") {
+        let mut child = Command::new("powershell.exe");
+        child.args(["-NoProfile", "-Command", command]);
+        child
+    } else {
+        let shell = if Path::new("/bin/zsh").exists() { "/bin/zsh" } else { "/bin/sh" };
+        let mut child = Command::new(shell);
+        child.args(["-lc", command]);
+        child
+    };
+    process.current_dir(cwd);
+    process.envs(&env);
+    process.stdout(Stdio::piped());
+    process.stderr(Stdio::piped());
+    process.stdin(Stdio::null());
+
+    let started = Instant::now();
+    let child = match process.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandResult {
+                ok: false,
+                exit_code: None,
+                cwd: cwd.to_string_lossy().to_string(),
+                timed_out: false,
+                truncated: false,
+                stdout: String::new(),
+                stderr: format!("Failed to spawn shell: {err}"),
+            };
+        }
+    };
+    // Enforce the timeout by polling until exit or deadline, then killing cleanly.
+    let mut child = child;
+    let mut timed_out = false;
+    let output = loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break child.wait_with_output(),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                timed_out = true;
+                break child.wait_with_output();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => break Err(err),
+        }
+    };
+    let (stdout_raw, stderr_raw, exit_code) = match output {
+        Ok(output) => (
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+            output.status.code(),
+        ),
+        // wait_with_output only errors on IO failure.
+        Err(err) => (String::new(), format!("Command execution failed: {err}"), None),
+    };
+    let (stdout, head_trunc) = cap_output(&stdout_raw);
+    let (stderr, tail_trunc) = cap_output(&stderr_raw);
+    CommandResult {
+        ok: exit_code == Some(0) && !timed_out,
+        exit_code,
+        cwd: cwd.to_string_lossy().to_string(),
+        timed_out,
+        truncated: head_trunc || tail_trunc,
+        stdout,
+        stderr,
+    }
+}
+
+/// True when the command is safe to auto-approve (allowlisted, not blocked, no
+/// unsafe chaining into non-allowlisted commands).
+pub fn is_auto_approvable(command: &str, prefixes: &[String]) -> bool {
+    classify_command(command, prefixes).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destructive_blocklist_rejects_hard_dangerous_commands() {
+        assert!(is_blocked("rm -rf /"));
+        assert!(is_blocked("sudo rm -rf foo"));
+        assert!(is_blocked("git push --force origin main"));
+        assert!(is_blocked("git push -f origin master"));
+        assert!(is_blocked("mkfs.ext4 /dev/disk2"));
+        assert!(is_blocked("dd if=/dev/zero of=/dev/disk2"));
+        assert!(is_blocked("shutdown -h now"));
+        assert!(is_blocked("reboot"));
+        assert!(is_blocked("format D:"));
+        assert!(is_blocked("rm  -rf  ~")); // whitespace-normalized match
+        // Safe commands are not blocked.
+        assert!(!is_blocked("cargo test"));
+        assert!(!is_blocked("git status"));
+        assert!(!is_blocked("rm -rf build")); // scoped rm is not on the hard blocklist
+    }
+
+    #[test]
+    fn safe_prefix_allowlist_approves_and_rejects_chained_escape() {
+        let prefixes = default_auto_approve_prefixes();
+        assert!(is_auto_approvable("cargo test", &prefixes));
+        assert!(is_auto_approvable("cargo test --release", &prefixes));
+        assert!(is_auto_approvable("git status", &prefixes));
+        // Chained into a non-allowlisted command: NOT auto-approvable.
+        assert!(!is_auto_approvable("cargo test && rm -rf build", &prefixes));
+        // Chained entirely of allowlisted segments: auto-approvable.
+        assert!(is_auto_approvable("git status && git diff", &prefixes));
+        // Un-allowlisted but safe command: needs approval, not blocked.
+        assert_eq!(classify_command("npm run build", &prefixes), Ok(false));
+        // Blocked command is rejected even if it starts with an allowlisted prefix.
+        assert!(matches!(classify_command("cargo test && sudo rm -rf /", &prefixes), Err(Rejection::Blocked(_))));
+    }
+
+    #[test]
+    fn cwd_scoping_rejects_paths_outside_project_root() {
+        let root = std::env::temp_dir().join(format!("iris_local_cmd_root_{}", std::process::id()));
+        let inside = root.join("sub");
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = std::env::temp_dir().join(format!("iris_local_cmd_outside_{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // None -> first allowed root.
+        let resolved = resolve_cwd(None, &[root.clone()]).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&root).unwrap());
+        // Explicit inside path resolves.
+        let resolved = resolve_cwd(Some(inside.to_str().unwrap()), &[root.clone()]).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&inside).unwrap());
+        // Traversal outside the root is rejected.
+        let traversal = root.join("..").join("etc");
+        assert!(resolve_cwd(Some(traversal.to_str().unwrap()), &[root.clone()]).is_err());
+        // A completely outside directory is rejected.
+        assert!(resolve_cwd(Some(outside.to_str().unwrap()), &[root.clone()]).is_err());
+        // No allowed roots at all is rejected.
+        assert!(resolve_cwd(None, &[]).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn output_truncation_caps_oversized_output_cleanly() {
+        let small = "line one\nline two\n";
+        let (capped, truncated) = cap_output(small);
+        assert_eq!(capped, small);
+        assert!(!truncated);
+
+        // 200 short lines: head 25 + tail 45 kept, middle omitted, flagged truncated.
+        let big_text: Vec<String> = (0..200).map(|i| format!("line {i:03}")).collect();
+        let big_joined = big_text.join("\n");
+        let (capped, truncated) = cap_output(&big_joined);
+        assert!(truncated);
+        assert!(capped.chars().count() <= MAX_OUTPUT_CHARS);
+        assert!(capped.contains("lines truncated"));
+        // Head and tail lines are preserved.
+        assert!(capped.starts_with("line 000"));
+        assert!(capped.ends_with("line 199"));
+        // The omitted middle is gone.
+        assert!(!capped.contains("line 100\n"));
+
+        // Oversized single-line output: hard char cap still applies.
+        let huge = "y".repeat(MAX_OUTPUT_CHARS + 500);
+        let (capped, truncated) = cap_output(&huge);
+        assert!(truncated);
+        assert_eq!(capped.chars().count(), MAX_OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn run_command_executes_and_reports_exit_code() {
+        let root = std::env::temp_dir().join(format!("iris_local_cmd_run_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(target_os = "windows")]
+        let result = run_command("Write-Output 'hello'", &root, 30);
+        #[cfg(not(target_os = "windows"))]
+        let result = run_command("echo hello", &root, 30);
+        assert!(result.ok, "stderr: {}", result.stderr);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout.contains("hello"));
+        assert!(!result.timed_out);
+        assert!(!result.truncated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
