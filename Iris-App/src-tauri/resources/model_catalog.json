@@ -40,7 +40,7 @@
       "min_vram_gb": 7.5,
       "min_ram_gb": 24,
       "gpu_arch": "nvidia_ada",
-      "file_size_gb": 11.5,
+      "file_size_gb": 24.7,
       "recommended_ctx": 32768,
       "vision": true,
       "tools": true,

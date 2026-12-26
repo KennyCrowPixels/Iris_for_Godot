@@ -5529,6 +5529,7 @@ mod step_2_1b_tests {
             label: "Ollama".into(),
             base_url: "http://127.0.0.1:11434".into(),
             api_key: None,
+            selected_model: None,
         };
         assert!(!should_use_openai_provider(&config), "Explicit Ollama kind must keep the default /api/chat path");
     }
@@ -5540,6 +5541,7 @@ mod step_2_1b_tests {
             label: "Basalt-Ada".into(),
             base_url: "http://127.0.0.1:8080/v1".into(),
             api_key: None,
+            selected_model: None,
         };
         assert!(should_use_openai_provider(&config), "OpenAiCompatible with a valid base_url must dispatch through stream_openai_chat");
     }
@@ -5551,6 +5553,7 @@ mod step_2_1b_tests {
             label: "Basalt".into(),
             base_url: String::new(),
             api_key: None,
+            selected_model: None,
         };
         assert!(!should_use_openai_provider(&empty), "Empty base_url must fall back to the Ollama path");
         let whitespace = InferenceProviderConfig {
@@ -5558,6 +5561,7 @@ mod step_2_1b_tests {
             label: "Basalt".into(),
             base_url: "   ".into(),
             api_key: None,
+            selected_model: None,
         };
         assert!(!should_use_openai_provider(&whitespace), "Whitespace-only base_url must fall back to the Ollama path");
     }
@@ -5797,6 +5801,7 @@ mod step_2_6_tests {
             label: "Basalt-Ada".to_string(),
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key: None,
+            selected_model: None,
         };
         
         let result = model_resident(&client, "qwen4-stq", 32768, &openai_config).await;
@@ -5814,6 +5819,7 @@ mod step_2_6_tests {
             label: "Basalt-Ada".to_string(),
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             api_key: None,
+            selected_model: None,
         };
         
         // Test with a model that exists in the catalog

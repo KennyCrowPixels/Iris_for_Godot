@@ -45,6 +45,13 @@ type ModelConfig = {
   keepAlive?: string;
   ollamaBaseUrl?: string;
   modelParams?: Record<string, ModelRuntimeParams>;
+  inferenceProvider?: {
+    kind?: "ollama" | "openai_compatible";
+    label?: string;
+    base_url?: string;
+    api_key?: string | null;
+    selected_model?: string;
+  };
 };
 
 type ProfileBlueprint = {
@@ -366,6 +373,11 @@ export function DirectModelPanel({ onBindingsChange }: { onBindingsChange?: (bin
 
       <div style={{ marginBottom: 16 }}>
         <div style={{ marginBottom: 8, fontSize: 12, color: "var(--app-text)", fontWeight: 700 }}>Direct Role Model Bindings</div>
+        {modelConfig?.inferenceProvider?.kind === "openai_compatible" && modelConfig?.inferenceProvider?.selected_model && (
+          <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(122,148,187,0.15)", borderRadius: 6, fontSize: 11, color: "#9fb2c9", lineHeight: 1.45 }}>
+            Active provider: OpenAI-Compatible ({modelConfig.inferenceProvider.selected_model}) — Ollama role bindings below are used only when Ollama is selected.
+          </div>
+        )}
         {renderModelDropdown(
           "Organizer / Primary",
           organizerModel,

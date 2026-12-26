@@ -5,7 +5,8 @@ param(
     [int]$MaxContext = 32768,
     [int]$Port = 8080,
     [ValidateSet("int8", "nvfp4", "fp16")]
-    [string]$KvMode = "int8"
+    [string]$KvMode = "int8",
+    [int]$VramReserveMib = 1400
 )
 
 $ErrorActionPreference = "Stop"
@@ -195,10 +196,16 @@ $configObj = [ordered]@{
             kv = $KvMode
             "ple-io" = "direct"
             vision = "dynamic"
+            temperature = 1.0
+            "top-p" = 0.95
+            "top-k" = 20
+            "min-p" = 0.0
+            "presence-penalty" = 1.0
+            "repetition-penalty" = 1.0
         }
     )
     engine = [ordered]@{
-        "vram-reserve-mib" = 700
+        "vram-reserve-mib" = $VramReserveMib
     }
     server = [ordered]@{
         host = "127.0.0.1"
@@ -215,7 +222,7 @@ try {
     }
     $logOut = Join-Path $basaltDir "basalt-serve.log"
     $logErr = Join-Path $basaltDir "basalt-serve.err.log"
-    $proc = Start-Process -FilePath $basaltBin -ArgumentList @("serve", "--config", $configPath, "--drafter", "mtp") -WorkingDirectory $basaltDir -RedirectStandardOutput $logOut -RedirectStandardError $logErr -PassThru
+    $proc = Start-Process -FilePath $basaltBin -ArgumentList @("serve", "--config", $configPath, "--drafter", "mtp") -WorkingDirectory $basaltDir -RedirectStandardOutput $logOut -RedirectStandardError $logErr -WindowStyle Hidden -PassThru
     Write-Host "Started basalt.exe serve (PID $($proc.Id)) on http://127.0.0.1:$Port" -ForegroundColor Yellow
 } finally {
     Pop-Location

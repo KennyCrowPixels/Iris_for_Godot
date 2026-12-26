@@ -600,3 +600,31 @@ test("every invoke() command used by the frontend is registered in generate_hand
     assert.ok(registered.has(name), `${name} must be registered in generate_handler`);
   }
 });
+
+test("App.tsx persists inferenceProvider to backend via save_model_config", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  
+  // Verify that persistModelConfig includes inferenceProvider in the save call
+  assert.ok(
+    appSource.includes("inferenceProvider: next.inferenceProvider"),
+    "persistModelConfig must include inferenceProvider in save_model_config call"
+  );
+  
+  // Verify that get_model_config hydration includes inferenceProvider
+  assert.ok(
+    appSource.includes("inferenceProvider: cfg?.inferenceProvider ?? cfg?.inference_provider"),
+    "get_model_config hydration must include inferenceProvider field"
+  );
+  
+  // Verify that the Inference Provider card has a Save & Apply Provider button
+  assert.ok(
+    appSource.includes("Save & Apply Provider"),
+    "Inference Provider card must have Save & Apply Provider button"
+  );
+  
+  // Verify that providerSaveStatus state exists
+  assert.ok(
+    appSource.includes("const [providerSaveStatus, setProviderSaveStatus]"),
+    "App.tsx must have providerSaveStatus state for save feedback"
+  );
+});

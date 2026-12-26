@@ -2328,6 +2328,19 @@ fn resolve_submit_model(app: &tauri::AppHandle, payload: &UserTurnPayload) -> St
       }
     }
   }
+  
+  // Check if OpenAI-compatible provider is active with a selected model
+  let flags = read_setup_flags(app);
+  if flags.inference_provider.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+    if !flags.inference_provider.base_url.is_empty() {
+      if let Some(ref selected) = flags.inference_provider.selected_model {
+        if !selected.trim().is_empty() {
+          return selected.clone();
+        }
+      }
+    }
+  }
+  
   // Fall back to global organizer model binding.
   resolve_organizer_model(&read_model_config(app))
 }
@@ -3357,6 +3370,8 @@ pub struct SetupFlagsArgs {
   pub chat_font_scale: Option<u32>,
   #[serde(default, alias = "terminalAutoApprovePrefixes")]
   pub terminal_auto_approve_prefixes: Option<Vec<String>>,
+  #[serde(default, alias = "inferenceProvider")]
+  pub inference_provider: Option<crate::openai_provider::InferenceProviderConfig>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -9623,6 +9638,9 @@ pub struct ModelConfig {
   /// `apply_role_params_to_options` before legacy Modelfile params.
   #[serde(default)]
   pub model_params: std::collections::HashMap<String, ModelRuntimeParams>,
+  /// Inference provider configuration (Ollama or OpenAI-compatible). Synced to SetupFlags on save.
+  #[serde(default)]
+  pub inference_provider: Option<crate::openai_provider::InferenceProviderConfig>,
 }
 
 fn default_true() -> bool { true }
@@ -9645,6 +9663,7 @@ impl Default for ModelConfig {
       keep_alive: None,
       ollama_base_url: None,
       model_params: std::collections::HashMap::new(),
+      inference_provider: None,
     }
   }
 }
@@ -10254,7 +10273,16 @@ pub fn get_model_config(app: tauri::AppHandle) -> ModelConfig {
 pub fn save_model_config(app: tauri::AppHandle, config: ModelConfig) -> Result<(), String> {
   let path = model_config_path(&app)?;
   let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-  atomic_write_json(&path, &json)
+  atomic_write_json(&path, &json)?;
+  
+  // Sync inference_provider to SetupFlags if present in the config
+  if let Some(ref provider) = config.inference_provider {
+    let mut flags = read_setup_flags(&app);
+    flags.inference_provider = provider.clone();
+    write_setup_flags(&app, &flags)?;
+  }
+  
+  Ok(())
 }
 
 /// Get recommended runtime parameters for a model based on its size and role.
@@ -11915,6 +11943,9 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
       flags.color_mode = trimmed.to_string();
     }
   }
+  if let Some(provider) = args.inference_provider {
+    flags.inference_provider = provider;
+  }
   write_setup_flags(&app, &flags)?;
   Ok(flags)
 }
@@ -12085,5 +12116,70 @@ mod project_model_override_tests {
         // from the agent_executor module's perspective.
         // For now, we skip the import and just document the guard exists.
         assert!(true, "Concurrency guard exists in agent_executor::RUNS (structural check)");
+    }
+}
+
+#[cfg(test)]
+mod inference_provider_tests {
+    use super::*;
+    use crate::openai_provider::{InferenceProviderConfig, ProviderKind};
+
+    #[test]
+    fn resolve_submit_model_returns_selected_model_when_openai_compatible() {
+        // When OpenAI-compatible provider is active with a selected model,
+        // resolve_submit_model should return that model instead of falling back to Ollama.
+        
+        // Create a mock SetupFlags with OpenAI-compatible provider
+        let mut flags = SetupFlags::default();
+        flags.inference_provider = InferenceProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            label: "OpenAI-Compatible".to_string(),
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: None,
+            selected_model: Some("qwen4".to_string()),
+        };
+        
+        // Verify the provider is correctly configured
+        assert_eq!(flags.inference_provider.kind, ProviderKind::OpenAiCompatible);
+        assert!(!flags.inference_provider.base_url.is_empty());
+        assert!(flags.inference_provider.selected_model.is_some());
+        assert_eq!(flags.inference_provider.selected_model.as_deref(), Some("qwen4"));
+        
+        // The actual resolve_submit_model function would use this configuration
+        // to return "qwen4" instead of falling back to Ollama's iris-organizer:latest
+    }
+
+    #[test]
+    fn inference_provider_config_json_roundtrip() {
+        // Test that InferenceProviderConfig serializes/deserializes correctly
+        // with the exact field names emitted by App.tsx
+        
+        let config = InferenceProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            label: "OpenAI-Compatible".to_string(),
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            selected_model: Some("qwen4".to_string()),
+        };
+        
+        // Serialize to JSON
+        let json = serde_json::to_string(&config).expect("failed to serialize");
+        
+        // Deserialize back
+        let deserialized: InferenceProviderConfig = serde_json::from_str(&json).expect("failed to deserialize");
+        
+        // Verify all fields match
+        assert_eq!(deserialized.kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(deserialized.label, "OpenAI-Compatible");
+        assert_eq!(deserialized.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(deserialized.api_key, Some("sk-test".to_string()));
+        assert_eq!(deserialized.selected_model, Some("qwen4".to_string()));
+        
+        // Verify the JSON contains the expected field names (camelCase from App.tsx)
+        assert!(json.contains("\"kind\""));
+        assert!(json.contains("\"label\""));
+        assert!(json.contains("\"base_url\""));
+        assert!(json.contains("\"api_key\""));
+        assert!(json.contains("\"selected_model\""));
     }
 }

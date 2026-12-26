@@ -32,6 +32,9 @@ pub struct InferenceProviderConfig {
     /// Optional API key for authenticated endpoints
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Selected model identifier when using OpenAI-compatible provider (e.g., "qwen4")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
 }
 
 impl Default for InferenceProviderConfig {
@@ -41,6 +44,7 @@ impl Default for InferenceProviderConfig {
             label: "Ollama".to_string(),
             base_url: "http://127.0.0.1:11434".to_string(),
             api_key: None,
+            selected_model: None,
         }
     }
 }

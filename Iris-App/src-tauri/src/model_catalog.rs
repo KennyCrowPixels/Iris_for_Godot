@@ -279,6 +279,12 @@ fn probe_nvidia() -> (String, f64) {
 /// Detect which of the known runtimes are installed on this machine.
 /// Ollama: `ollama --version`. Basalt family: executable on PATH.
 pub fn probe_installed_runtimes() -> Vec<String> {
+    probe_installed_runtimes_in(None)
+}
+
+/// Probe for installed runtimes, checking both PATH and managed app_data directories.
+/// When `app_data_dir` is provided, also checks `<app_data_dir>/runtimes/<name>/bin/<binary>`.
+pub fn probe_installed_runtimes_in(app_data_dir: Option<&std::path::Path>) -> Vec<String> {
     let mut installed = Vec::new();
     if runtime_binary_present("ollama") {
         installed.push("ollama".into());
@@ -286,6 +292,19 @@ pub fn probe_installed_runtimes() -> Vec<String> {
     for name in ["basalt-ada", "basalt", "strata"] {
         if runtime_binary_present(name) {
             installed.push(name.to_string());
+            continue;
+        }
+        // Check managed runtime directories
+        if let Some(dir) = app_data_dir {
+            let binary_name = if cfg!(target_os = "windows") {
+                format!("{}.exe", name)
+            } else {
+                name.to_string()
+            };
+            let runtime_path = dir.join("runtimes").join(name).join("bin").join(&binary_name);
+            if runtime_path.exists() {
+                installed.push(name.to_string());
+            }
         }
     }
     installed
@@ -477,7 +496,8 @@ pub fn get_runtime_aware_recommendations(
 ) -> Result<RecommendationReport, String> {
     let catalog = load_catalog(Some(&app))?;
     let hardware = probe_system_hardware();
-    let installed = probe_installed_runtimes();
+    let app_data_dir = app.path().app_data_dir().ok();
+    let installed = probe_installed_runtimes_in(app_data_dir.as_deref());
     Ok(recommend_models_for_system(&catalog, &hardware, &installed))
 }
 
@@ -746,5 +766,40 @@ mod tests {
         let parsed: CatalogModel = serde_json::from_str(snake).expect("snake_case entry must parse");
         assert_eq!(parsed.display_name, "Test Model");
         assert_eq!(parsed.launch_flags, vec!["--flag".to_string()]);
+    }
+
+    #[test]
+    fn probe_installed_runtimes_in_detects_managed_basalt_ada() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        // Create a temporary directory structure mimicking app_data_dir
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let app_data = temp_dir.path();
+        
+        // Create basalt-ada runtime directory with the correct binary name
+        let basalt_ada_bin = app_data.join("runtimes").join("basalt-ada").join("bin");
+        fs::create_dir_all(&basalt_ada_bin).expect("failed to create basalt-ada bin dir");
+
+        // Create the basalt-ada binary (with .exe on Windows)
+        let binary_name = if cfg!(target_os = "windows") {
+            "basalt-ada.exe"
+        } else {
+            "basalt-ada"
+        };
+        let binary_path = basalt_ada_bin.join(binary_name);
+        fs::write(&binary_path, b"#!/bin/sh\necho test").expect("failed to write test binary");
+
+        // Probe with the temp app_data_dir
+        let installed = probe_installed_runtimes_in(Some(app_data));
+
+        // Should detect basalt-ada from the managed directory
+        assert!(
+            installed.contains(&"basalt-ada".to_string()),
+            "probe_installed_runtimes_in must detect managed basalt-ada at runtimes/basalt-ada/bin/, got: {:?}",
+            installed
+        );
+
+        // Clean up is automatic via TempDir drop
     }
 }

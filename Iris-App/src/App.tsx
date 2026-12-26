@@ -3383,6 +3383,7 @@ function App() {
   const [providerHealthStatus, setProviderHealthStatus] = useState<string | null>(null);
   const [providerModelsDiscovering, setProviderModelsDiscovering] = useState(false);
   const [providerModelsStatus, setProviderModelsStatus] = useState<string | null>(null);
+  const [providerSaveStatus, setProviderSaveStatus] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<Array<{ id: string; name?: string }>>([]);
 
   const [interpretV2Enabled, setInterpretV2Enabled] = useState(true);
@@ -5255,6 +5256,7 @@ function App() {
             keepAlive: cfg?.keepAlive ?? cfg?.keep_alive,
             ollamaBaseUrl: cfg?.ollamaBaseUrl ?? cfg?.ollama_base_url,
             modelParams: cfg?.modelParams ?? cfg?.model_params,
+            inferenceProvider: cfg?.inferenceProvider ?? cfg?.inference_provider,
           });
         } catch {}
 
@@ -10483,6 +10485,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           keepAlive: next.keepAlive,
           ollamaBaseUrl: next.ollamaBaseUrl,
           modelParams: next.modelParams ?? {},
+          inferenceProvider: next.inferenceProvider,
         },
       });
       setModelConfigDirty(false);
@@ -15366,6 +15369,36 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         </select>
                       </div>
                     )}
+                    
+                    {/* Save & Apply Provider button */}
+                    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(122,148,187,0.2)" }}>
+                      <button
+                        className="setup-btn primary"
+                        style={{ fontSize: 12, padding: "7px 16px", width: "100%" }}
+                        onClick={async () => {
+                          try {
+                            // Save the inference provider to SetupFlags via save_model_config
+                            await invoke("save_model_config", {
+                              config: {
+                                ...modelConfig,
+                                inferenceProvider: modelConfig.inferenceProvider,
+                              },
+                            });
+                            setProviderSaveStatus("Saved ✓");
+                            setTimeout(() => setProviderSaveStatus(null), 3000);
+                          } catch (err: any) {
+                            setProviderSaveStatus(`✗ ${err?.message || String(err)}`);
+                          }
+                        }}
+                      >
+                        Save & Apply Provider
+                      </button>
+                      {providerSaveStatus && (
+                        <div style={{ marginTop: 6, fontSize: 12, color: providerSaveStatus.startsWith("✓") ? "#7dd87d" : "#ffb2b2" }}>
+                          {providerSaveStatus}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
