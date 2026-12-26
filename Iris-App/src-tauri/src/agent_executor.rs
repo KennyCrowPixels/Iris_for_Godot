@@ -2123,13 +2123,9 @@ pub(super) async fn run(
                     tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("project_connections")|Some("list_project_tools")|Some("call_project_tool")|Some("project_files")|Some("ssh_action")|Some("clone_repository")));
                     research.set_subject(&need.input);
                     research_next=need.lookup.filter(|action|matches!(action,AgentAction::Tool{tool,..} if agent_research::handles(tool)));
-                    // Open-ended web questions get the parallel research pass; a specialized live-data
-                    // tool (weather) stays a single fast lookup.
-                    let specialized = matches!(&research_next, Some(AgentAction::Tool{tool,..}) if tool=="get_current_weather");
-                    if !specialized {
-                        let subject = if need.subject.trim().is_empty() { need.input.clone() } else { need.subject.clone() };
-                        fanout_plan = Some((need.effort.clone(), subject));
-                    }
+                    // Route every web question through universal parallel research (no specialized weather bypass).
+                    let subject = if need.subject.trim().is_empty() { need.input.clone() } else { need.subject.clone() };
+                    fanout_plan = Some((need.effort.clone(), subject));
                     if research_next.is_none() {repair_schema=Some(network_action_schema(&tools));}
                     feedback=format!("This request needs live evidence. Choose the most directly relevant enabled lookup and supply its required arguments. Suggested discovery query: {}. No source has been retrieved yet.",need.input);
                 }
@@ -3776,7 +3772,7 @@ mod tests {
     fn live_evidence_choice_uses_enabled_schemas_not_a_fixed_search_route() {
         let schema=network_action_schema(&build_default_tools());
         let validator=jsonschema::validator_for(&schema).unwrap();
-        assert!(validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{"location":"Durham, NC"}})));
+        assert!(!validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{"location":"Durham, NC"}})));
         assert!(validator.is_valid(&json!({"action":"tool","tool":"universal_web_search","arguments":{"query":"current reviews"}})));
         assert!(!validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{}})));
         assert!(!validator.is_valid(&json!({"action":"tool","tool":"invented_search","arguments":{}})));
@@ -3791,7 +3787,7 @@ mod tests {
         assert!(!validator.is_valid(&json!({"route":"answer","input":"","effort":"trivial"})));
         let lookup_schema=network_action_schema(&build_default_tools());
         let lookup_validator=jsonschema::validator_for(&lookup_schema).unwrap();
-        assert!(lookup_validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{"location":"Durham, NC"}})));
+        assert!(!lookup_validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{"location":"Durham, NC"}})));
         assert!(!lookup_validator.is_valid(&json!({"action":"tool","tool":"get_current_weather","arguments":{"provider":"auto"}})));
         let message=action_pause_message("Arguments for 'read_web_page' failed schema validation: provider was unexpected. Exact schema: {}");
         assert!(message.contains("Resume"));

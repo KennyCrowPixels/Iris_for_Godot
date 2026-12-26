@@ -77,7 +77,7 @@ pub(super) struct ResearchSession {
 }
 
 pub(super) fn handles(tool: &str) -> bool {
-    matches!(tool, "universal_web_search" | "read_web_page" | "get_current_weather")
+    matches!(tool, "universal_web_search" | "read_web_page")
 }
 
 /// Aggregator redirect URLs (e.g. Google News RSS article links) are JavaScript/consent
