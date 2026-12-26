@@ -227,11 +227,15 @@ pub async fn probe_openai_health(
 ///
 /// # Returns
 /// Ok(()) on successful stream completion, or error string.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_openai_chat(
     config: &InferenceProviderConfig,
     model: &str,
     messages: &[Value],
     tools: Option<&[Value]>,
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+    reasoning_effort: Option<&str>,
     mut on_delta: impl FnMut(String) -> Result<(), String>,
     mut on_reasoning: impl FnMut(String) -> Result<(), String>,
     mut on_tool_calls: impl FnMut(Vec<Value>) -> Result<(), String>,
@@ -246,8 +250,8 @@ pub async fn stream_openai_chat(
     // Convert Iris messages to OpenAI format
     let openai_messages = convert_messages_to_openai(messages)?;
     
-    // Convert tools if present
-    let openai_tools = if let Some(tool_schemas) = tools {
+    // Convert tools only when non-empty (omit `tools: []` on direct-answer turns).
+    let openai_tools = if let Some(tool_schemas) = tools.filter(|s| !s.is_empty()) {
         Some(convert_tools_to_openai(tool_schemas)?)
     } else {
         None
@@ -262,9 +266,18 @@ pub async fn stream_openai_chat(
     if let Some(tools) = openai_tools {
         request_body["tools"] = serde_json::Value::Array(tools);
     }
+    if let Some(temp) = temperature {
+        request_body["temperature"] = json!(temp);
+    }
+    if let Some(limit) = max_tokens {
+        request_body["max_tokens"] = json!(limit);
+    }
+    if let Some(effort) = reasoning_effort {
+        request_body["reasoning_effort"] = json!(effort);
+    }
 
     let mut request = client.post(&url).json(&request_body);
-    if let Some(key) = &config.api_key {
+    if let Some(key) = config.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         request = request.bearer_auth(key);
     }
 

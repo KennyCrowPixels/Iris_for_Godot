@@ -414,16 +414,42 @@ async fn model_budget(
     let mut catalog_context: Option<usize> = None;
     
     if is_openai_provider {
-        // Try to load catalog and find matching model's recommended_ctx
-        if let Ok(catalog) = crate::model_catalog::load_catalog(None) {
-            if let Some(catalog_model) = catalog.models.iter().find(|m| m.id == model || m.display_name == model) {
-                catalog_context = Some(catalog_model.recommended_ctx as usize);
+        // 1. Ask the OpenAI-compatible server's /models endpoint for this alias's real context window.
+        let base = provider_config.base_url.trim_end_matches('/');
+        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() {
+            let mut req = client.get(format!("{base}/models"));
+            if let Some(key) = provider_config.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            if let Ok(resp) = req.send().await {
+                if let Ok(json) = resp.json::<Value>().await {
+                    let list = json.get("data").or_else(|| json.get("models")).and_then(Value::as_array);
+                    if let Some(items) = list {
+                        if let Some(entry) = items.iter().find(|item| item.get("id").and_then(Value::as_str) == Some(model)) {
+                            let ctx = entry.get("context_length")
+                                .or_else(|| entry.pointer("/meta/n_ctx"))
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize);
+                            if let Some(n) = ctx.filter(|&n| n >= 2048) {
+                                catalog_context = Some(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Fall back to catalog recommended_ctx when server didn't report a context window.
+        if catalog_context.is_none() {
+            if let Ok(catalog) = crate::model_catalog::load_catalog(None) {
+                if let Some(catalog_model) = catalog.models.iter().find(|m| m.id == model || m.display_name == model) {
+                    catalog_context = Some(catalog_model.recommended_ctx as usize);
+                }
             }
         }
     }
     
-    // Try Ollama /api/show (skip for OpenAI-compatible providers if they don't support it)
-    if !is_openai_provider || catalog_context.is_none() {
+    // Try Ollama /api/show only for Ollama providers.
+    if !is_openai_provider {
         if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
             if let Ok(response) = client.post(format!("{OLLAMA_BASE}/api/show")).json(&serde_json::json!({"model": model})).send().await {
                 if let Ok(info) = response.json::<Value>().await {
@@ -775,7 +801,7 @@ fn apply_role_params_to_options(app: &tauri::AppHandle, role: &str, resolved_mod
     }
     
     // 2) No saved override: use role- and size-aware recommended defaults
-    let profile = detect_hardware_profile().map(|p| p.detected_profile).unwrap_or_else(|_| "Medium".to_string());
+    let profile = detect_hardware_profile_sync().map(|p| p.detected_profile).unwrap_or_else(|_| "Medium".to_string());
     let profile_enum = crate::commands::ModelProfile::parse(&profile);
     let recommended = crate::commands::recommended_params_for_bound_model(resolved_model, role, profile_enum);
     
@@ -950,6 +976,14 @@ pub(super) struct ChatOnceResult {
 /// Returns true when:
 /// - kind == ProviderKind::OpenAiCompatible
 /// - base_url is non-empty (after trimming whitespace)
+fn tool_result_msg(tool: &str, call_id: Option<&str>, content: String) -> Value {
+    let mut msg = json!({"role": "tool", "tool_name": tool, "content": content});
+    if let Some(id) = call_id.filter(|s| !s.trim().is_empty()) {
+        msg["tool_call_id"] = json!(id);
+    }
+    msg
+}
+
 pub(super) fn should_use_openai_provider(config: &crate::openai_provider::InferenceProviderConfig) -> bool {
     matches!(config.kind, crate::openai_provider::ProviderKind::OpenAiCompatible)
         && !config.base_url.trim().is_empty()
@@ -971,11 +1005,24 @@ async fn chat_once(
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         
+        let reasoning_effort = if schema.is_some() || think == Some(false) {
+            Some("none")
+        } else {
+            None
+        };
+        let max_tokens = if reasoning_effort == Some("none") || budget.output_tokens >= 2048 {
+            Some(budget.output_tokens)
+        } else {
+            None
+        };
         crate::openai_provider::stream_openai_chat(
             provider_config,
             model,
             &messages,
             tools_payload.as_deref(),
+            Some(temperature),
+            max_tokens,
+            reasoning_effort,
             |delta| {
                 content.push_str(&delta);
                 on_delta(&delta);
@@ -2528,14 +2575,14 @@ pub(super) async fn run(
                         GuardVerdict::WarnAndRedirect(hint) => {
                             record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
                             // Append tool result with error message.
-                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard warning: {hint}")));
                             feedback = hint;
                             continue;
                         }
                         GuardVerdict::TripBreaker(reason) => {
                             task.status = TaskStatus::Blocked;
                             task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
-                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
                             break;
                         }
                     }
@@ -2579,7 +2626,7 @@ pub(super) async fn run(
                         None
                     };
                     if let Some(err) = native_dispatch_error {
-                        native_messages.push(json!({"role": "tool", "tool_name": tool, "content": err}));
+                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), err));
                         feedback = err;
                         continue;
                     }
@@ -2617,7 +2664,7 @@ pub(super) async fn run(
                                     let next_start = end + 1;
                                     let next_end = (end + 300).min(end + 300);
                                     let notice = format!("Partial read: showing lines 1-{} of {}. One bounded follow-up range read is allowed (start_line {next_start}, end_line {next_end}); after that, report what you have.", end, tool_result.value.get("totalLines").and_then(Value::as_u64).unwrap_or(0));
-                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("{}\n{notice}", excerpt(&tool_result.value.to_string(), 6000))}));
+                                    native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("{}\n{notice}", excerpt(&tool_result.value.to_string(), 6000))));
                                     feedback = notice;
                                     continue;
                                 }
@@ -2634,14 +2681,14 @@ pub(super) async fn run(
                             if tool_result.ok && is_mutation { loop_guard.reset_stagnation(); }
                             if let Some(GuardVerdict::WarnAndRedirect(hint)) = guard_verdict {
                                 record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
-                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard warning: {hint}")));
                                 feedback = hint;
                                 continue;
                             }
                             if let Some(GuardVerdict::TripBreaker(reason)) = guard_verdict {
                                 task.status = TaskStatus::Blocked;
                                 task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
-                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
                                 break;
                             }
                             let evidence = task.observe(&dispatch_tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
@@ -2654,7 +2701,7 @@ pub(super) async fn run(
                             
                             // Append tool result to native_messages (bounded to 6,000 chars).
                             let result_text = excerpt(&tool_result.value.to_string(), 6000);
-                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": result_text}));
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), result_text));
                         }
                         Err(err) => {
                             // Sprint 4C-5: a dispatch error on a mutation is a failed
@@ -2664,14 +2711,14 @@ pub(super) async fn run(
                                 let verdict = loop_guard.record_mutation_outcome(target_path.as_deref(), false, false);
                                 if let Some(GuardVerdict::WarnAndRedirect(hint)) = verdict {
                                     record_reasoning(window,event_name,&mut task,&format!("Loop guard warning: {hint}"));
-                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard warning: {hint}")}));
+                                    native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard warning: {hint}")));
                                     feedback = hint;
                                     continue;
                                 }
                                 if let Some(GuardVerdict::TripBreaker(reason)) = verdict {
                                     task.status = TaskStatus::Blocked;
                                     task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
-                                    native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Loop guard tripped: {reason}")}));
+                                    native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
                                     break;
                                 }
                             }
@@ -2698,18 +2745,18 @@ pub(super) async fn run(
                                 && dispatch_args.get("path").and_then(Value::as_str).is_some();
                             if is_path_read_failure && !discovery_done {
                                 let preflight_msg = format!("Read of '{}' failed. Do NOT retry the identical read blindly: first run ONE lightweight discovery check (project_connections, or project_files with action \"list\" or \"search\") to confirm the real path, then retry at most once with a corrected path.", dispatch_args.get("path").and_then(Value::as_str).unwrap_or("?"));
-                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {bounded_err}\n{preflight_msg}")}));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Error: {bounded_err}\n{preflight_msg}")));
                                 feedback = preflight_msg;
                                 continue;
                             }
                             if *fail_count >= 2 {
                                 let pivot_msg = format!("Tool '{tool}' with these arguments has failed twice. Inspect the parameters or pivot to an alternative tool/approach. Do NOT retry the identical call.");
-                                native_messages.push(json!({"role": "tool", "tool_name": tool, "content": pivot_msg}));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), pivot_msg));
                                 feedback = pivot_msg;
                                 continue;
                             }
                             // Append tool error to native_messages.
-                            native_messages.push(json!({"role": "tool", "tool_name": tool, "content": format!("Error: {bounded_err}")}));
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Error: {bounded_err}")));
                             feedback = format!("Tool '{tool}' returned an error: {bounded_err}");
                         }
                     }
@@ -5891,6 +5938,41 @@ All deliverables complete. Standing by."#;
         
         // Explicit recall request - SHOULD expose
         assert!(should_expose_agent_notes_tool(false, "Recall what we did in the previous session"));
+    }
+}
+
+#[cfg(test)]
+mod stage_b2_tests {
+    use super::*;
+
+    #[test]
+    fn tool_result_msg_includes_tool_call_id_only_when_present() {
+        let with_id = tool_result_msg("project_files", Some("call_abc"), "ok".into());
+        assert_eq!(with_id["tool_call_id"], "call_abc");
+        assert_eq!(with_id["tool_name"], "project_files");
+        let without_id = tool_result_msg("project_files", None, "ok".into());
+        assert!(without_id.get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn action_messages_preserve_hello_user_message_with_4k_budget() {
+        let budget = ModelBudget::for_capacity(32, 7.0, 4096);
+        let request = OllamaChatRequest {
+            model: "qwen4".into(),
+            messages: vec![
+                OllamaMessage { role: "system".into(), content: "You are Iris.".into(), images: None, tool_calls: None, tool_name: None },
+                OllamaMessage { role: "user".into(), content: "hello".into(), images: None, tool_calls: None, tool_name: None },
+            ],
+            stream: true,
+            keep_alive: None,
+            options: None,
+            format: None,
+            tools: None,
+        };
+        let task = AgentTask::new("t1".into(), 1, None, "hello".into(), "qwen4".into());
+        let built = action_messages_with_autopilot(&request, &task, None, &budget, &[], "Answer directly.", "", false);
+        assert!(built[0]["content"].as_str().unwrap_or("").contains("You are Iris"));
+        assert!(built.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains("hello")));
     }
 }
 

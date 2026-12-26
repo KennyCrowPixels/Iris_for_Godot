@@ -160,7 +160,6 @@ html, body {
 .logo {
   height: 6em;
   padding: 1.5em;
-  will-change: filter;
   transition: 0.75s;
 }
 
@@ -1925,9 +1924,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   gap: 8px;
   padding: 0 18px;
   color: var(--app-text);
-  background: var(--app-glass);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background: var(--app-panel-bg);
   box-shadow: 0 1px 0 rgba(255,255,255,0.025);
 }
 .workspace-brand { display: flex; align-items: center; gap: 9px; margin-right: 20px; font-size: 16px; font-weight: 750; min-width: 0; }

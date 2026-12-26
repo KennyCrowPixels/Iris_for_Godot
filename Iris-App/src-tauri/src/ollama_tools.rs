@@ -36,6 +36,8 @@ pub fn build_ollama_tools_payload(tools: &[Value]) -> Vec<Value> {
 /// A parsed tool call from an Ollama `/api/chat` response message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedOllamaToolCall {
+    /// Optional provider tool call ID (present on OpenAI-compatible servers like Basalt-Ada).
+    pub id: Option<String>,
     /// The tool name (e.g. `"project_files"`).
     pub name: String,
     /// The arguments as a JSON value. Handles both object-typed `function.arguments` (Ollama
@@ -58,13 +60,14 @@ pub fn parse_ollama_tool_calls(message: &Value) -> Vec<ParsedOllamaToolCall> {
         .iter()
         .filter_map(|call| {
             let function = call.get("function")?;
+            let id = call.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(String::from);
             let name = function.get("name")?.as_str()?.to_string();
             let arguments = match function.get("arguments") {
                 Some(Value::Object(_)) => function["arguments"].clone(),
                 Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
                 _ => json!({}),
             };
-            Some(ParsedOllamaToolCall { name, arguments })
+            Some(ParsedOllamaToolCall { id, name, arguments })
         })
         .collect()
 }

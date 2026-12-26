@@ -296,10 +296,14 @@ pub fn probe_installed_runtimes_in(app_data_dir: Option<&std::path::Path>) -> Ve
         }
         // Check managed runtime directories
         if let Some(dir) = app_data_dir {
+            let stem = match name {
+                "basalt-ada" | "basalt" => "basalt",
+                other => other,
+            };
             let binary_name = if cfg!(target_os = "windows") {
-                format!("{}.exe", name)
+                format!("{stem}.exe")
             } else {
-                name.to_string()
+                stem.to_string()
             };
             let runtime_path = dir.join("runtimes").join(name).join("bin").join(&binary_name);
             if runtime_path.exists() {
@@ -491,14 +495,18 @@ pub fn get_model_catalog(app: tauri::AppHandle) -> Result<ModelCatalog, String> 
 
 /// Rank catalog models for this machine + installed runtimes.
 #[tauri::command]
-pub fn get_runtime_aware_recommendations(
+pub async fn get_runtime_aware_recommendations(
     app: tauri::AppHandle,
 ) -> Result<RecommendationReport, String> {
-    let catalog = load_catalog(Some(&app))?;
-    let hardware = probe_system_hardware();
-    let app_data_dir = app.path().app_data_dir().ok();
-    let installed = probe_installed_runtimes_in(app_data_dir.as_deref());
-    Ok(recommend_models_for_system(&catalog, &hardware, &installed))
+    tokio::task::spawn_blocking(move || {
+        let catalog = load_catalog(Some(&app))?;
+        let hardware = probe_system_hardware();
+        let app_data_dir = app.path().app_data_dir().ok();
+        let installed = probe_installed_runtimes_in(app_data_dir.as_deref());
+        Ok(recommend_models_for_system(&catalog, &hardware, &installed))
+    })
+    .await
+    .map_err(|e| format!("Recommendation task failed: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -783,9 +791,9 @@ mod tests {
 
         // Create the basalt-ada binary (with .exe on Windows)
         let binary_name = if cfg!(target_os = "windows") {
-            "basalt-ada.exe"
+            "basalt.exe"
         } else {
-            "basalt-ada"
+            "basalt"
         };
         let binary_path = basalt_ada_bin.join(binary_name);
         fs::write(&binary_path, b"#!/bin/sh\necho test").expect("failed to write test binary");

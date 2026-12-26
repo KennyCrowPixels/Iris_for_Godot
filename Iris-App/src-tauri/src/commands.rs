@@ -2361,7 +2361,7 @@ struct BackgroundQueueGate {
 }
 
 fn evaluate_background_queue_gate() -> BackgroundQueueGate {
-  let hw = match detect_hardware_profile() {
+  let hw = match detect_hardware_profile_sync() {
     Ok(h) => h,
     Err(_) => {
       return BackgroundQueueGate {
@@ -7379,9 +7379,13 @@ pub fn update_tab_memory(app: tauri::AppHandle, args: UpdateTabMemoryArgs) -> Re
 }
 
 #[tauri::command]
-pub fn create_tab_memory(app: tauri::AppHandle, tab_id: u32) -> Result<(), String> {
-  let mem = TabMemory { tab_id, is_closed: false, last_updated: now_ts(), ..Default::default() };
-  save_tab(&app, &mem)
+pub async fn create_tab_memory(app: tauri::AppHandle, tab_id: u32) -> Result<(), String> {
+  tokio::task::spawn_blocking(move || {
+    let mem = TabMemory { tab_id, is_closed: false, last_updated: now_ts(), ..Default::default() };
+    save_tab(&app, &mem)
+  })
+  .await
+  .map_err(|e| format!("Tab memory task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -9266,7 +9270,13 @@ pub(crate) fn detect_apple_silicon_profile(ram_gb: f64) -> &'static str {
 }
 
 #[tauri::command]
-pub fn detect_hardware_profile() -> Result<HardwareProfile, String> {
+pub async fn detect_hardware_profile() -> Result<HardwareProfile, String> {
+  tokio::task::spawn_blocking(detect_hardware_profile_sync)
+    .await
+    .map_err(|e| format!("Hardware probe task failed: {e}"))?
+}
+
+pub(super) fn detect_hardware_profile_sync() -> Result<HardwareProfile, String> {
   let mut sys = System::new_all();
   sys.refresh_all();
 

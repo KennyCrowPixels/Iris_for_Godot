@@ -80,8 +80,9 @@ impl ModelBudget {
         // Step 1.3b: raise the output clamp so reasoning models (where thinking +
         // response share num_predict) do not hit premature "response length limit"
         // pauses on long outputs. 8192 on >= 48 GiB, 4096 on >= 24 GiB.
-        let output_tokens = if context_tokens <= 2048 { 512 } else if constrained { 1024 }
+        let raw_output = if context_tokens <= 2048 { 512 } else if constrained { 1024 }
             else if memory_gib >= 48 { 8192 } else if memory_gib >= 24 { 4096 } else { 2048 };
+        let output_tokens = raw_output.min((context_tokens / 2).max(512));
         Self {
             context_tokens,
             output_tokens,
@@ -499,6 +500,16 @@ pub fn excerpt(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_tokens_never_starve_input_budget_on_small_context_fallback() {
+        let budget = ModelBudget::for_capacity(32, 7.0, 4096);
+        assert!(budget.output_tokens <= 2048, "got output_tokens={}", budget.output_tokens);
+        assert!(budget.input_char_budget() >= 3000, "got input_char_budget={}", budget.input_char_budget());
+        let high_ram = ModelBudget::for_capacity(64, 7.0, 4096);
+        assert!(high_ram.output_tokens <= 2048, "got output_tokens={}", high_ram.output_tokens);
+        assert!(high_ram.input_char_budget() >= 3000, "got input_char_budget={}", high_ram.input_char_budget());
+    }
 
     #[test]
     fn checklist_can_be_checked_added_edited_and_dropped() {
