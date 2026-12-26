@@ -628,3 +628,80 @@ test("App.tsx persists inferenceProvider to backend via save_model_config", asyn
     "App.tsx must have providerSaveStatus state for save feedback"
   );
 });
+
+test("imageResize clamps landscape images to 1568px longest side", async () => {
+  const { computeResizeDimensions, VISION_MAX_DIMENSION } = await loadTypescript("../src/lib/imageResize.ts");
+  assert.equal(VISION_MAX_DIMENSION, 1568);
+  const dims = computeResizeDimensions(4000, 2000);
+  assert.equal(dims.width, 1568);
+  assert.equal(dims.height, 784);
+  assert.ok(dims.resized);
+});
+
+test("imageResize clamps portrait images to 1568px longest side", async () => {
+  const { computeResizeDimensions } = await loadTypescript("../src/lib/imageResize.ts");
+  const dims = computeResizeDimensions(1200, 3000);
+  assert.equal(dims.height, 1568);
+  assert.equal(dims.width, Math.round(1200 * (1568 / 3000)));
+  assert.ok(dims.resized);
+});
+
+test("imageResize does not upscale images smaller than 1568px", async () => {
+  const { computeResizeDimensions } = await loadTypescript("../src/lib/imageResize.ts");
+  const dims = computeResizeDimensions(800, 600);
+  assert.equal(dims.width, 800);
+  assert.equal(dims.height, 600);
+  assert.ok(!dims.resized);
+});
+
+test("imageResize handles exactly-1568px images without resizing", async () => {
+  const { computeResizeDimensions } = await loadTypescript("../src/lib/imageResize.ts");
+  const dims = computeResizeDimensions(1568, 1024);
+  assert.equal(dims.width, 1568);
+  assert.equal(dims.height, 1024);
+  assert.ok(!dims.resized);
+});
+
+test("dismissResumeBanner removes only the dismissed tab from visible set", async () => {
+  const { dismissResumeBanner } = await loadTypescript("../src/lib/imageResize.ts");
+  const visible = [1, 2, 3, 4];
+  const result = dismissResumeBanner(visible, 2);
+  assert.deepEqual(result, [1, 3, 4]);
+  assert.ok(!result.includes(2));
+});
+
+test("dismissResumeBanner returns empty array when all tabs dismissed", async () => {
+  const { dismissResumeBanner } = await loadTypescript("../src/lib/imageResize.ts");
+  const visible = [5, 6];
+  let result = dismissResumeBanner(visible, 5);
+  result = dismissResumeBanner(result, 6);
+  assert.deepEqual(result, []);
+});
+
+test("App.tsx wires imageResize into vision pipeline before base64", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(
+    appSource.includes('import { computeResizeDimensions, resizeImageDataUrl, VISION_MAX_DIMENSION } from "./lib/imageResize"'),
+    "App.tsx must import imageResize helpers"
+  );
+  assert.ok(
+    appSource.includes("resizeImageDataUrl(url, VISION_MAX_DIMENSION)"),
+    "App.tsx must call resizeImageDataUrl with VISION_MAX_DIMENSION cap"
+  );
+});
+
+test("App.tsx has Resume banner dismiss button with X icon", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(
+    appSource.includes('className="icon-button resume-dismiss"'),
+    "App.tsx must have resume-dismiss button class"
+  );
+  assert.ok(
+    appSource.includes("setDismissedResumeTabs"),
+    "App.tsx must track dismissed resume tabs in state"
+  );
+  assert.ok(
+    appSource.includes("!dismissedResumeTabs.includes(activeTab)"),
+    "resumable check must respect dismissedResumeTabs"
+  );
+});

@@ -14,6 +14,7 @@ import { advanceTaskClock, intervalMilliseconds, nextRecurringRun, parseTaskOutc
 import { VoiceRecognizer, speak, cancelSpeech, isSpeechRecognitionSupported, isSpeechSynthesisSupported } from "./lib/voice";
 import { WhisperRecorder, WHISPER_SAMPLE_RATE, isMicCaptureSupported } from "./lib/whisperRecorder";
 import { normalizeChatFontScale } from "./lib/chatFontScale";
+import { computeResizeDimensions, resizeImageDataUrl, VISION_MAX_DIMENSION } from "./lib/imageResize";
 import {
   mergeProjectDescriptionDrafts,
   mergeProjectManipulationRootDrafts,
@@ -3274,6 +3275,8 @@ function App() {
   const [coderReady, setCoderReady] = useState<boolean | null>(null);
   const [input, setInput] = useState("");
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  // Step 4.0a-2: tabs whose paused-task Resume banner has been dismissed via ×.
+  const [dismissedResumeTabs, setDismissedResumeTabs] = useState<number[]>([]);
   const [chatDragActive, setChatDragActive] = useState(false);
   // Voice Mode: mic dictation (STT) and spoken replies (TTS) via built-in browser APIs.
   const [micListening, setMicListening] = useState(false);
@@ -6487,7 +6490,9 @@ function App() {
       }
 
       const inputText = input.trim();
-      const images = pendingImages.map((img) => img.dataUrl);
+      // Step 4.0a-2: cap vision payloads at 1568px longest side before base64
+      // encoding so 8 GB VRAM GPUs (RTX 4060) never see an OOM spike.
+      let images = pendingImages.map((img) => img.dataUrl);
       if (!inputText && images.length === 0) return;
 
       const requestTabId = activeTab;
@@ -6497,6 +6502,12 @@ function App() {
       setInput("");
       queueMicrotask(() => { if (inputRef.current) inputRef.current.style.height = "auto"; });
       setPendingImages([]);
+      // Downscale any oversized attachments before they hit the vision pipeline.
+      try {
+        images = await Promise.all(images.map((url) => resizeImageDataUrl(url, VISION_MAX_DIMENSION)));
+      } catch (resizeErr) {
+        console.warn("Client-side image resize failed; sending originals", resizeErr);
+      }
       await sendRustTurn(requestTabId, inputText, images, tabProjectMap[requestTabId] ?? null);
       return;
     }
@@ -6552,8 +6563,12 @@ function App() {
           gpuAvailable = true; // Assume GPU available on error, safer default
         }
         
+        // Step 4.0a-2: hard-cap at 1568px first (VRAM safety), then profile-based downscale.
+        const cappedUrls = await Promise.all(
+          allImageDataUrls.map(url => resizeImageDataUrl(url, VISION_MAX_DIMENSION))
+        );
         const resizedUrls = await Promise.all(
-          allImageDataUrls.map(url => resizeImageForVision(url, llmProfile, gpuAvailable))
+          cappedUrls.map(url => resizeImageForVision(url, llmProfile, gpuAvailable))
         );
         allImageDataUrls = resizedUrls;
       } catch (err) {
@@ -15980,7 +15995,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         {(() => {
           const progress = agentProgressByTab[activeTab];
           const running = isGenerating && respondingTab === activeTab;
-          const resumable = !!progress && !running && progress.status !== "completed";
+          const resumable = !!progress && !running && progress.status !== "completed" && !dismissedResumeTabs.includes(activeTab);
           const status = running ? activeInlinePermission ? "Awaiting approval" : "Working" : resumable ? "Paused: progress saved" : (respondingTab !== null && respondingTab !== activeTab && isGenerating) ? `Busy in ${tabs.find(t => t.id === respondingTab)?.title || "another tab"}` : "Ready";
           const elapsed = Math.max(0, Math.floor((runtimeNow - (agentStartedAtByTab[activeTab] || runtimeNow)) / 1000));
           const task = autonomousTasks.find((item) => autonomousRuntimeById[item.id]?.linkedTabId === activeTab);
@@ -16042,10 +16057,15 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 }
               }}><Pause size={18} /> Pause</button>
             ) : progress.status !== "completed" ? (
+              <>
               <button type="button" className="agent-task-control resume" title="Resume saved task" aria-label="Resume saved task" disabled={isGenerating} onClick={() => {
                 if (task) void toggleAutonomousPause(task.id);
                 else void sendRustTurn(activeTab, "Continue the saved task from its notes; inspect uncertain state before retrying.", [], tabProjectMap[activeTab] ?? null, networkEnabledRef.current, true);
               }}><Play size={18} /> Resume</button>
+              <button type="button" className="icon-button resume-dismiss" title="Dismiss paused-task prompt" aria-label="Dismiss paused-task prompt" onClick={() => {
+                setDismissedResumeTabs((prev) => prev.includes(activeTab) ? prev : [...prev, activeTab]);
+              }}><X size={14} /></button>
+              </>
             ) : null}
             </>}
           </div>
