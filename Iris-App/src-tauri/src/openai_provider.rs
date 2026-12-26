@@ -270,6 +270,16 @@ pub async fn stream_openai_chat(
     if let Some(temp) = temperature {
         request_body["temperature"] = json!(temp);
     }
+    // Step 4.1b: Tool-call sampling hygiene — presence_penalty is clamped to 0.0 whenever a
+    // tools payload is active (non-zero values make models abandon or mangle native tool_calls).
+    // On prose turns (no tools) the caller's default is preserved by simply not setting it here;
+    // if the caller ever passes one through, clamp it deterministically for tool turns.
+    if request_body.get("tools").is_some() {
+        if let Some(penalty) = request_body.get("presence_penalty").and_then(Value::as_f64) {
+            let _ = penalty; // user default acknowledged; overwritten below for tool turns
+        }
+        request_body["presence_penalty"] = json!(0.0);
+    }
     if let Some(limit) = max_tokens {
         request_body["max_tokens"] = json!(limit);
     }

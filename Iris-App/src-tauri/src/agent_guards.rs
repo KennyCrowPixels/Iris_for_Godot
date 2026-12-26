@@ -2,8 +2,8 @@
 //! Pure state machine with zero LLM calls: inspects normalized tool-call records and decides
 //! whether to allow, warn-and-redirect, or trip a breaker.
 
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 
 /// Sprint 4C-5: Classify whether a tool call mutates state, based ONLY on the tool name
 /// and its arguments. Pure function with zero app/Godot-specific logic.
@@ -102,6 +102,327 @@ impl ToolCallRecord {
     }
 }
 
+// ============================================================================
+// Step 4.1a: Canonicalized 4D Loop Guard
+// ============================================================================
+
+/// Stable class of a tool call for 4D fingerprinting. Tools that share a class are
+/// considered "same tool class" for Jaccard similarity and zero-progress escalation.
+// Step 4.1a: these APIs are consumed by the executor wiring in 4.1b.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolClass {
+    /// `project_files` read/list/search-style actions.
+    ProjectRead,
+    /// `project_files` write/replace/apply_diff/delete/move/mkdir/create actions.
+    ProjectWrite,
+    /// `call_project_tool` with `effect == "read"`.
+    McpRead,
+    /// `call_project_tool` with any other (mutating) effect.
+    McpWrite,
+    /// `git_worktree_sandbox` create/cleanup.
+    SandboxMutate,
+    /// `git_worktree_sandbox` inspect_diff/run_gates and similar verify actions.
+    SandboxVerify,
+    /// Always-mutating tools: `ssh_action`, `desktop_action`, `clone_repository`.
+    RemoteAction,
+    /// Everything else (web search, telemetry, chat-only helpers, ...).
+    Other,
+}
+
+impl ToolClass {
+    /// Classify a tool call into its stable class from tool name + arguments.
+    pub fn classify(tool: &str, args: &Value) -> Self {
+        match tool {
+            "project_files" => match args.get("action").and_then(Value::as_str) {
+                Some("write" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create") => {
+                    ToolClass::ProjectWrite
+                }
+                _ => ToolClass::ProjectRead,
+            },
+            "call_project_tool" => match args.get("effect").and_then(Value::as_str) {
+                Some("read") => ToolClass::McpRead,
+                _ => ToolClass::McpWrite,
+            },
+            "git_worktree_sandbox" => match args.get("action").and_then(Value::as_str) {
+                Some("create" | "cleanup") => ToolClass::SandboxMutate,
+                _ => ToolClass::SandboxVerify,
+            },
+            "ssh_action" | "desktop_action" | "clone_repository" => ToolClass::RemoteAction,
+            _ => ToolClass::Other,
+        }
+    }
+}
+
+/// Step 4.1a: Canonicalize tool arguments into a stable, loop-detection-friendly form.
+///
+/// Strips noise that makes two *semantically identical* calls look different:
+/// - all whitespace (runs collapsed to single spaces, trimmed),
+/// - trailing `echo` markers/counters such as `END7`, `END8`, `[END 12]`,
+/// - small numeric slice limits: `-n 15`/`-n 12` and `cut -c1-50`/`cut -c1-45`
+///   are normalized to `-n <N>` / `cut -c1-<N>` (the limit is loop noise, not intent),
+/// - JSON argument key order (object keys are sorted recursively).
+///
+/// Pure function: identical canonical output => the calls are treated as repeats.
+#[allow(dead_code)]
+pub fn canonicalize_tool_args(tool: &str, args: &Value) -> String {
+    let _ = tool; // Tool name is not part of the argument payload; kept for API symmetry.
+    let raw = match args {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    canonicalize_text(&raw)
+}
+
+/// Canonicalize an arbitrary text blob (command strings, observations, error messages).
+#[allow(dead_code)]
+pub fn canonicalize_text(input: &str) -> String {
+    // 1. Collapse whitespace runs to a single space and trim.
+    let mut collapsed = String::with_capacity(input.len());
+    let mut in_space = false;
+    for c in input.chars() {
+        if c.is_whitespace() {
+            in_space = true;
+        } else {
+            if in_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            in_space = false;
+            collapsed.push(c);
+        }
+    }
+
+    // 2. Strip trailing echo markers/counters (END7, END8, [END 12], ...), repeatedly.
+    let mut text = collapsed;
+    loop {
+        let trimmed = text.trim_end();
+        let candidate = strip_trailing_end_marker(trimmed);
+        if candidate.len() == trimmed.len() {
+            break;
+        }
+        text = candidate.to_string();
+    }
+
+    // 3. Normalize small numeric slice limits: `-n 15` -> `-n <N>`, `cut -c1-50` -> `cut -c1-<N>`.
+    normalize_slice_limits(text.trim_end())
+}
+
+/// Strip a single trailing `END<digits>` / `[END <digits>]` marker if present.
+fn strip_trailing_end_marker(text: &str) -> String {
+    // Tolerate an optional closing bracket after the marker, e.g. "[END 12]".
+    if text.ends_with(']') {
+        if let Some(bracket_open) = text.rfind('[') {
+            let inner = &text[bracket_open + 1..text.len() - 1];
+            let upper = inner.to_uppercase();
+            if let Some(rest) = upper.strip_prefix("END") {
+                let rest = rest.trim_start();
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return text[..bracket_open].trim_end().to_string();
+                }
+            }
+        }
+    }
+    // Plain trailing "END<digits>" (case-insensitive, optional spaces before digits).
+    let upper = text.to_uppercase();
+    if let Some(idx) = upper.rfind("END") {
+        let orig_rest = &text[idx + 3..];
+        let trimmed_rest = orig_rest.trim();
+        if !trimmed_rest.is_empty() && trimmed_rest.chars().all(|c| c.is_ascii_digit()) {
+            return text[..idx].trim_end().to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Replace small numeric slice limits with `<N>` placeholders.
+fn normalize_slice_limits(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        // `-n <digits>` (also tolerates `-n<digits>`)
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == 'n' {
+            let mut j = i + 2;
+            if j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            let num_start = j;
+            let mut num_end = num_start;
+            while num_end < chars.len() && chars[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start && num_end - num_start <= 4 {
+                out.push_str("-n <N>");
+                i = num_end;
+                continue;
+            }
+        }
+        // `cut -c1-<digits>` (also tolerates spaces: `cut -c 1-<digits>`)
+        if i + 2 < chars.len() && chars[i] == 'c' && chars[i + 1] == 'u' && chars[i + 2] == 't' {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == 'c' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] == ' ' {
+                    k += 1;
+                }
+                // Expect "1-<digits>" (start is always 1 for char slices).
+                if k + 1 < chars.len() && chars[k] == '1' && chars[k + 1] == '-' {
+                    let mut d = k + 2;
+                    let num_end = d;
+                    while d < chars.len() && chars[d].is_ascii_digit() {
+                        d += 1;
+                    }
+                    if d > num_end && d - num_end <= 4 {
+                        out.push_str("cut -c1-<N>");
+                        i = d;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    // 4. Sort JSON object keys when the (canonicalized) text is a JSON object,
+    // so semantically identical arguments with different key order collide.
+    let trimmed = out.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&out) {
+            let sorted = sort_json_keys(parsed);
+            return serde_json::to_string(&sorted).unwrap_or(out);
+        }
+    }
+
+    out
+}
+
+/// Recursively sort object keys so identical JSON with different key order
+/// canonicalizes to the same string.
+fn sort_json_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: Map<String, Value> = Map::new();
+            let mut keys: Vec<String> = map.keys().cloned().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(v) = map.get(&k) {
+                    sorted.insert(k, sort_json_keys(v.clone()));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_json_keys).collect()),
+        other => other,
+    }
+}
+
+/// Step 4.1a: Token-set Jaccard similarity between two canonicalized strings.
+/// `jaccard_similarity("cat dog", "cat bird") == 0.5`.
+#[allow(dead_code)]
+pub fn jaccard_similarity(a: &str, b: &str) -> f64 {
+    let set_a: HashSet<&str> = a.split_whitespace().collect();
+    let set_b: HashSet<&str> = b.split_whitespace().collect();
+    if set_a.is_empty() && set_b.is_empty() {
+        return 1.0;
+    }
+    let intersection = set_a.intersection(&set_b).count();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        0.0
+    } else {
+        intersection as f64 / union as f64
+    }
+}
+
+/// Step 4.1a: 4D state-delta fingerprint of a tool call:
+/// `(action_class, target_resource, normalized_obs_or_error_hash, state_delta)`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StateDeltaFingerprint {
+    pub action_class: ToolClass,
+    pub target_resource: String,
+    pub obs_or_error_hash: String,
+    pub state_delta: String,
+}
+
+#[allow(dead_code)]
+impl StateDeltaFingerprint {
+    /// Build a fingerprint from raw parts; each part is canonicalized/hashed.
+    pub fn new(
+        action_class: ToolClass,
+        target_resource: &str,
+        obs_or_error: &str,
+        state_delta: &str,
+    ) -> Self {
+        Self {
+            action_class,
+            target_resource: canonicalize_text(target_resource),
+            obs_or_error_hash: format!("{:016x}", stable_hash(&canonicalize_text(obs_or_error))),
+            state_delta: canonicalize_text(state_delta),
+        }
+    }
+
+    /// Compact single-line rendering used in warnings and dead-end ledgers.
+    pub fn to_key(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}",
+            self.action_class, self.target_resource, self.obs_or_error_hash, self.state_delta
+        )
+    }
+}
+
+/// FNV-1a 64-bit hash (deterministic across runs; used only for fingerprint keys).
+#[allow(dead_code)]
+fn stable_hash(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Lightweight signal exposed to the executor when the zero-progress escalation fires.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StuckSignal {
+    /// How many consecutive zero-progress repeats were observed (3 or 5 at fire time).
+    pub repeat_count: usize,
+    /// Human-readable reason for the signal (`pattern_banned` or `strategy_reset`).
+    pub reason: String,
+    /// Canonical patterns that have been banned for this stuck episode.
+    pub banned_patterns: Vec<String>,
+}
+
+/// Internal state for the zero-progress (4D) escalation ladder.
+#[derive(Clone, Debug, Default)]
+struct ZeroProgressState {
+    /// Recent canonical fingerprints of calls (bounded window), format "<tool>|<canonical>".
+    recent: Vec<String>,
+    /// Consecutive zero-progress repeats of a near-identical same-class call.
+    repeat_count: usize,
+    /// Canonical patterns banned for the current stuck episode.
+    banned_patterns: Vec<String>,
+}
+
+impl ZeroProgressState {
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.repeat_count = 0;
+        self.banned_patterns.clear();
+    }
+}
+
+/// Thresholds for the zero-progress escalation ladder.
+const JACCARD_THRESHOLD: f64 = 0.85;
+const RECENT_WINDOW: usize = 12;
+const WARN_AT_REPEATS: usize = 3;
+const RESET_AT_REPEATS: usize = 5;
+
 /// Internal state for the consecutive identical-call breaker.
 #[derive(Clone, Debug, Default)]
 struct ConsecutiveState {
@@ -139,6 +460,8 @@ pub struct AgentLoopGuard {
     consecutive: ConsecutiveState,
     cycle: CycleState,
     stagnation: StagnationState,
+    /// Step 4.1a: zero-progress (4D) escalation state.
+    zero_progress: ZeroProgressState,
 }
 
 impl AgentLoopGuard {
@@ -191,6 +514,126 @@ impl AgentLoopGuard {
     /// Call this after a distinct successful mutating edit on a new signature.
     pub fn reset_stagnation(&mut self) {
         self.stagnation.path_counts.clear();
+        // Step 4.1a: a real state change also clears the zero-progress episode.
+        self.zero_progress.reset();
+    }
+
+    /// Step 4.1a: Evaluate a call through the canonicalized 4D zero-progress ladder.
+    ///
+    /// Detects *near-identical* repeats that survive exact-signature checks: same tool class
+    /// with Jaccard token similarity >= 0.85 (or an identical canonical pattern).
+    /// Escalation on consecutive zero-progress repeats:
+    /// - 3 repeats: `WarnAndRedirect` + the pattern is banned,
+    /// - 5 repeats: `TripBreaker` requesting a Strategy-Reset.
+    ///
+    /// Returns `Some((verdict, signal))` when the ladder fires, `None` otherwise.
+    /// Call exactly once per tool invocation, after [`evaluate`].
+    #[allow(dead_code)]
+    pub fn evaluate_4d(
+        &mut self,
+        tool: &str,
+        args: &Value,
+        target_resource: Option<&str>,
+        observation_or_error: Option<&str>,
+        state_delta: Option<&str>,
+    ) -> Option<(GuardVerdict, StuckSignal)> {
+        let _ = (target_resource, observation_or_error, state_delta);
+        let canonical = canonicalize_tool_args(tool, args);
+        let action_class = ToolClass::classify(tool, args);
+
+        // First observation of an episode: seed the window and count it as repeat #1.
+        if self.zero_progress.recent.is_empty() {
+            self.push_zero_progress_entry(action_class, &canonical);
+            self.zero_progress.repeat_count = 1;
+            return None;
+        }
+
+        // A genuinely different call (progress made) clears the stuck episode.
+        if !self.is_zero_progress_repeat(action_class, &canonical) {
+            self.zero_progress.reset();
+            return None;
+        }
+
+        self.zero_progress.repeat_count += 1;
+        let count = self.zero_progress.repeat_count;
+
+        // Ban the repeating pattern from the warn threshold onward.
+        if count >= WARN_AT_REPEATS && !self.zero_progress.banned_patterns.iter().any(|p| p == &canonical) {
+            self.zero_progress.banned_patterns.push(canonical.clone());
+        }
+
+        let verdict = if count >= RESET_AT_REPEATS {
+            GuardVerdict::TripBreaker(format!(
+                "Zero-progress loop detected: {} consecutive near-identical {} calls with no state change. \
+                 Strategy-Reset required: stop retrying this approach, re-plan from the dead-end ledger, and try a different strategy.",
+                count, tool
+            ))
+        } else if count >= WARN_AT_REPEATS {
+            GuardVerdict::WarnAndRedirect(format!(
+                "You are repeating a near-identical {} call ({} zero-progress repeats). \
+                 This pattern has been banned: do NOT retry it. Change the approach or target.",
+                tool, count
+            ))
+        } else {
+            return None;
+        };
+
+        let signal = StuckSignal {
+            repeat_count: count,
+            reason: if count >= RESET_AT_REPEATS {
+                "strategy_reset".to_string()
+            } else {
+                "pattern_banned".to_string()
+            },
+            banned_patterns: self.zero_progress.banned_patterns.clone(),
+        };
+        Some((verdict, signal))
+    }
+
+    /// Step 4.1a: Check whether a canonicalized call is a zero-progress repeat of a recent
+    /// same-class call: identical canonical pattern OR Jaccard token similarity >= 0.85
+    /// within the same tool class.
+    fn is_zero_progress_repeat(&self, action_class: ToolClass, canonical: &str) -> bool {
+        let class_key = format!("{:?}", action_class);
+        for entry in &self.zero_progress.recent {
+            // Entry format: "<class_key>|<canonical>".
+            let Some((entry_class, entry_canonical)) = entry.split_once('|') else {
+                continue;
+            };
+            if entry_class != class_key {
+                continue;
+            }
+            if entry_canonical == canonical {
+                return true;
+            }
+            if jaccard_similarity(entry_canonical, canonical) >= JACCARD_THRESHOLD {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Step 4.1a: Push a class-scoped canonical entry into the bounded zero-progress window.
+    fn push_zero_progress_entry(&mut self, action_class: ToolClass, canonical: &str) {
+        let entry = format!("{:?}|{}", action_class, canonical);
+        self.zero_progress.recent.push(entry);
+        if self.zero_progress.recent.len() > RECENT_WINDOW {
+            let excess = self.zero_progress.recent.len() - RECENT_WINDOW;
+            self.zero_progress.recent.drain(0..excess);
+        }
+    }
+
+    /// Step 4.1a: Current banned patterns (empty when not stuck). Exposed for the
+    /// executor's dead-end ledger and resume packets.
+    #[allow(dead_code)]
+    pub fn banned_patterns(&self) -> &[String] {
+        &self.zero_progress.banned_patterns
+    }
+
+    /// Step 4.1a: Current consecutive zero-progress repeat count.
+    #[allow(dead_code)]
+    pub fn zero_progress_count(&self) -> usize {
+        self.zero_progress.repeat_count
     }
 
     /// Sprint 4C-5: Record the outcome of an EXECUTED mutation after the fact.
@@ -402,6 +845,10 @@ impl AgentLoopGuard {
                 self.stagnation.path_counts.remove(path);
             }
         }
+
+        // Step 4.1a: feed the zero-progress window so near-identical repeats escalate.
+        let action_class = ToolClass::classify(&record.tool, &Value::Null);
+        self.push_zero_progress_entry(action_class, &record.args_fingerprint);
     }
 }
 
@@ -621,5 +1068,151 @@ mod tests {
             Some(GuardVerdict::WarnAndRedirect(_)) => {}
             _ => panic!("Expected WarnAndRedirect on 2nd no-op mutation"),
         }
+    }
+
+    // ==========================================================================
+    // Step 4.1a: Canonicalization tests
+    // ==========================================================================
+
+    #[test]
+    fn test_canonicalize_strips_trailing_echo_markers() {
+        let a = canonicalize_text("cargo test agent_guards 2>&1 | tail -n 15 END7");
+        let b = canonicalize_text("cargo test agent_guards 2>&1 | tail -n 15 END8");
+        assert_eq!(a, b);
+        // Bracketed marker variant also stripped.
+        let c = canonicalize_text("cargo build [END 12]");
+        let d = canonicalize_text("cargo build");
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn test_canonicalize_normalizes_slice_limits() {
+        let a = canonicalize_text("head -n 15 file.rs | cut -c1-50");
+        let b = canonicalize_text("head -n 12 file.rs | cut -c1-45");
+        assert_eq!(a, b);
+        assert!(a.contains("-n <N>"));
+        assert!(a.contains("cut -c1-<N>"));
+    }
+
+    #[test]
+    fn test_canonicalize_strips_whitespace_and_sorts_json_keys() {
+        let a = canonicalize_tool_args(
+            "project_files",
+            &json!({"action": "read", "path": "foo.rs"}),
+        );
+        let b = canonicalize_tool_args(
+            "project_files",
+            &json!({"path": "foo.rs", "action": "read"}),
+        );
+        assert_eq!(a, b);
+        // Whitespace-only differences collapse.
+        assert_eq!(canonicalize_text("  a   b\t c \n"), "a b c");
+    }
+
+    #[test]
+    fn test_jaccard_similarity_basics() {
+        // |{cat,dog} ∩ {cat,bird}| / |{cat,dog} ∪ {cat,bird}| = 1/3
+        assert!((jaccard_similarity("cat dog", "cat bird") - (1.0 / 3.0)).abs() < 1e-9);
+        assert!((jaccard_similarity("a b c", "a b c") - 1.0).abs() < 1e-9);
+        assert!((jaccard_similarity("a b", "a b c") - (2.0 / 3.0)).abs() < 1e-9);
+        assert_eq!(jaccard_similarity("", ""), 1.0);
+    }
+
+    #[test]
+    fn test_state_delta_fingerprint_key_is_stable() {
+        let f1 = StateDeltaFingerprint::new(ToolClass::ProjectWrite, "foo.rs", "error: E0308 mismatched types", "delta:v1");
+        let f2 = StateDeltaFingerprint::new(ToolClass::ProjectWrite, " foo.rs ", "  error: E0308   mismatched types ", "delta:v1");
+        assert_eq!(f1.to_key(), f2.to_key());
+        let f3 = StateDeltaFingerprint::new(ToolClass::ProjectWrite, "foo.rs", "error: different", "delta:v1");
+        assert_ne!(f1.to_key(), f3.to_key());
+    }
+
+    // ==========================================================================
+    // Step 4.1a: 4D zero-progress escalation tests (3 warn / 5 reset)
+    // ==========================================================================
+
+    /// Feed the same near-identical call through evaluate_4d repeatedly and
+    /// collect verdicts. The ladder must stay silent below 3, warn+banning at 3,
+    /// and trip (Strategy-Reset) at 5.
+    #[test]
+    fn test_4d_escalation_warn_at_3_reset_at_5() {
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"action": "read", "path": "foo.rs"});
+
+        // Repeat 1: seeds the episode window, no verdict yet.
+        assert!(guard.evaluate_4d("project_files", &args, Some("foo.rs"), None, None).is_none());
+        // Repeats 2: no verdict yet.
+        assert!(guard.evaluate_4d("project_files", &args, Some("foo.rs"), None, None).is_none());
+
+        // Repeat 3: WarnAndRedirect + pattern banned.
+        let (verdict3, signal3) = guard
+            .evaluate_4d("project_files", &args, Some("foo.rs"), None, None)
+            .expect("Expected a verdict on the 3rd zero-progress repeat");
+        assert!(matches!(verdict3, GuardVerdict::WarnAndRedirect(_)));
+        assert_eq!(signal3.repeat_count, 3);
+        assert_eq!(signal3.reason, "pattern_banned");
+        assert_eq!(signal3.banned_patterns.len(), 1);
+
+        // Repeat 4: still warning (no new verdict type), repeat count grows.
+        let (verdict4, signal4) = guard
+            .evaluate_4d("project_files", &args, Some("foo.rs"), None, None)
+            .expect("Expected a verdict on the 4th zero-progress repeat");
+        assert!(matches!(verdict4, GuardVerdict::WarnAndRedirect(_)));
+        assert_eq!(signal4.repeat_count, 4);
+
+        // Repeat 5: TripBreaker requesting Strategy-Reset.
+        let (verdict5, signal5) = guard
+            .evaluate_4d("project_files", &args, Some("foo.rs"), None, None)
+            .expect("Expected a verdict on the 5th zero-progress repeat");
+        match verdict5 {
+            GuardVerdict::TripBreaker(msg) => assert!(msg.contains("Strategy-Reset")),
+            _ => panic!("Expected TripBreaker (Strategy-Reset) on the 5th zero-progress repeat"),
+        }
+        assert_eq!(signal5.repeat_count, 5);
+        assert_eq!(signal5.reason, "strategy_reset");
+
+        // Exposed accessors agree.
+        assert_eq!(guard.zero_progress_count(), 5);
+        assert_eq!(guard.banned_patterns().len(), 1);
+    }
+
+    #[test]
+    fn test_4d_near_identical_calls_with_cosmetic_diffs_are_repeats() {
+        let mut guard = AgentLoopGuard::new();
+        // Same command with different echo counters and slice limits: Jaccard >= 0.85
+        // after canonicalization, so all five count as one stuck episode.
+        for marker in ["END7", "END8", "END9", "END10", "END11"] {
+            let args = json!(format!("cargo test foo 2>&1 | tail -n 15 {} ", marker));
+            let _ = guard.evaluate_4d("execute_command", &args, None, None, None);
+        }
+        assert_eq!(guard.zero_progress_count(), 5);
+        assert!(!guard.banned_patterns().is_empty());
+    }
+
+    #[test]
+    fn test_4d_genuinely_different_call_resets_episode() {
+        let mut guard = AgentLoopGuard::new();
+        let args_a = json!({"action": "read", "path": "foo.rs"});
+        // Two repeats (below warn threshold).
+        assert!(guard.evaluate_4d("project_files", &args_a, Some("foo.rs"), None, None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args_a, Some("foo.rs"), None, None).is_none());
+        // A genuinely different call clears the episode.
+        let args_b = json!({"action": "write", "path": "bar.rs"});
+        assert!(guard.evaluate_4d("project_files", &args_b, Some("bar.rs"), None, None).is_none());
+        assert_eq!(guard.zero_progress_count(), 0);
+        assert!(guard.banned_patterns().is_empty());
+    }
+
+    #[test]
+    fn test_4d_reset_stagnation_clears_zero_progress() {
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"action": "read", "path": "foo.rs"});
+        for _ in 0..3 {
+            let _ = guard.evaluate_4d("project_files", &args, Some("foo.rs"), None, None);
+        }
+        assert!(guard.zero_progress_count() >= 3);
+        guard.reset_stagnation();
+        assert_eq!(guard.zero_progress_count(), 0);
+        assert!(guard.banned_patterns().is_empty());
     }
 }

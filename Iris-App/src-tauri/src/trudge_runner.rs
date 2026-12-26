@@ -215,6 +215,19 @@ pub struct Bookmark {
     pub source: String,
 }
 
+/// Step 4.1a: A recorded dead-end attempt (failed approach) for the dead-end ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedAttempt {
+    /// The approach that was tried (e.g. "apply_diff with old_text X").
+    pub approach: String,
+    /// The target resource (file path, node, command) the attempt targeted.
+    pub target: String,
+    /// Short excerpt of the error/observation that proved the dead end.
+    pub error_excerpt: String,
+    /// Skeleton step index where the attempt occurred (0-based).
+    pub step_index: usize,
+}
+
 /// Resume packet for Open-Loop Resume
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumePacket {
@@ -223,6 +236,8 @@ pub struct ResumePacket {
     pub recent_corrections: Vec<String>,
     pub context_usage_percent: f32,
     pub should_shelve: bool,
+    /// Step 4.1a: rendered "DEAD ENDS (DO NOT RETRY)" ledger section.
+    pub dead_ends: String,
 }
 
 /// Build a resume packet with active unfinished steps, verbatim bookmarks, and recent corrections FIRST
@@ -231,6 +246,20 @@ pub fn build_resume_packet(
     bookmarks: &[Bookmark],
     corrections: &[String],
     context_usage: f32,
+) -> ResumePacket {
+    build_resume_packet_with_dead_ends(steps, bookmarks, corrections, context_usage, &[])
+}
+
+/// Step 4.1a: Build a resume packet including the dead-end ledger.
+///
+/// The `dead_ends` field renders a "DEAD ENDS (DO NOT RETRY)" section listing each
+/// failed attempt so the resumed agent never retries a proven dead end.
+pub fn build_resume_packet_with_dead_ends(
+    steps: &[SkeletonStep],
+    bookmarks: &[Bookmark],
+    corrections: &[String],
+    context_usage: f32,
+    dead_ends: &[FailedAttempt],
 ) -> ResumePacket {
     // Filter active unfinished steps (Pending or InProgress)
     let active_steps: Vec<SkeletonStep> = steps
@@ -245,13 +274,33 @@ pub fn build_resume_packet(
     // Determine if we should shelve context (~50% threshold for Tier 3)
     let should_shelve = context_usage >= 50.0;
 
+    // Step 4.1a: render the dead-end ledger (newest last, capped at 12).
+    let dead_ends_section = render_dead_ends(dead_ends);
+
     ResumePacket {
         active_steps,
         bookmarks: bookmarks.to_vec(),
         recent_corrections,
         context_usage_percent: context_usage,
         should_shelve,
+        dead_ends: dead_ends_section,
     }
+}
+
+/// Render the "DEAD ENDS (DO NOT RETRY)" ledger section for resume packets.
+pub fn render_dead_ends(dead_ends: &[FailedAttempt]) -> String {
+    if dead_ends.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("DEAD ENDS (DO NOT RETRY):\n");
+    let start = dead_ends.len().saturating_sub(12);
+    for attempt in &dead_ends[start..] {
+        out.push_str(&format!(
+            "- [step {}] {} | target: {} | error: {}\n",
+            attempt.step_index, attempt.approach, attempt.target, attempt.error_excerpt
+        ));
+    }
+    out
 }
 
 // ============================================================================
@@ -492,6 +541,16 @@ pub struct TrudgeRunState {
     pub created_at: String,
     pub updated_at: String,
     pub exit_gates: Vec<ExitGateResult>,
+    /// Step 4.1a: dead-end ledger — newest 12 deduplicated failed attempts.
+    /// `#[serde(default)]` so pre-4.1a persisted run states still deserialize.
+    #[serde(default)]
+    pub failed_attempts: Vec<FailedAttempt>,
+    /// Step 4.1a: Exit-on-Green enforcement — true once ALL exit gates have passed.
+    #[serde(default)]
+    pub exit_gates_green: bool,
+    /// Step 4.1a: number of tool calls executed after the last time all gates went green.
+    #[serde(default)]
+    pub post_green_calls: usize,
 }
 
 impl TrudgeRunState {
@@ -514,7 +573,76 @@ impl TrudgeRunState {
             created_at: now.clone(),
             updated_at: now,
             exit_gates: Vec::new(),
+            failed_attempts: Vec::new(),
+            exit_gates_green: false,
+            post_green_calls: 0,
         }
+    }
+
+    /// Step 4.1a: Record a dead-end attempt in the ledger.
+    ///
+    /// Deduplicates on `(approach, target, error_excerpt)` and caps the ledger at the
+    /// newest 12 entries (oldest dropped first).
+    // Executor wiring lands in 4.1b.
+    #[allow(dead_code)]
+    pub fn record_failed_attempt(&mut self, attempt: FailedAttempt) {
+        let is_duplicate = self
+            .failed_attempts
+            .iter()
+            .any(|existing| existing.approach == attempt.approach && existing.target == attempt.target && existing.error_excerpt == attempt.error_excerpt);
+        if is_duplicate {
+            return;
+        }
+        self.failed_attempts.push(attempt);
+        if self.failed_attempts.len() > 12 {
+            let excess = self.failed_attempts.len() - 12;
+            self.failed_attempts.drain(0..excess);
+        }
+    }
+
+    /// Step 4.1a: Recompute Exit-on-Green state from the current exit gate results.
+    ///
+    /// `exit_gates_green` is true only when at least one gate exists and ALL gates passed.
+    /// Returns true if the green state CHANGED (transitioned to green) so callers can
+    /// react (e.g. reset `post_green_calls`).
+    #[allow(dead_code)]
+    pub fn update_exit_gate_status(&mut self) -> bool {
+        let all_green = !self.exit_gates.is_empty() && self.exit_gates.iter().all(|g| g.passed);
+        let changed = all_green && !self.exit_gates_green;
+        self.exit_gates_green = all_green;
+        if changed {
+            self.post_green_calls = 0;
+        }
+        changed
+    }
+
+    /// Step 4.1a: Count a tool call executed after gates went green.
+    /// Returns the updated `post_green_calls` count (0 when gates are not green).
+    #[allow(dead_code)]
+    pub fn record_post_green_call(&mut self) -> usize {
+        if self.exit_gates_green {
+            self.post_green_calls += 1;
+        }
+        self.post_green_calls
+    }
+
+    /// Step 4.1a: True when Exit-on-Green is satisfied (all gates green and at least
+    /// one clean call has been made since the transition).
+    #[allow(dead_code)]
+    pub fn is_exit_on_green_satisfied(&self) -> bool {
+        self.exit_gates_green && self.post_green_calls >= 1
+    }
+
+    /// Step 4.1a: Build a resume packet for this run, including the dead-end ledger.
+    #[allow(dead_code)]
+    pub fn resume_packet(&self) -> ResumePacket {
+        build_resume_packet_with_dead_ends(
+            &self.steps,
+            &self.bookmarks,
+            &self.corrections,
+            self.context_usage_percent,
+            &self.failed_attempts,
+        )
     }
 
     /// Save state to disk
@@ -600,13 +728,7 @@ pub fn trudge_classify_prompt(prompt: String) -> Result<TierClassification, Stri
 #[tauri::command]
 pub fn trudge_resume_run(app: AppHandle, run_id: String) -> Result<ResumePacket, String> {
     let state = TrudgeRunState::load(&app, &run_id)?;
-    let packet = build_resume_packet(
-        &state.steps,
-        &state.bookmarks,
-        &state.corrections,
-        state.context_usage_percent,
-    );
-    Ok(packet)
+    Ok(state.resume_packet())
 }
 
 #[tauri::command]
@@ -881,5 +1003,149 @@ Empty line above.
         // Edge case: "step 5" with multi-byte characters around it (em-dash before and after).
         let edge4 = classify_prompt("—step 5—");
         assert!(edge4.estimated_steps >= 1);
+    }
+
+    // ==========================================================================
+    // Step 4.1a: Dead-End Ledger tests
+    // ==========================================================================
+
+    #[test]
+    fn test_failed_attempts_round_trip_serialization() {
+        let mut state = TrudgeRunState::new("run-rt".to_string(), "test prompt".to_string());
+        assert!(state.failed_attempts.is_empty());
+
+        state.record_failed_attempt(FailedAttempt {
+            approach: "apply_diff with old_text X".to_string(),
+            target: "src/main.rs".to_string(),
+            error_excerpt: "error: failed to find old_text".to_string(),
+            step_index: 2,
+        });
+
+        // Round-trip through serde (simulates save/load).
+        let json = serde_json::to_string(&state).unwrap();
+        let loaded: TrudgeRunState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.failed_attempts.len(), 1);
+        assert_eq!(loaded.failed_attempts[0].approach, "apply_diff with old_text X");
+        assert_eq!(loaded.failed_attempts[0].step_index, 2);
+        assert!(!loaded.exit_gates_green);
+        assert_eq!(loaded.post_green_calls, 0);
+    }
+
+    #[test]
+    fn test_failed_attempts_legacy_state_without_field_deserializes() {
+        // Pre-4.1a persisted state has no failed_attempts/exit_gates_green/post_green_calls;
+        // #[serde(default)] must let it load with empty defaults.
+        let legacy = r#"{
+            "run_id": "legacy-run",
+            "prompt": "old prompt",
+            "tier": "tier1",
+            "steps": [],
+            "bookmarks": [],
+            "corrections": [],
+            "milestone_state": {"initial_interval":5,"current_interval":5,"consecutive_clean_passes":0,"last_failed_gate":null},
+            "adaptation_notes": {"notes":[],"max_project_notes":20,"max_universal_notes":10},
+            "context_usage_percent": 10.0,
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "exit_gates": []
+        }"#;
+        let state: TrudgeRunState = serde_json::from_str(legacy).unwrap();
+        assert!(state.failed_attempts.is_empty());
+        assert!(!state.exit_gates_green);
+        assert_eq!(state.post_green_calls, 0);
+    }
+
+    #[test]
+    fn test_failed_attempts_dedup_and_cap() {
+        let mut state = TrudgeRunState::new("run-dedup".to_string(), "test prompt".to_string());
+        let attempt = |i: usize| FailedAttempt {
+            approach: format!("approach {}", i),
+            target: format!("target {}", i),
+            error_excerpt: format!("error {}", i),
+            step_index: i,
+        };
+
+        // 15 distinct attempts -> capped at newest 12.
+        for i in 0..15 {
+            state.record_failed_attempt(attempt(i));
+        }
+        assert_eq!(state.failed_attempts.len(), 12);
+        // Oldest 3 dropped; newest kept.
+        assert_eq!(state.failed_attempts[0].step_index, 3);
+        assert_eq!(state.failed_attempts[11].step_index, 14);
+
+        // Duplicate (same approach/target/error) is ignored even if out of window order.
+        let dup = FailedAttempt {
+            approach: "approach 14".to_string(),
+            target: "target 14".to_string(),
+            error_excerpt: "error 14".to_string(),
+            step_index: 99,
+        };
+        state.record_failed_attempt(dup);
+        assert_eq!(state.failed_attempts.len(), 12);
+    }
+
+    #[test]
+    fn test_resume_packet_renders_dead_ends_section() {
+        let steps = vec![SkeletonStep {
+            id: "1".to_string(),
+            description: "Fix the guard".to_string(),
+            status: StepStatus::InProgress,
+            order: 1,
+        }];
+        let dead_ends = vec![FailedAttempt {
+            approach: "retry identical apply_diff".to_string(),
+            target: "src/agent_guards.rs".to_string(),
+            error_excerpt: "old_text not found".to_string(),
+            step_index: 1,
+        }];
+
+        let packet = build_resume_packet_with_dead_ends(&steps, &[], &[], 20.0, &dead_ends);
+        assert!(packet.dead_ends.starts_with("DEAD ENDS (DO NOT RETRY):"));
+        assert!(packet.dead_ends.contains("retry identical apply_diff"));
+        assert!(packet.dead_ends.contains("src/agent_guards.rs"));
+        assert!(packet.dead_ends.contains("old_text not found"));
+
+        // Empty ledger renders an empty section (no header noise).
+        let empty_packet = build_resume_packet(&steps, &[], &[], 20.0);
+        assert!(empty_packet.dead_ends.is_empty());
+    }
+
+    #[test]
+    fn test_exit_on_green_helpers() {
+        let mut state = TrudgeRunState::new("run-green".to_string(), "test prompt".to_string());
+
+        // No gates yet: not green.
+        assert!(!state.update_exit_gate_status());
+        assert!(!state.exit_gates_green);
+
+        // One failing gate: still not green.
+        state.exit_gates.push(ExitGateResult {
+            command: "cargo test".to_string(),
+            check_name: "unit_tests".to_string(),
+            exit_code: 1,
+            error_lines: vec![],
+            passed: false,
+        });
+        assert!(!state.update_exit_gate_status());
+
+        // All gates green: transition fires, post_green_calls reset.
+        state.exit_gates[0].passed = true;
+        assert!(state.update_exit_gate_status());
+        assert!(state.exit_gates_green);
+        assert_eq!(state.post_green_calls, 0);
+
+        // Post-green call counting + satisfaction.
+        assert_eq!(state.record_post_green_call(), 1);
+        assert!(state.is_exit_on_green_satisfied());
+
+        // A new failing gate flips green off; post-green calls no longer counted.
+        // (record_post_green_call returns the CURRENT count, which is preserved but
+        // no longer incremented while gates are red.)
+        state.exit_gates[0].passed = false;
+        state.update_exit_gate_status();
+        assert!(!state.exit_gates_green);
+        assert_eq!(state.record_post_green_call(), 1);
+        assert!(!state.is_exit_on_green_satisfied());
     }
 }

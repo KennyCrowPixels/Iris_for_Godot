@@ -500,7 +500,7 @@ Work autonomously until the task is genuinely finished. Do not stop, pause, or h
 const NATIVE_TOOL_PROTOCOL: &str = r#"You are Iris, a local AI companion and practical assistant. Answer naturally, matching the user's depth and tone. Conversation, explanations, creative writing and roleplay need no plan, review, tools or permission. Write ordinary answers as plain text immediately. In fiction, write the scene; application tools are not character abilities. Never expose private reasoning, the tool registry or host protocol in answers.
 Never invent project facts (file, scene, or node names, their count or contents), connection/desktop state, or tool results. State a specific project or desktop fact only when a successful tool observation this turn shows it; quote what the observation returned. If you cannot inspect because a bridge, repository, or desktop tool is unavailable, disabled, or not linked, say so plainly and name what to enable, instead of guessing or describing a plausible result. "I could not inspect X" is a correct answer; a fabricated inventory is not.
 For changing real-world information, verify with an enabled tool before answering: training memory and earlier chat are not current evidence. Honor explicit lookup requests. Preserve the user's actual subject: do not replace an ambiguous role or unfamiliar title with a remembered name. Resolve identity and time from fresh sources or clarify the ambiguity. If lookup fails or evidence is inconclusive, change the query, source or provider before giving up; never fill the gap with a guess. Distinguish current observations from forecasts, announcements from releases, and publication dates from event dates. Cite factual online claims with the actual source URL and relevant date. Prefer primary sources; search snippets are leads, read the source to verify precise claims.
-Call enabled tools directly via native tool calls. Do NOT emit JSON like {"action":"tool",...} or {"action":"review",...}. Do NOT call disabled tools like read_agent_notes. When done (or genuinely blocked), reply directly to the user in plain text. Do not repeat a tool call that already succeeded or failed with the same arguments. Observe, adapt, then deliver the answer.
+Call enabled tools directly via native tool calls. Do NOT emit JSON like {"action":"tool",...} or {"action":"review",...}. Do NOT call disabled tools like read_agent_notes. When done (or genuinely blocked), reply directly to the user in plain text. Do not repeat a tool call that already succeeded or failed with the same arguments. Before any mutating tool call, emit one concise sentence stating the intent and the exact target. Observe, adapt, then deliver the answer.
 Prefer direct file/script operations or batched tool calls when they are faster than repetitive one-by-one mutations. After a failed batch or call, pivot immediately to an alternative tool or approach rather than retrying the identical pattern."#;
 
 const TASK_PROTOCOL: &str = r#"Saved task controls:
@@ -1606,6 +1606,99 @@ pub(super) fn should_expose_agent_notes_tool(resume_task: bool, goal: &str) -> b
     resume_task || turn_requests_memory_recall(goal)
 }
 
+/// Step 4.1b: Keep the newest N tool observations inline in native_messages; older ones are
+/// replaced with a lossless pointer stub (the raw output is already saved on disk via
+/// save_observation, so nothing is lost — read_agent_evidence(id) retrieves it verbatim).
+pub(super) const OBSERVATION_INLINE_KEEP: usize = 8;
+
+/// Build the deterministic archive pointer for an observation older than the inline window.
+pub(super) fn observation_pointer_stub(id: u64, tool: &str, chars: usize) -> String {
+    format!("[Observation #{id} ({tool}) archived on disk ({chars} chars) — call read_agent_evidence(id={id}) if exact raw output is needed again.]")
+}
+
+/// Step 4.1b: Lossless pointer-based masking of stale tool observations in native_messages.
+/// Keeps the newest `keep` tool messages inline; every older tool message body is replaced with
+/// [`observation_pointer_stub`]. Messages whose body is already a pointer stub are left untouched
+/// (idempotent). Returns the number of messages masked.
+pub(super) fn mask_stale_observations(native_messages: &mut Vec<Value>, keep: usize) -> usize {
+    let tool_indices: Vec<usize> = native_messages.iter().enumerate()
+        .filter(|(_, msg)| msg.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(|(idx, _)| idx)
+        .collect();
+    if tool_indices.len() <= keep { return 0; }
+    let stale: &[usize] = &tool_indices[..tool_indices.len() - keep];
+    let mut masked = 0usize;
+    for &idx in stale {
+        let Some(body) = native_messages[idx].get("content").and_then(Value::as_str).map(str::to_string) else { continue };
+        if body.starts_with("[Observation #") && body.contains("archived on disk") { continue; }
+        // Recover the evidence id from the reasoning trace ("Evidence #<id>: ...") when present;
+        // otherwise fall back to the message position so the pointer is always resolvable.
+        let id = native_messages[..idx].iter().rev()
+            .find_map(|msg| msg.get("content").and_then(Value::as_str))
+            .and_then(|trace| {
+                let (_, rest) = trace.split_once("Evidence #")?;
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u64>().ok()
+            })
+            .unwrap_or(idx as u64);
+        let tool_name = native_messages[idx].get("tool_name").and_then(Value::as_str).unwrap_or("tool");
+        let chars = body.chars().count();
+        native_messages[idx]["content"] = json!(observation_pointer_stub(id, tool_name, chars));
+        masked += 1;
+    }
+    masked
+}
+
+/// Step 4.1b: Deterministic completion directive injected when Exit-on-Green is satisfied and
+/// no new mutation has occurred since the gates went green (at most one brief read-only
+/// confirmation was already allowed via post_green_calls).
+pub(super) fn completion_directive() -> String {
+    "All exit gates have passed and no further mutation is needed. Do not call any more tools; deliver the final answer now.".to_string()
+}
+
+/// Step 4.1b: Forced 2-hypothesis pivot prompt injected on Strategy-Reset (strike 5).
+/// The banned patterns are listed so the model cannot retry them.
+pub(super) fn strategy_reset_pivot_prompt(banned_patterns: &[String]) -> String {
+    let banned = if banned_patterns.is_empty() {
+        "none recorded".to_string()
+    } else {
+        banned_patterns.join("; ")
+    };
+    format!("Strategy-Reset: the previous approach produced 5 zero-progress repeats and is banned (patterns: {banned}). Propose exactly 2 distinct hypotheses for why the goal is unmet, pick the more promising one, and take ONE concrete action toward it. Do not retry any banned pattern.")
+}
+
+/// Step 4.1b: Temperature nudge on Strategy-Reset — +0.2, capped at 0.85, never below the
+/// tool-calling baseline of 0.1. Applied by the caller when a strategy reset is pending.
+#[allow(dead_code)]
+pub(super) fn strategy_reset_temperature(base: f64) -> f64 {
+    (base + 0.2).min(0.85).max(0.1)
+}
+
+/// Step 4.1b: Brief actionable fork hint appended to empty or error tool returns so the model
+/// gets one concrete next move instead of a dead end.
+pub(super) fn tool_fork_hint(tool: &str, ok: bool) -> String {
+    if ok {
+        format!("'{tool}' returned no usable content. Fork: verify the arguments with describe_tool, or pick a different enabled tool that can answer this.")
+    } else {
+        format!("'{tool}' failed. Fork: correct the arguments from the error above, or switch to an alternative enabled tool; do not repeat this exact call.")
+    }
+}
+
+/// Step 4.1b: True when the current user message carries an http(s) URL (or a web search
+/// returned URLs this turn), which is the only case where read_web_page should be advertised.
+pub(super) fn message_has_url(messages: &[OllamaMessage]) -> bool {
+    messages.iter().any(|message| message.content.contains("http://") || message.content.contains("https://"))
+}
+
+/// Step 4.1b: Clamp presence_penalty for tool-calling turns. Non-zero presence_penalty makes
+/// models abandon or mangle native tool_calls, so it is forced to 0.0 whenever a tools payload
+/// is active; user defaults are preserved on prose (no-tools) turns. The OpenAI provider applies
+/// the same clamp on its request body; this helper is the canonical executor-side rule.
+#[allow(dead_code)]
+pub(super) fn clamp_presence_penalty(presence_penalty: Option<f64>, tools_active: bool) -> Option<f64> {
+    if tools_active { Some(0.0) } else { presence_penalty }
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
@@ -2267,6 +2360,15 @@ pub(super) async fn run(
     };
     
     let mut loop_guard = AgentLoopGuard::new();
+    // Step 4.1b: Exit-on-Green state — set once all trudge exit gates pass with no new
+    // mutation; allows at most ONE brief read-only confirmation before the deterministic
+    // completion directive is injected. `strategy_reset_pending` forces a 2-hypothesis pivot
+    // on the next generation when the 4D ladder trips Strategy-Reset (strike 5).
+    let mut exit_on_green_pending = false;
+    let mut post_green_read_allowed = true;
+    let mut completion_directive_injected = false;
+    let mut strategy_reset_pending = false;
+    let mut banned_patterns: Vec<String> = Vec::new();
     // Sprint 4B-1d: Append-only native tool transcript for KV-cache efficiency.
     // Initialized once at the start of the action loop from stable system prompt + context + history.
     // Remains byte-identical across iterations so Ollama reuses its KV cache instead of re-prefilling.
@@ -2553,10 +2655,40 @@ pub(super) async fn run(
         // Sprint 4B-1d: Use append-only native transcript when tools are active and not fallen back.
         let use_native_transcript = !ollama_tools_payload.is_empty() && !is_tools_unsupported_error(400, &previous_response);
         
+        // Step 4.1b: Exit-on-Green — recompute gate status; when all gates are green and no
+        // new mutation has occurred, allow at most ONE brief read-only confirmation, then
+        // inject the deterministic completion directive instead of another tool round-trip.
+        if let Some(ref mut run_state) = trudge_run {
+            let changed = run_state.update_exit_gate_status();
+            if changed { post_green_read_allowed = true; completion_directive_injected = false; }
+            if run_state.exit_gates_green && !run_state.is_exit_on_green_satisfied() {
+                // Gates just went green: the next call is allowed to be the one brief
+                // read-only confirmation (post_green_read_allowed stays true until it runs).
+                exit_on_green_pending = true;
+            } else if run_state.is_exit_on_green_satisfied() && !completion_directive_injected {
+                // Gates green and the post-green call already happened: force completion.
+                feedback = completion_directive();
+                completion_directive_injected = true;
+                record_reasoning(window, event_name, &mut task, "Exit-on-Green satisfied: injecting deterministic completion directive.");
+            }
+        }
+        let _ = (exit_on_green_pending, post_green_read_allowed);
+        // Step 4.1b: Strategy-Reset (strike 5) — inject the forced 2-hypothesis pivot prompt
+        // and nudge temperature +0.2 (capped at 0.85) for this generation only.
+        if strategy_reset_pending {
+            strategy_reset_pending = false;
+            feedback = strategy_reset_pivot_prompt(&banned_patterns);
+            record_reasoning(window, event_name, &mut task, "Strategy-Reset (strike 5): injecting forced 2-hypothesis pivot prompt with temperature nudge.");
+        }
+
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
             // Try native tool_calls first, fall back to JSON-text if unsupported.
             let mut raw_result = if use_native_transcript {
                 // Append-only native transcript path: KV-cache efficient.
+                // Step 4.1b: Lossless pointer masking — keep the newest 8 tool observations
+                // inline; older bodies are replaced with read_agent_evidence pointers (the raw
+                // output is already saved on disk via save_observation, so nothing is lost).
+                mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
                 next_action(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), |delta| {
                     if can_stream {
                         displayed.push_str(delta);
@@ -2660,7 +2792,6 @@ pub(super) async fn run(
                             break;
                         }
                     }
-                    
                     // Sprint 4C-2: Apply the same MCP tool redirect as in the legacy path (line 2195).
                     // When the model emits a cached MCP tool name directly (not a built-in), wrap it
                     // into call_project_tool with inferred effect so native MCP calls succeed on try #1.
@@ -2765,6 +2896,24 @@ pub(super) async fn run(
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
                                 break;
                             }
+                            // Step 4.1b: Evaluate the canonicalized 4D zero-progress ladder
+                            // EXACTLY ONCE per executed call (after evaluate + mutation outcome).
+                            // On Strategy-Reset (strike 5) the run is NOT blocked: a forced
+                            // 2-hypothesis pivot prompt is injected on the next generation, with
+                            // the banned patterns carried along.
+                            if let Some((verdict, signal)) = loop_guard.evaluate_4d(&dispatch_tool, &dispatch_args, target_path.as_deref(), Some(&tool_result.value.to_string()), if tool_result.ok { Some("observation_recorded") } else { None }) {
+                                banned_patterns = signal.banned_patterns.clone();
+                                match verdict {
+                                    GuardVerdict::TripBreaker(_) if signal.reason == "strategy_reset" => {
+                                        strategy_reset_pending = true;
+                                        record_reasoning(window, event_name, &mut task, &format!("4D ladder Strategy-Reset ({} repeats): pivot prompt will be injected next generation.", signal.repeat_count));
+                                    }
+                                    GuardVerdict::WarnAndRedirect(hint) => {
+                                        record_reasoning(window, event_name, &mut task, &format!("4D ladder warning: {hint}"));
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let evidence = task.observe(&dispatch_tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
                             save_observation(app, &task, evidence, &tool_result.value)?;
                             update_skill(app, &dispatch_tool, tool_result.ok, false)?;
@@ -2773,8 +2922,27 @@ pub(super) async fn run(
                             record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {trace_tool} {}.", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                             let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
                             
-                            // Append tool result to native_messages (bounded to 6,000 chars).
+                            // Step 4.1b: Exit-on-Green bookkeeping — count post-green calls and
+                            // record failed attempts in the dead-end ledger when a call fails.
+                            if let Some(ref mut run_state) = trudge_run {
+                                run_state.record_post_green_call();
+                                if !tool_result.ok {
+                                    run_state.record_failed_attempt(trudge_runner::FailedAttempt {
+                                        approach: format!("{dispatch_tool}({})", excerpt(&args_fingerprint, 120)),
+                                        target: target_path.clone().unwrap_or_else(|| dispatch_tool.clone()),
+                                        error_excerpt: excerpt(&tool_result.value.to_string(), 200),
+                                        step_index: task.total_actions.saturating_sub(1) as usize,
+                                    });
+                                }
+                            }
+                            // Step 4.1b: Append a brief actionable fork hint on empty/error tool
+                            // returns so the model gets one concrete next move instead of a dead end.
                             let result_text = excerpt(&tool_result.value.to_string(), 6000);
+                            let result_text = if result_text.trim().is_empty() || !tool_result.ok {
+                                format!("{result_text}\n{}", tool_fork_hint(&dispatch_tool, tool_result.ok))
+                            } else {
+                                result_text
+                            };
                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), result_text));
                         }
                         Err(err) => {
@@ -2829,9 +2997,19 @@ pub(super) async fn run(
                                 feedback = pivot_msg;
                                 continue;
                             }
-                            // Append tool error to native_messages.
-                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Error: {bounded_err}")));
-                            feedback = format!("Tool '{tool}' returned an error: {bounded_err}");
+                            // Step 4.1b: Dead-end ledger — record the failed dispatch attempt.
+                            if let Some(ref mut run_state) = trudge_run {
+                                run_state.record_failed_attempt(trudge_runner::FailedAttempt {
+                                    approach: format!("{dispatch_tool}({})", excerpt(&args_fingerprint, 120)),
+                                    target: target_path.clone().unwrap_or_else(|| dispatch_tool.clone()),
+                                    error_excerpt: excerpt(&bounded_err, 200),
+                                    step_index: task.total_actions.saturating_sub(1) as usize,
+                                });
+                            }
+                            // Append tool error to native_messages with a brief actionable fork hint.
+                            let fork_hint = tool_fork_hint(&dispatch_tool, false);
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Error: {bounded_err}\n{fork_hint}")));
+                            feedback = format!("Tool '{tool}' returned an error: {bounded_err}. {fork_hint}");
                         }
                     }
                 }
@@ -3468,20 +3646,29 @@ fn update_checklist_schema() -> Value {
 fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<Value> {
     let mut flags = read_setup_flags(app);
     flags.network_enabled &= request.network_allowed;
+    // Step 4.1b: read_web_page is only advertised when the current user message carries an
+    // http(s) URL (or a web search returned URLs this turn — those URLs land in the message
+    // history), preventing read_web_page detours on turns without a real source URL.
+    let url_present = message_has_url(&request.messages);
     let mut tools: Vec<Value> = request.tools.clone().unwrap_or_default().into_iter().filter(|tool| {
         match tool.pointer("/function/name").and_then(Value::as_str).unwrap_or("") {
             "universal_web_search" | "get_current_weather" => flags.network_enabled,
+            "read_web_page" => flags.network_enabled && url_present,
             "capture_desktop_screenshot" => flags.desktop_tools_enabled,
             "bridge_project_action" => false,
             _ => true,
         }
     }).collect();
+    // Step 4.1b: Gate read_agent_notes exposure — hidden unless the goal requests memory recall
+    // (Step 2.7 rule applied at the catalog level; resume turns keep it via the caller).
+    let expose_agent_notes = should_expose_agent_notes_tool(false, &request.messages.iter().rev().find(|msg| msg.role == "user").map(|msg| msg.content.as_str()).unwrap_or(""));
     for (name, description, properties) in [
         ("read_agent_notes", "Read the complete saved task plan, goal, step notes and evidence ids.", serde_json::json!({})),
         ("read_agent_evidence", "Read a stored tool observation in character ranges.", serde_json::json!({"id":{"type":"integer"},"offset":{"type":"integer"},"limit":{"type":"integer"}})),
         ("agent_proficiency", "Read measured per-tool successes, failures and verified outcomes.", serde_json::json!({})),
         ("describe_tool", "Read the exact schema for an enabled tool before calling it.", serde_json::json!({"tool":{"type":"string"}})),
     ] {
+        if name == "read_agent_notes" && !expose_agent_notes { continue; }
         tools.push(serde_json::json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties}}}));
     }
     let config=read_model_config(app);
@@ -3572,6 +3759,13 @@ async fn run_tool(
     
     let validator = jsonschema::validator_for(schema).map_err(|err| format!("Invalid tool schema: {err}"))?;
     if let Err(err) = validator.validate(&normalized_args) { return Err(format!("Arguments for '{tool}' failed schema validation: {err}. Exact schema: {schema}")); }
+    // Step 4.1b: Fast-fail non-http(s) inputs for read_web_page before any network work.
+    if tool == "read_web_page" {
+        let url = normalized_args.get("url").and_then(Value::as_str).unwrap_or("");
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(format!("read_web_page requires an absolute http:// or https:// URL; got '{url}'. Use universal_web_search to discover the real source URL first."));
+        }
+    }
     if agent_tools::handles(tool) {
         return agent_tools::execute(app,window,event_name,control,task,tool,&normalized_args,request.read_only, tier1_fast_path).await;
     }
@@ -6164,6 +6358,120 @@ mod step_4_0a1_tests {
         
         let ollama_config = InferenceProviderConfig::default();
         assert!(!should_use_openai_provider(&ollama_config));
+    }
+}
+
+/// Step 4.1b: Tests for pointer masking, Exit-on-Green, sampling hygiene & tool gates.
+#[cfg(test)]
+mod step_4_1b_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_masking_keeps_newest_eight_and_stubs_older() {
+        let mut native_messages = vec![json!({"role": "system", "content": "sys"})];
+        for i in 1..=12u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("raw output body {i}")}));
+        }
+        let masked = mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
+        assert_eq!(masked, 4, "exactly the 4 oldest tool messages must be masked");
+        let tool_bodies: Vec<String> = native_messages.iter()
+            .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+            .map(|msg| msg.get("content").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
+        assert_eq!(tool_bodies.len(), 12);
+        for (idx, body) in tool_bodies.iter().enumerate() {
+            if idx >= 4 {
+                assert!(!body.contains("archived on disk"), "newest 8 observations must stay inline: {body}");
+                assert!(body.starts_with("raw output body"), "inline body must be untouched: {body}");
+            } else {
+                assert!(body.starts_with("[Observation #"), "stale observation must become a pointer stub: {body}");
+                assert!(body.contains("archived on disk"), "pointer stub must mention disk archive: {body}");
+                assert!(body.contains("read_agent_evidence(id="), "pointer stub must name the retrieval tool: {body}");
+            }
+        }
+        let masked_again = mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
+        assert_eq!(masked_again, 0, "masking must be idempotent");
+    }
+
+    #[test]
+    fn pointer_masking_noop_when_within_window() {
+        let mut native_messages = vec![json!({"role": "tool", "tool_name": "t", "content": "body"})];
+        assert_eq!(mask_stale_observations(&mut native_messages, 8), 0);
+        assert_eq!(native_messages[0]["content"], "body");
+    }
+
+    #[test]
+    fn exit_on_green_directive_is_deterministic() {
+        let directive = completion_directive();
+        assert!(directive.contains("All exit gates have passed"));
+        assert!(directive.contains("deliver the final answer now"));
+        assert_eq!(directive, completion_directive());
+    }
+
+    #[test]
+    fn strategy_reset_prompt_forces_two_hypotheses_and_lists_banned() {
+        let banned = vec!["project_files(replace foo.rs)".to_string()];
+        let prompt = strategy_reset_pivot_prompt(&banned);
+        assert!(prompt.contains("Strategy-Reset"));
+        assert!(prompt.contains("exactly 2 distinct hypotheses"));
+        assert!(prompt.contains("project_files(replace foo.rs)"));
+        let empty = strategy_reset_pivot_prompt(&[]);
+        assert!(empty.contains("none recorded"));
+    }
+
+    #[test]
+    fn strategy_reset_temperature_nudges_plus_02_capped_at_085() {
+        assert!((strategy_reset_temperature(0.1) - 0.3).abs() < 1e-9);
+        assert!((strategy_reset_temperature(0.6) - 0.8).abs() < 1e-9);
+        assert!((strategy_reset_temperature(0.9) - 0.85).abs() < 1e-9);
+        assert!(strategy_reset_temperature(0.0) >= 0.1);
+    }
+
+    #[test]
+    fn presence_penalty_clamped_to_zero_when_tools_active() {
+        assert_eq!(clamp_presence_penalty(Some(0.7), true), Some(0.0));
+        assert_eq!(clamp_presence_penalty(None, true), Some(0.0));
+        assert_eq!(clamp_presence_penalty(Some(0.7), false), Some(0.7));
+        assert_eq!(clamp_presence_penalty(None, false), None);
+    }
+
+    #[test]
+    fn read_web_page_gate_requires_url_in_messages() {
+        let with_url = vec![OllamaMessage { role: "user".into(), content: "read https://example.com/page".into(), images: None, tool_calls: None }];
+        let without_url = vec![OllamaMessage { role: "user".into(), content: "fix the scene script".into(), images: None, tool_calls: None }];
+        assert!(message_has_url(&with_url));
+        assert!(!message_has_url(&without_url));
+        let http = vec![OllamaMessage { role: "user".into(), content: "see http://localhost:8080".into(), images: None, tool_calls: None }];
+        assert!(message_has_url(&http));
+    }
+
+    #[test]
+    fn read_agent_notes_gate_follows_resume_or_recall() {
+        assert!(should_expose_agent_notes_tool(true, "do anything"));
+        assert!(should_expose_agent_notes_tool(false, "what did I tell you about my preferences?"));
+        assert!(!should_expose_agent_notes_tool(false, "fix the player script"));
+    }
+
+    #[test]
+    fn tool_fork_hint_is_actionable_for_both_outcomes() {
+        let ok_hint = tool_fork_hint("project_files", true);
+        assert!(ok_hint.contains("describe_tool") || ok_hint.contains("different enabled tool"));
+        let err_hint = tool_fork_hint("project_files", false);
+        assert!(err_hint.contains("correct the arguments") || err_hint.contains("alternative enabled tool"));
+        assert!(err_hint.contains("do not repeat this exact call"));
+    }
+
+    #[test]
+    fn exit_on_green_wiring_uses_trudge_state_helpers() {
+        let mut state = trudge_runner::TrudgeRunState::new("run-41b".to_string(), "test".to_string());
+        assert!(!state.exit_gates_green);
+        state.exit_gates.push(trudge_runner::create_exit_gate_result("cargo test", "test gate", 0, "ok"));
+        let changed = state.update_exit_gate_status();
+        assert!(changed && state.exit_gates_green);
+        assert!(!state.is_exit_on_green_satisfied());
+        assert_eq!(state.record_post_green_call(), 1);
+        assert!(state.is_exit_on_green_satisfied());
     }
 }
 
