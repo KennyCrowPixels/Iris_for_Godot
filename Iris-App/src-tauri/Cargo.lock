@@ -2181,6 +2181,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-utils",
+ "tempfile",
  "time",
  "tokio",
  "uuid",
