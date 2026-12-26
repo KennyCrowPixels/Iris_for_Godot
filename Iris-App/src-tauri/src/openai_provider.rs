@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 /// Provider type discriminator for backwards-compatible routing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,10 +436,58 @@ impl ToolCallAccumulator {
 /// - Multimodal content (base64 images)
 /// - Tool messages (role: "tool")
 /// - Assistant messages with tool_calls
+/// Detect the MIME type of a base64 image by inspecting its decoded magic bytes.
+/// Returns "image/png", "image/jpeg", "image/webp", or defaults to "image/jpeg".
+fn detect_image_mime(base64_data: &str) -> &'static str {
+    // Strip any existing data URL prefix if present.
+    let raw = base64_data.trim();
+    let raw = if let Some(rest) = raw.strip_prefix("data:") {
+        match rest.find(',') {
+            Some(idx) => &raw[idx + 1..],
+            None => raw,
+        }
+    } else {
+        raw
+    };
+
+    // Decode just enough bytes to check magic numbers.
+    // PNG: 89 50 4E 47
+    // JPEG: FF D8 FF
+    // WEBP: 52 49 46 46 ... 57 45 42 50 (RIFF....WEBP)
+    let bytes = match BASE64_STANDARD.decode(raw) {
+        Ok(b) => b,
+        Err(_) => return "image/jpeg", // Default fallback
+    };
+
+    if bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+        "image/png"
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && bytes[0] == b'R' && bytes[1] == b'I' && bytes[2] == b'F' && bytes[3] == b'F'
+        && bytes[8] == b'W' && bytes[9] == b'E' && bytes[10] == b'B' && bytes[11] == b'P' {
+        "image/webp"
+    } else {
+        "image/jpeg" // Default fallback
+    }
+}
+
+/// Wrap raw base64 (or pass through existing data URL) into a proper data:image/...;base64,... URL.
+fn normalize_image_data_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.starts_with("data:image/") {
+        // Already a data URL, pass through.
+        return trimmed.to_string();
+    }
+    let mime = detect_image_mime(trimmed);
+    format!("data:{mime};base64,{trimmed}")
+}
+
 fn convert_messages_to_openai(messages: &[Value]) -> Result<Vec<Value>, String> {
     let mut openai_messages = Vec::new();
+    // Find the index of the last user message so we can omit prior image payloads.
+    let last_user_idx = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
 
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str)
             .ok_or_else(|| "Message missing 'role' field".to_string())?;
 
@@ -465,11 +514,18 @@ fn convert_messages_to_openai(messages: &[Value]) -> Result<Vec<Value>, String> 
                                 }
                             }
                             "image_url" => {
-                                if let Some(url) = part.get("image_url").and_then(Value::as_str) {
+                                // Handle BOTH string and nested {"url": "..."} forms.
+                                let url_value = part.get("image_url");
+                                let url_str = match url_value {
+                                    Some(Value::String(s)) => Some(s.clone()),
+                                    Some(Value::Object(obj)) => obj.get("url").and_then(Value::as_str).map(String::from),
+                                    _ => None,
+                                };
+                                if let Some(url) = url_str {
                                     content_parts.push(json!({
                                         "type": "image_url",
                                         "image_url": {
-                                            "url": url,
+                                            "url": normalize_image_data_url(&url),
                                         }
                                     }));
                                 }
@@ -486,30 +542,46 @@ fn convert_messages_to_openai(messages: &[Value]) -> Result<Vec<Value>, String> 
 
         // Handle images field (Iris format: base64 strings)
         if let Some(images) = msg.get("images").and_then(Value::as_array) {
-            let mut content_parts = Vec::new();
-            
-            // Add text content first if present
-            if let Some(text) = msg.get("content").and_then(Value::as_str) {
+            // For non-final messages, omit image payloads and insert a placeholder.
+            let is_final = last_user_idx == Some(idx);
+            if !is_final && !images.is_empty() {
+                // Replace content with text + omission notice.
+                let mut content_parts = Vec::new();
+                if let Some(text) = msg.get("content").and_then(Value::as_str) {
+                    content_parts.push(json!({"type": "text", "text": text}));
+                }
                 content_parts.push(json!({
                     "type": "text",
-                    "text": text,
+                    "text": "[Prior image attachment omitted]"
                 }));
-            }
+                openai_msg["content"] = json!(content_parts);
+            } else {
+                let mut content_parts = Vec::new();
 
-            // Add images
-            for img in images {
-                if let Some(base64_data) = img.as_str() {
+                // Add text content first if present
+                if let Some(text) = msg.get("content").and_then(Value::as_str) {
                     content_parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:image/jpeg;base64,{}", base64_data),
-                        }
+                        "type": "text",
+                        "text": text,
                     }));
                 }
-            }
 
-            if !content_parts.is_empty() {
-                openai_msg["content"] = json!(content_parts);
+                // Add images with proper MIME detection
+                for img in images {
+                    if let Some(base64_data) = img.as_str() {
+                        let data_url = normalize_image_data_url(base64_data);
+                        content_parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": data_url,
+                            }
+                        }));
+                    }
+                }
+
+                if !content_parts.is_empty() {
+                    openai_msg["content"] = json!(content_parts);
+                }
             }
         }
 
@@ -667,7 +739,70 @@ mod tests {
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[0]["text"], "What's in this image?");
         assert_eq!(content[1]["type"], "image_url");
-        assert!(content[1]["image_url"]["url"].as_str().unwrap().contains("base64encodedimage"));
+        // Raw base64 gets wrapped into a data URL with detected MIME (defaults to jpeg).
+        let url = content[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/"));
+        assert!(url.contains(";base64,"));
+        assert!(url.ends_with("base64encodedimage"));
+    }
+
+    #[test]
+    fn test_convert_messages_nested_image_url_object() {
+        // image_url may arrive as a nested {"url": "..."} object, not just a string.
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,ABC"}},
+                ]
+            }),
+        ];
+
+        let result = convert_messages_to_openai(&messages).unwrap();
+        assert_eq!(result.len(), 1);
+        let content = result[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,ABC");
+    }
+
+    #[test]
+    fn test_convert_messages_prior_images_omitted() {
+        // Images on non-final messages are replaced with [Prior image attachment omitted].
+        let messages = vec![
+            json!({"role": "user", "content": "old question", "images": ["aaa"]}),
+            json!({"role": "assistant", "content": "old answer"}),
+            json!({"role": "user", "content": "new question", "images": ["bbb"]}),
+        ];
+
+        let result = convert_messages_to_openai(&messages).unwrap();
+        assert_eq!(result.len(), 3);
+
+        // First (historical) message: text + omission notice, no image payload.
+        let first = result[0]["content"].as_array().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0]["type"], "text");
+        assert_eq!(first[0]["text"], "old question");
+        assert_eq!(first[1]["type"], "text");
+        assert_eq!(first[1]["text"], "[Prior image attachment omitted]");
+
+        // Final user message: real image preserved.
+        let last = result[2]["content"].as_array().unwrap();
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[1]["type"], "image_url");
+    }
+
+    #[test]
+    fn test_detect_image_mime_png_jpeg_webp() {
+        // PNG magic: 89 50 4E 47 -> base64 "iVBORw0K"
+        assert_eq!(detect_image_mime("iVBORw0KGgo="), "image/png");
+        // JPEG magic: FF D8 FF -> base64 "/9j/4AAQ"
+        assert_eq!(detect_image_mime("/9j/4AAQSkZJRg=="), "image/jpeg");
+        // WEBP magic: RIFF....WEBP -> base64 "UklGR"
+        assert_eq!(detect_image_mime("UklGRggAAABXRUJQVlA4WAIAAA=="), "image/webp");
+        // Garbage falls back to jpeg.
+        assert_eq!(detect_image_mime("not-valid-base64!!!"), "image/jpeg");
     }
 
     #[test]
