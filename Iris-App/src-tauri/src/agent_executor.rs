@@ -2626,7 +2626,7 @@ pub(super) async fn run(
                         None
                     };
                     if let Some(err) = native_dispatch_error {
-                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), err));
+                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), err.clone()));
                         feedback = err;
                         continue;
                     }
@@ -2751,7 +2751,7 @@ pub(super) async fn run(
                             }
                             if *fail_count >= 2 {
                                 let pivot_msg = format!("Tool '{tool}' with these arguments has failed twice. Inspect the parameters or pivot to an alternative tool/approach. Do NOT retry the identical call.");
-                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), pivot_msg));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), pivot_msg.clone()));
                                 feedback = pivot_msg;
                                 continue;
                             }
@@ -5960,14 +5960,14 @@ mod stage_b2_tests {
         let request = OllamaChatRequest {
             model: "qwen4".into(),
             messages: vec![
-                OllamaMessage { role: "system".into(), content: "You are Iris.".into(), images: None, tool_calls: None, tool_name: None },
-                OllamaMessage { role: "user".into(), content: "hello".into(), images: None, tool_calls: None, tool_name: None },
+                OllamaMessage { role: "system".into(), content: "You are Iris.".into(), images: None, tool_calls: None },
+                OllamaMessage { role: "user".into(), content: "hello".into(), images: None, tool_calls: None },
             ],
             stream: true,
             keep_alive: None,
-            options: None,
-            format: None,
             tools: None,
+            network_allowed: true,
+            read_only: false,
         };
         let task = AgentTask::new("t1".into(), 1, None, "hello".into(), "qwen4".into());
         let built = action_messages_with_autopilot(&request, &task, None, &budget, &[], "Answer directly.", "", false);
