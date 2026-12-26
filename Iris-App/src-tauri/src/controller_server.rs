@@ -63,6 +63,23 @@ pub struct ControllerConfig {
     /// Advertise the server over mDNS for zero-config phone discovery (requires bind_lan).
     #[serde(default)]
     pub discoverable: bool,
+    /// Step 4.0b: optional sibling display name so Mac (`Iris-Mac`) and PC (`Iris-PC`)
+    /// identify cleanly on the LAN. When absent, a sensible default is derived.
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+impl ControllerConfig {
+    /// Step 4.0b: resolve the effective display name for this host. Falls back to
+    /// a hostname-derived default when `device_name` is not set.
+    #[allow(dead_code)]
+    pub fn resolved_device_name(&self) -> String {
+        self.device_name.clone().unwrap_or_else(|| {
+            std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .unwrap_or_else(|_| "Iris".into())
+        })
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -302,7 +319,7 @@ fn status_value(server: Option<&RunningServer>) -> Value {
             "pin":server.state.pin.lock().map(|pin|pin.clone()).ok(),
             "pairingLocked":server.state.pair_attempts.load(Ordering::SeqCst)>=MAX_PAIR_ATTEMPTS,
             "jobs":server.state.jobs.lock().map(|jobs|jobs.values().cloned().collect::<Vec<_>>()).unwrap_or_default(),"apiVersion":"v1"}),
-        None=>json!({"running":false,"endpoint":null,"config":{"port":1435,"allowRead":true,"allowControl":false,"bindLan":false,"discoverable":false},
+        None=>json!({"running":false,"endpoint":null,"config":{"port":1435,"allowRead":true,"allowControl":false,"bindLan":false,"discoverable":false,"deviceName":null},
             "lanIp":lan_ipv4().map(|ip|ip.to_string()),"discoverable":false,"pin":null,"pairingLocked":false,"jobs":[],"apiVersion":"v1"}),
     }
 }
@@ -380,6 +397,35 @@ pub async fn rotate_controller_pin() -> Result<String,String> {
     Ok(pin)
 }
 
+/// Step 4.0b: persist the controller config to `<app_data>/controller_config.json`
+/// so `--headless` boot can auto-start the server with the same settings.
+#[allow(dead_code)]
+pub fn write_controller_config(app: &tauri::AppHandle, config: &ControllerConfig) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("controller_config.json");
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+/// Step 4.0b: load the saved controller config, falling back to defaults when absent.
+pub fn read_controller_config(app: tauri::AppHandle) -> Result<ControllerConfig, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let path = dir.join("controller_config.json");
+    if !path.exists() {
+        return Ok(ControllerConfig {
+            port: 1435,
+            allow_read: true,
+            allow_control: false,
+            bind_lan: false,
+            discoverable: false,
+            device_name: None,
+        });
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,9 +469,19 @@ mod tests {
         let config:ControllerConfig=serde_json::from_value(json!({"port":1435,"allowRead":true,"allowControl":false})).unwrap();
         assert!(!config.bind_lan);
         assert!(!config.discoverable);
+        // Step 4.0b: device_name defaults to None and resolves to a fallback name.
+        assert!(config.device_name.is_none());
+        assert!(!config.resolved_device_name().is_empty());
         // A PIN pair request rejects unknown fields and requires the pin.
         assert!(serde_json::from_value::<PairRequest>(json!({"pin":"123456"})).is_ok());
         assert!(serde_json::from_value::<PairRequest>(json!({"pin":"1","token":"x"})).is_err());
+    }
+
+    #[test]
+    fn device_name_roundtrips_through_config() {
+        let config:ControllerConfig=serde_json::from_value(json!({"port":1435,"allowRead":true,"allowControl":false,"deviceName":"Iris-PC"})).unwrap();
+        assert_eq!(config.device_name.as_deref(), Some("Iris-PC"));
+        assert_eq!(config.resolved_device_name(), "Iris-PC");
     }
 
     #[test]

@@ -6,8 +6,16 @@ param(
     [int]$Port = 8080,
     [ValidateSet("int8", "nvfp4", "fp16")]
     [string]$KvMode = "int8",
+    [ValidateSet("desktop", "headless")]
+    [string]$VramProfile = "desktop",
     [int]$VramReserveMib = 1400
 )
+
+# Step 4.0b: when -VramProfile is explicitly headless and no explicit reserve was
+# given, squeeze the reserve to 700 MiB for unattended boxes.
+if ($PSBoundParameters.ContainsKey('VramProfile') -and $VramProfile -eq 'headless' -and -not $PSBoundParameters.ContainsKey('VramReserveMib')) {
+    $VramReserveMib = 700
+}
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"

@@ -1,6 +1,7 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use tauri::Manager;
 use crate::commands::ensure_model;
 mod agent_runtime;
 mod agent_guards;
@@ -21,6 +22,57 @@ mod local_command;
 mod runtime_manager;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
+
+/// Step 4.0b: `--headless` boot mode. When present, Iris starts on an unattended or
+/// locked machine with the GUI window hidden, auto-starts the controller server on
+/// port 1435 using the saved config (or defaults), and appends status lines to
+/// `<app_data>/iris-headless.log`. Pure parsing so it is unit-testable.
+pub fn parse_headless_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--headless")
+}
+
+/// Step 4.0b: append one timestamped line to `<app_data>/iris-headless.log`.
+/// Best-effort: any I/O error is swallowed so headless boot never fails on logging.
+fn append_headless_log(app_data: &std::path::Path, message: &str) {
+    use std::io::Write;
+    let path = app_data.join("iris-headless.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{}] {message}", epoch_now());
+    }
+}
+
+/// Minimal UTC timestamp without pulling in a full datetime crate.
+fn epoch_now() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format!("{}s-epoch", d.as_secs()))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use super::parse_headless_flag;
+
+    #[test]
+    fn headless_flag_detected_when_present() {
+        let args = vec!["iris-app".to_string(), "--headless".to_string()];
+        assert!(parse_headless_flag(&args));
+    }
+
+    #[test]
+    fn headless_flag_absent_by_default() {
+        let args = vec!["iris-app".to_string()];
+        assert!(!parse_headless_flag(&args));
+        let with_other = vec!["iris-app".to_string(), "--verbose".to_string()];
+        assert!(!parse_headless_flag(&with_other));
+    }
+
+    #[test]
+    fn headless_flag_not_matched_as_substring() {
+        let args = vec!["iris-app".to_string(), "--headless-mode".to_string()];
+        assert!(!parse_headless_flag(&args));
+    }
+}
 
 /// Set the macOS Dock icon at runtime so `tauri dev` (bare binary, no .app bundle)
 /// shows the Iris flame icon instead of the generic placeholder. Fail-soft: any
@@ -57,11 +109,43 @@ fn set_dock_icon() {
 fn set_dock_icon() {}
 
 fn main() {
+    let headless = parse_headless_flag(&std::env::args().collect::<Vec<_>>());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .setup(|_app| {
+        .setup(move |app| {
             ensure_ollama_running_once();
             set_dock_icon();
+            if headless {
+                // Step 4.0b: keep the GUI window hidden on unattended/locked machines.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                // Auto-start the controller server from saved config (or defaults).
+                let config = commands::controller_server::read_controller_config(app.handle().clone())
+                    .unwrap_or_else(|_| commands::controller_server::ControllerConfig {
+                        port: 1435,
+                        allow_read: true,
+                        allow_control: false,
+                        bind_lan: false,
+                        discoverable: false,
+                        device_name: None,
+                    });
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match commands::controller_server::start_controller_server(app_handle.clone(), config).await {
+                        Ok(status) => {
+                            if let Ok(dir) = app_handle.path().app_data_dir() {
+                                append_headless_log(&dir, &format!("controller started: {}", status));
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(dir) = app_handle.path().app_data_dir() {
+                                append_headless_log(&dir, &format!("controller start failed: {err}"));
+                            }
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -235,6 +319,9 @@ fn main() {
                     runtime_manager::stop_runtime,
                     runtime_manager::download_catalog_model,
                     runtime_manager::get_hardware_recommendations,
+                    runtime_manager::basalt_trim,
+                    runtime_manager::basalt_pause,
+                    runtime_manager::basalt_wake,
                     commands::probe_openai_provider_health,
                     commands::discover_openai_provider_models,
         ])

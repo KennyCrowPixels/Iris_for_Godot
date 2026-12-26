@@ -276,12 +276,6 @@ fn probe_nvidia() -> (String, f64) {
     }
 }
 
-/// Detect which of the known runtimes are installed on this machine.
-/// Ollama: `ollama --version`. Basalt family: executable on PATH.
-pub fn probe_installed_runtimes() -> Vec<String> {
-    probe_installed_runtimes_in(None)
-}
-
 /// Probe for installed runtimes, checking both PATH and managed app_data directories.
 /// When `app_data_dir` is provided, also checks `<app_data_dir>/runtimes/<name>/bin/<binary>`.
 pub fn probe_installed_runtimes_in(app_data_dir: Option<&std::path::Path>) -> Vec<String> {

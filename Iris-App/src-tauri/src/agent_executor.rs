@@ -831,7 +831,7 @@ async fn consult_model(
         "vision" if config.vision_enabled => resolve_role_model(&config, "vision"),
         _ => return Err(format!("Worker '{role}' is disabled or unavailable")),
     };
-    let setup_flags = read_setup_flags(app);
+    let _setup_flags = read_setup_flags(app);
     let budget = model_budget(&model, &provider_config).await;
     let prompt_limit = budget.input_char_budget().saturating_sub(600);
     if prompt.chars().count()>prompt_limit {return Err(format!("Worker prompt exceeds {prompt_limit} characters. Split this step and supply smaller excerpts."));}
@@ -840,7 +840,7 @@ async fn consult_model(
     // instead of hardcoding {OLLAMA_BASE}/api/chat. This lets Qwen4 on Basalt/Strata
     // actually receive vision payloads via /v1/chat/completions.
     if should_use_openai_provider(provider_config) {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().map_err(|err|err.to_string())?;
+        let _client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().map_err(|err|err.to_string())?;
         let _permit = tokio::select! {
             _ = control.cancelled() => return Err("Cancelled".into()),
             permit = INFERENCE.get_or_init(|| Semaphore::new(1)).acquire() => permit.map_err(|err|err.to_string())?,
@@ -1320,6 +1320,7 @@ pub(super) struct HandoffSlice {
 #[derive(Debug, Clone)]
 pub(super) struct HandoffCheck {
     /// True when every required section is present and no slice is truncated.
+    #[allow(dead_code)]
     pub ready: bool,
     /// Names of missing required sections (goal, scope, verification gate, receipt format).
     pub missing_sections: Vec<String>,

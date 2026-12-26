@@ -1,11 +1,9 @@
 use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
 use std::fs;
-use std::io::Write;
 use sysinfo::System;
 use serde::{Serialize, Deserialize};
 use tauri::{Emitter, Manager};
-use futures_util::StreamExt;
 
 /// Create a background command that runs without blocking the UI.
 /// On Windows, this hides the console window.
@@ -404,7 +402,7 @@ async fn install_basalt_ada(app: tauri::AppHandle) -> Result<(), String> {
   let archive_path = basalt_dir.join("basalt-archive");
   
   // Stream download to file
-  let mut file = fs::File::create(&archive_path)
+  let _file = fs::File::create(&archive_path)
     .map_err(|e| format!("Failed to create archive file: {}", e))?;
   
   let mut downloaded = 0u64;
@@ -855,6 +853,99 @@ fn start_basalt_ada(app: &tauri::AppHandle) -> Result<(), String> {
   Ok(())
 }
 
+// ========== Step 4.0b: Basalt-Ada VRAM Profiles & GPU Yield Helpers ==========
+
+/// Step 4.0b: VRAM reserve profiles for Basalt-Ada. `desktop` keeps ~1.4 GiB free
+/// for Parsec + Godot/FL Studio; `headless` squeezes to ~700 MiB on unattended boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VramProfile {
+    Desktop,
+    Headless,
+}
+
+#[allow(dead_code)]
+impl VramProfile {
+    /// MiB of VRAM to reserve for the desktop when Basalt-Ada is running.
+    pub fn vram_reserve_mib(&self) -> u32 {
+        match self {
+            VramProfile::Desktop => 1400,
+            VramProfile::Headless => 700,
+        }
+    }
+
+    /// Parse from a string ("desktop" / "headless"), case-insensitive.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "desktop" => Some(VramProfile::Desktop),
+            "headless" => Some(VramProfile::Headless),
+            _ => None,
+        }
+    }
+}
+
+/// Step 4.0b: select the VRAM profile from an optional override string plus the
+/// headless boot flag. Defaults to `desktop` when nothing is configured.
+#[allow(dead_code)]
+pub fn select_vram_profile(profile_override: Option<&str>, headless: bool) -> VramProfile {
+    if let Some(value) = profile_override.and_then(VramProfile::parse) {
+        return value;
+    }
+    if headless { VramProfile::Headless } else { VramProfile::Desktop }
+}
+
+/// Step 4.0b: build the JSON body for `POST /v1/trim` (pure, testable).
+pub fn basalt_trim_request_body(target_mib: u32) -> serde_json::Value {
+    serde_json::json!({ "targetMib": target_mib })
+}
+
+/// Step 4.0b: build the JSON body for `POST /pause` (pure, testable).
+pub fn basalt_pause_request_body() -> serde_json::Value {
+    serde_json::json!({ "unload": true })
+}
+
+/// Step 4.0b: build the JSON body for `POST /wake` (pure, testable).
+pub fn basalt_wake_request_body() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Step 4.0b: POST to a Basalt-Ada control endpoint with a JSON body.
+/// Thin async helper so Iris can yield GPU VRAM cleanly when heavy desktop
+/// engines (Parsec, Godot, FL Studio) need the memory back.
+async fn basalt_control_post(base_url: &str, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    let url = format!("{}{path}", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client.post(&url).json(&body).send().await
+        .map_err(|e| format!("Basalt-Ada {path} request failed: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Basalt-Ada {path} returned {status}: {text}"));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text })))
+}
+
+/// Step 4.0b: ask Basalt-Ada to trim its KV/cache footprint to `target_mib`.
+#[tauri::command]
+pub async fn basalt_trim(base_url: String, target_mib: u32) -> Result<serde_json::Value, String> {
+    basalt_control_post(&base_url, "/v1/trim", basalt_trim_request_body(target_mib)).await
+}
+
+/// Step 4.0b: ask Basalt-Ada to pause (unload the model) and free VRAM.
+#[tauri::command]
+pub async fn basalt_pause(base_url: String) -> Result<serde_json::Value, String> {
+    basalt_control_post(&base_url, "/pause", basalt_pause_request_body()).await
+}
+
+/// Step 4.0b: ask Basalt-Ada to wake (reload the model) after a pause.
+#[tauri::command]
+pub async fn basalt_wake(base_url: String) -> Result<serde_json::Value, String> {
+    basalt_control_post(&base_url, "/wake", basalt_wake_request_body()).await
+}
+
 fn normalize_basalt_filename(id: &str) -> String {
   let trimmed = id.trim();
   if trimmed.ends_with(".basalt") {
@@ -1111,7 +1202,7 @@ pub fn select_hardware_default(has_nvidia_rtx: bool, ram_gib: u64) -> &'static s
 
 /// Get hardware recommendation payload for frontend onboarding
 #[tauri::command]
-pub fn get_hardware_recommendations(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+pub fn get_hardware_recommendations(_app: tauri::AppHandle) -> Result<serde_json::Value, String> {
   use sysinfo::System;
   
   let mut system = System::new();
@@ -1227,10 +1318,17 @@ mod tests {
     assert_eq!(select_hardware_default(false, 8), "cpu-only");
   }
 
+  /// Step 4.0b: unique per-test temp dir so parallel `cargo test` runs do not flake.
+  fn unique_test_dir(name: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("iris_test_{name}_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
   #[test]
   fn test_safe_resolve_path_valid() {
-    let base = PathBuf::from("/tmp/test_iris_safe_path");
-    fs::create_dir_all(&base).unwrap();
+    let base = unique_test_dir("safe_path");
     
     let result = safe_resolve_path(&base, "subdir/file.txt");
     eprintln!("Debug - result: {:?}", result);
@@ -1241,8 +1339,7 @@ mod tests {
 
   #[test]
   fn test_safe_resolve_path_traversal_blocked() {
-    let base = PathBuf::from("/tmp/test");
-    fs::create_dir_all(&base).unwrap();
+    let base = unique_test_dir("traversal");
     
     // Path traversal should be blocked
     let result = safe_resolve_path(&base, "../../../etc/passwd");
@@ -1255,8 +1352,7 @@ mod tests {
 
   #[test]
   fn test_safe_resolve_path_absolute_blocked() {
-    let base = PathBuf::from("/tmp/test");
-    fs::create_dir_all(&base).unwrap();
+    let base = unique_test_dir("absolute");
     
     // Absolute paths should be blocked
     let result = safe_resolve_path(&base, "/etc/passwd");
@@ -1334,8 +1430,7 @@ mod tests {
   fn test_download_basalt_pack_rejects_empty_url() {
     // Verify that download_basalt_pack returns Err for invalid/empty pack name
     // (This is a unit test of the validation logic, not the actual async download)
-    let models_dir = PathBuf::from("/tmp/test_models");
-    fs::create_dir_all(&models_dir).unwrap();
+    let models_dir = unique_test_dir("models");
     
     // Empty pack name should fail safe_resolve_path
     let result = safe_resolve_path(&models_dir, "");
@@ -1351,8 +1446,7 @@ mod tests {
   #[test]
   fn test_part_file_resume_safety() {
     // Verify that .part file path resolution is safe
-    let models_dir = PathBuf::from("/tmp/test_part_resume");
-    fs::create_dir_all(&models_dir).unwrap();
+    let models_dir = unique_test_dir("part_resume");
     
     // Valid pack name should resolve safely
     let pack_path = safe_resolve_path(&models_dir, "test-pack.basalt");
@@ -1429,5 +1523,32 @@ mod tests {
     // This test verifies the error path exists (we can't easily test the full function
     // without a Tauri AppHandle, but we verify the logic compiles)
     // The actual function is tested via integration tests or manual testing
+  }
+
+  // ========== Step 4.0b: VRAM profile & yield helper tests ==========
+
+  #[test]
+  fn test_vram_profile_parse_and_reserve() {
+    assert_eq!(VramProfile::parse("desktop"), Some(VramProfile::Desktop));
+    assert_eq!(VramProfile::parse("HEADLESS"), Some(VramProfile::Headless));
+    assert_eq!(VramProfile::parse("bogus"), None);
+    assert_eq!(VramProfile::Desktop.vram_reserve_mib(), 1400);
+    assert_eq!(VramProfile::Headless.vram_reserve_mib(), 700);
+  }
+
+  #[test]
+  fn test_select_vram_profile_prefers_override_then_headless() {
+    assert_eq!(select_vram_profile(Some("headless"), false), VramProfile::Headless);
+    assert_eq!(select_vram_profile(Some("desktop"), true), VramProfile::Desktop);
+    assert_eq!(select_vram_profile(None, true), VramProfile::Headless);
+    assert_eq!(select_vram_profile(None, false), VramProfile::Desktop);
+    assert_eq!(select_vram_profile(Some("nonsense"), true), VramProfile::Headless);
+  }
+
+  #[test]
+  fn test_basalt_yield_request_builders() {
+    assert_eq!(basalt_trim_request_body(1024), serde_json::json!({"targetMib": 1024}));
+    assert_eq!(basalt_pause_request_body(), serde_json::json!({"unload": true}));
+    assert_eq!(basalt_wake_request_body(), serde_json::json!({}));
   }
 }
