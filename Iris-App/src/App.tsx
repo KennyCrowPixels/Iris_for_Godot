@@ -20,6 +20,9 @@ import {
   mergeProjectManipulationRootDrafts,
   computeProjectDescriptionDirty,
   applyProjectDraftsToStore,
+  projectWouldCycle,
+  contributionBadge,
+  normalizeAppendedProjectIds,
 } from "./lib/projectDrafts";
 import "@fontsource-variable/manrope";
 import "./App.css";
@@ -2439,6 +2442,8 @@ type ProjectDef = {
   sshIds: string[];
   connectionPriority: string[];
   modelOverride?: string;
+  /** Step 4.2: ids of other projects appended flatly into this one (cycle-safe union). */
+  appendedProjectIds?: string[];
 };
 
 type RepoProjectStore = {
@@ -5225,6 +5230,10 @@ function App() {
                     mcpIds: Array.isArray(p?.mcpIds) ? p.mcpIds.map(String) : [],
                     sshIds: Array.isArray(p?.sshIds) ? p.sshIds.map(String) : [],
                     connectionPriority: Array.isArray(p?.connectionPriority) ? p.connectionPriority.map(String) : [],
+                    appendedProjectIds: normalizeAppendedProjectIds(
+                      p?.appendedProjectIds ?? p?.appended_project_ids,
+                      String(p?.id ?? ""),
+                    ),
                   }))
                 : [],
               tools: Array.isArray((store as any).tools)
@@ -14085,6 +14094,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       mcpIds: [],
                       sshIds: [],
                       connectionPriority: [],
+                      appendedProjectIds: [],
                     };
                     // Newest-first: prepend so the new card is visible without scrolling.
                     await persistRepoStore(prependProject(repoStore, p));
@@ -14405,6 +14415,48 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           ))}
                           {!repoStore.sshs.length && (
                             <div style={{ fontSize: 12, color: "#9d9d9d" }}>No SSH connections configured yet.</div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                          Appended projects
+                          <span style={{ color: isLightMode ? "#4b627a" : "#9fb2c9", fontWeight: 400 }}> — flat equal-level union; this project also uses the selected projects' repos, bridges, SSH and instructions.</span>
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          {repoStore.projects.filter((other) => other.id !== project.id).map((other) => {
+                            const appended = project.appendedProjectIds || [];
+                            const isChecked = appended.includes(other.id);
+                            // Cycle flag: appending `other` would make this project reachable
+                            // from itself through the existing append chain.
+                            const createsCycle = !isChecked && projectWouldCycle(repoStore.projects, other.id, project.id);
+                            const badge = contributionBadge(repoStore, other);
+                            return (
+                              <label key={other.id} style={{ fontSize: 12, color: createsCycle ? (isLightMode ? "#a13c3c" : "#e08585") : "var(--app-text)", border: `1px solid ${createsCycle ? (isLightMode ? "rgba(161,60,60,0.5)" : "#7a3b3b") : "var(--app-border)"}`, borderRadius: 6, padding: "4px 8px", background: isLightMode ? "rgba(255,255,255,0.12)" : "transparent" }} title={createsCycle ? "Appending this project would create a cycle (it already appends this one, directly or transitively)" : undefined}>
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={async (e) => {
+                                    const checked = e.target.checked;
+                                    const nextAppended = checked
+                                      ? Array.from(new Set([...appended, other.id]))
+                                      : appended.filter((id) => id !== other.id);
+                                    await persistRepoStore({
+                                      ...repoStore,
+                                      projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, appendedProjectIds: nextAppended } : p),
+                                    });
+                                  }}
+                                  style={{ marginRight: 6 }}
+                                />
+                                {other.name}
+                                {badge && <span style={{ marginLeft: 6, fontSize: 10, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>({badge})</span>}
+                                {createsCycle && <span style={{ marginLeft: 6, fontSize: 10 }}>cycle</span>}
+                              </label>
+                            );
+                          })}
+                          {repoStore.projects.length <= 1 && (
+                            <div style={{ fontSize: 12, color: "#9d9d9d" }}>Create another project to append it flatly here.</div>
                           )}
                         </div>
                       </div>

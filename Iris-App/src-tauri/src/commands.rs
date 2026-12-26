@@ -628,19 +628,23 @@ fn build_bridge_awareness_context(
   };
 
   let store = read_repo_project_store(app);
-  let Some(project) = store.projects.iter().find(|p| p.enabled && p.id == project_id) else {
+  let Some(host) = store.projects.iter().find(|p| p.enabled && p.id == project_id) else {
     return "- This tab points to a project id that is not enabled in the project store.\n- Ask the user to relink the tab before project manipulation.".to_string();
   };
+
+  // Step 4.2: resolve the flat appended-project union so bridge awareness covers
+  // every appended project's bridges, not just the host's direct links.
+  let effective = resolve_effective_project(&host.id, &store.projects);
 
   let enabled_mcps: Vec<&McpConnection> = store
     .mcps
     .iter()
-    .filter(|m| m.enabled && project.mcp_ids.iter().any(|id| id == &m.id))
+    .filter(|m| m.enabled && effective.bridge_ids.iter().any(|id| id == &m.id))
     .collect();
   let enabled_sshs: Vec<&SshConnection> = store
     .sshs
     .iter()
-    .filter(|s| s.enabled && project.ssh_ids.iter().any(|id| id == &s.id))
+    .filter(|s| s.enabled && effective.ssh_ids.iter().any(|id| id == &s.id))
     .collect();
 
   let recent_bridge = has_recent_bridge_context(messages);
@@ -648,7 +652,7 @@ fn build_bridge_awareness_context(
   let cached_caps = bridge_capability_cache()
     .lock()
     .ok()
-    .and_then(|cache| cache.get(&project.id).cloned());
+    .and_then(|cache| cache.get(&host.id).cloned());
 
   let capability_line = if let Some(snapshot) = cached_caps {
     let mut tags = HashSet::new();
@@ -670,13 +674,15 @@ fn build_bridge_awareness_context(
     "cached capabilities: unknown (run bridge capability check to populate)".to_string()
   };
 
+  let appended_note = if host.appended_project_ids.is_empty() { String::new() } else { format!("\n- Appended projects (flat union): {}", effective.project_name) };
   format!(
-    "- Active project: {}\n- Linked MCP bridges: {}\n- Linked SSH bridges: {}\n- Recent bridge continuity in this chat: {}\n- Bridge capability view: {}\n- For project-scoped asks (scene, node, files, edits), prioritize MCP first when available; if MCP cannot satisfy the request, fall back to SSH or local guidance with explicit reason.",
-    project.name,
+    "- Active project: {}\n- Linked MCP bridges: {}\n- Linked SSH bridges: {}\n- Recent bridge continuity in this chat: {}\n- Bridge capability view: {}{}- For project-scoped asks (scene, node, files, edits), prioritize MCP first when available; if MCP cannot satisfy the request, fall back to SSH or local guidance with explicit reason.",
+    host.name,
     if enabled_mcps.is_empty() { "none".to_string() } else { enabled_mcps.iter().map(|m| m.name.clone()).collect::<Vec<_>>().join(", ") },
     if enabled_sshs.is_empty() { "none".to_string() } else { enabled_sshs.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ") },
     if recent_bridge { "yes" } else { "no" },
     capability_line,
+    appended_note,
   )
 }
 
@@ -894,6 +900,7 @@ pub(super) async fn compile_agent_context_with_flags(
       let project_id = payload.associated_project_id.as_ref().and_then(|p| p.as_ref());
       let tab_id = Some(payload.tab_id as u64);
       // 4th layer: enabled linked repos' curated "repo" Dataweb notes.
+      // Step 4.2: union across appended projects so recall covers the whole chain.
       let repo_ids = enabled_repo_ids_for_project(app_handle, project_id.map(|s| s.as_str()));
 
       match qdrant_memory::recall_memories(
@@ -4925,6 +4932,92 @@ pub struct ProjectDef {
   /// Per-project LLM model override; when non-empty this wins over the global organizer_model binding.
   #[serde(default)]
   pub model_override: Option<String>,
+  /// Step 4.2 (v0.5.2-alpha.0): ids of other projects appended flatly into this one.
+  /// Resolved by `resolve_effective_project` with a visited-set cycle guard; legacy
+  /// JSON without this field deserializes to an empty vec.
+  #[serde(default)]
+  pub appended_project_ids: Vec<String>,
+}
+
+/// Step 4.2 (v0.5.2-alpha.0): the flat, equal-level union of a host project and every
+/// project it appends (transitively). Pure function over `all_projects` so it is unit
+/// testable without Tauri state.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveProject {
+/// Host project id (first in the BFS chain); empty when the id is unknown.
+pub project_id: String,
+/// Host project name; empty when the id is unknown.
+pub project_name: String,
+/// Deduplicated union of repo ids, host-first order.
+pub repo_ids: Vec<String>,
+/// Deduplicated union of MCP bridge ids, host-first order.
+pub bridge_ids: Vec<String>,
+/// Deduplicated union of SSH connection ids, host-first order.
+pub ssh_ids: Vec<String>,
+/// Project descriptions/instructions joined with `--- Appended Project: <name> ---`
+/// dividers for every appended project that contributes non-empty text.
+pub instructions: String,
+/// Deduplicated union of Dataweb-enabled repo ids across the whole chain.
+pub dataweb_project_ids: Vec<String>,
+/// Manipulation roots contributed by the chain (host root first).
+pub additional_roots: Vec<String>,
+}
+
+/// Cycle-safe BFS over `appended_project_ids`. A visited set guarantees `A -> B -> A`
+/// terminates; every list is deduplicated preserving host-first encounter order.
+pub fn resolve_effective_project(project_id: &str, all_projects: &[ProjectDef]) -> EffectiveProject {
+let mut effective = EffectiveProject::default();
+let mut visited: HashSet<String> = HashSet::new();
+let mut queue: Vec<String> = Vec::new();
+if !project_id.trim().is_empty() && !visited.contains(project_id) {
+  visited.insert(project_id.to_string());
+  queue.push(project_id.to_string());
+}
+let mut instruction_blocks: Vec<String> = Vec::new();
+while let Some(current_id) = if queue.is_empty() { None } else { Some(queue.remove(0)) } {
+  let Some(project) = all_projects.iter().find(|project| project.id == current_id) else { continue };
+  if effective.project_id.is_empty() {
+    effective.project_id = project.id.clone();
+    effective.project_name = project.name.clone();
+  }
+  push_unique(&mut effective.repo_ids, &project.repo_ids);
+  push_unique(&mut effective.bridge_ids, &project.mcp_ids);
+  push_unique(&mut effective.ssh_ids, &project.ssh_ids);
+  if project.dataweb_enabled {
+    for repo_id in project.repo_ids.iter() {
+      push_unique(&mut effective.dataweb_project_ids, std::slice::from_ref(repo_id));
+    }
+  }
+  let root = project.manipulation_root_path.trim();
+  if !root.is_empty() {
+    push_unique(&mut effective.additional_roots, &[root.to_string()]);
+  }
+  let description = project.description.trim();
+  if !description.is_empty() {
+    instruction_blocks.push(if current_id == project_id && effective.project_id == current_id {
+      description.to_string()
+    } else {
+      format!("--- Appended Project: {} ---\n{}", project.name, description)
+    });
+  }
+  for appended in project.appended_project_ids.iter() {
+    if !visited.contains(appended) {
+      visited.insert(appended.clone());
+      queue.push(appended.clone());
+    }
+  }
+}
+effective.instructions = instruction_blocks.join("\n\n");
+effective
+}
+
+fn push_unique(target: &mut Vec<String>, values: &[String]) {
+for value in values {
+  if !target.iter().any(|existing| existing == value) {
+    target.push(value.clone());
+  }
+}
 }
 
 fn default_true_flag() -> bool { true }
@@ -5712,12 +5805,15 @@ fn repo_dataweb_file(app: &tauri::AppHandle, repo_id: &str) -> Result<PathBuf, S
 }
 
 /// Enabled repo ids for the active project (used by the "repo" Dataweb layer recall).
+/// Step 4.2: resolved through the cycle-safe appended-project union so appended
+/// projects' dataweb-enabled repos are recalled too.
 fn enabled_repo_ids_for_project(app: &tauri::AppHandle, project_id: Option<&str>) -> Vec<String> {
   let Some(pid) = project_id else { return Vec::new(); };
   let store = read_repo_project_store(app);
-  let Some(project) = store.projects.iter().find(|project| project.id == pid) else { return Vec::new(); };
+  if !store.projects.iter().any(|project| project.id == pid) { return Vec::new(); }
+  let effective = resolve_effective_project(pid, &store.projects);
   store.repos.iter()
-    .filter(|repo| project.repo_ids.contains(&repo.id) && repo.enabled && repo.dataweb_enabled)
+    .filter(|repo| effective.dataweb_project_ids.contains(&repo.id) && repo.enabled && repo.dataweb_enabled)
     .map(|repo| repo.id.clone())
     .collect()
 }
@@ -5969,10 +6065,17 @@ pub fn dataweb_stats(app: tauri::AppHandle, scope: String) -> Result<Value, Stri
 /// Associative recall across the universal web and (if any) the active project's web, returned as a
 /// compact digest for injecting relevant long-term memory into an agent turn. Read-only and bounded,
 /// so it stays cheap no matter how much is stored; empty when nothing relevant exists.
+/// Step 4.2: recall also covers every appended project's dataweb scope (cycle-safe union).
 pub(crate) fn recall_memory_digest(app: &tauri::AppHandle, project_id: Option<&str>, query: &str, max_chars: usize) -> String {
   let mut scopes: Vec<String> = vec!["universal".to_string()];
   if let Some(id) = project_id {
-    scopes.push(format!("project_{}", id));
+    let store = read_repo_project_store(app);
+    let effective = resolve_effective_project(id, &store.projects);
+    for scope_id in std::iter::once(effective.project_id.as_str()).chain(effective.dataweb_project_ids.iter().map(String::as_str)) {
+      if scope_id.is_empty() { continue; }
+      let scope = format!("project_{}", scope_id);
+      if !scopes.contains(&scope) { scopes.push(scope); }
+    }
   }
   let mut out = String::new();
   for scope in scopes {
@@ -12191,5 +12294,113 @@ mod inference_provider_tests {
         assert!(json.contains("\"base_url\""));
         assert!(json.contains("\"api_key\""));
         assert!(json.contains("\"selected_model\""));
+    }
+}
+
+#[cfg(test)]
+mod appended_project_tests {
+    use super::*;
+
+    fn project(id: &str, name: &str, repo_ids: &[&str], mcp_ids: &[&str], ssh_ids: &[&str], appended: &[&str], description: &str, root: &str) -> ProjectDef {
+        ProjectDef {
+            id: id.to_string(),
+            name: name.to_string(),
+            enabled: true,
+            description: description.to_string(),
+            manipulation_root_path: root.to_string(),
+            dataweb_enabled: true,
+            repo_ids: repo_ids.iter().map(|s| s.to_string()).collect(),
+            entry_ids: vec![],
+            mcp_ids: mcp_ids.iter().map(|s| s.to_string()).collect(),
+            ssh_ids: ssh_ids.iter().map(|s| s.to_string()).collect(),
+            connection_priority: vec![],
+            model_override: None,
+            appended_project_ids: appended.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_effective_project_single_union_host_first() {
+        // Host A appends B: union is host-first and deduplicated.
+        let projects = vec![
+            project("a", "A", &["r1", "r2"], &["m1"], &["s1"], &["b"], "Host instructions", "/root/a"),
+            project("b", "B", &["r2", "r3"], &["m2"], &["s1"], &[], "Appended instructions", "/root/b"),
+        ];
+        let effective = resolve_effective_project("a", &projects);
+        assert_eq!(effective.project_id, "a");
+        assert_eq!(effective.repo_ids, vec!["r1", "r2", "r3"]);
+        assert_eq!(effective.bridge_ids, vec!["m1", "m2"]);
+        assert_eq!(effective.ssh_ids, vec!["s1"]);
+        assert_eq!(effective.dataweb_project_ids, vec!["r1", "r2", "r3"]);
+        assert_eq!(effective.additional_roots, vec!["/root/a", "/root/b"]);
+        // Host description first (no divider), appended project carries the divider.
+        assert!(effective.instructions.starts_with("Host instructions"));
+        assert!(effective.instructions.contains("--- Appended Project: B ---"));
+    }
+
+    #[test]
+    fn resolve_effective_project_transitive_dedupe() {
+        // A -> B -> C with overlapping ids: transitive union stays deduplicated.
+        let projects = vec![
+            project("a", "A", &["r1"], &["m1"], &[], &["b"], "A desc", "/ra"),
+            project("b", "B", &["r1", "r2"], &["m1", "m2"], &["s1"], &["c"], "B desc", "/rb"),
+            project("c", "C", &["r2", "r3"], &["m2", "m3"], &["s1"], &[], "C desc", "/rc"),
+        ];
+        let effective = resolve_effective_project("a", &projects);
+        assert_eq!(effective.repo_ids, vec!["r1", "r2", "r3"]);
+        assert_eq!(effective.bridge_ids, vec!["m1", "m2", "m3"]);
+        assert_eq!(effective.ssh_ids, vec!["s1"]);
+        assert_eq!(effective.additional_roots, vec!["/ra", "/rb", "/rc"]);
+        assert!(effective.instructions.contains("--- Appended Project: B ---"));
+        assert!(effective.instructions.contains("--- Appended Project: C ---"));
+    }
+
+    #[test]
+    fn resolve_effective_project_circular_guard_terminates() {
+        // A -> B -> A must terminate safely with each project counted once.
+        let projects = vec![
+            project("a", "A", &["r1"], &["m1"], &[], &["b"], "A desc", "/ra"),
+            project("b", "B", &["r2"], &["m2"], &[], &["a"], "B desc", "/rb"),
+        ];
+        let effective = resolve_effective_project("a", &projects);
+        assert_eq!(effective.repo_ids, vec!["r1", "r2"]);
+        assert_eq!(effective.bridge_ids, vec!["m1", "m2"]);
+        // Self-referencing cycle: A -> A also terminates.
+        let self_cycle = vec![project("a", "A", &["r1"], &[], &[], &["a"], "A desc", "/ra")];
+        let effective_self = resolve_effective_project("a", &self_cycle);
+        assert_eq!(effective_self.repo_ids, vec!["r1"]);
+    }
+
+    #[test]
+    fn legacy_json_without_appended_project_ids_deserializes_empty() {
+        // Legacy project JSON (pre-4.2) must deserialize with appended_project_ids=[].
+        let legacy_json = r#"{
+            "id": "proj_legacy",
+            "name": "Legacy Project",
+            "enabled": true,
+            "description": "Old project",
+            "manipulationRootPath": "/tmp/legacy",
+            "datawebEnabled": true,
+            "repoIds": [],
+            "entryIds": [],
+            "mcpIds": [],
+            "sshIds": [],
+            "connectionPriority": []
+        }"#;
+        let project: ProjectDef = serde_json::from_str(legacy_json).unwrap();
+        assert!(project.appended_project_ids.is_empty(), "Legacy JSON must default appended_project_ids to empty");
+        // And resolving it yields just the host.
+        let effective = resolve_effective_project("proj_legacy", &[project]);
+        assert_eq!(effective.project_id, "proj_legacy");
+        assert!(effective.repo_ids.is_empty());
+    }
+
+    #[test]
+    fn unknown_project_id_resolves_to_empty_effective() {
+        let projects = vec![project("a", "A", &["r1"], &[], &[], &[], "A desc", "/ra")];
+        let effective = resolve_effective_project("missing", &projects);
+        assert!(effective.project_id.is_empty());
+        assert!(effective.repo_ids.is_empty());
     }
 }

@@ -1961,12 +1961,16 @@ pub(super) async fn run(
     let mut tools = available_tools(app, request);
     let store=read_repo_project_store(app);
     let attached=store.projects.iter().find(|project|Some(&project.id)==task.project_id.as_ref());
+    // Step 4.2: flat equal-level union of the host project and every project it appends
+    // (cycle-safe). All Turn-1 context compilation below reads from this effective view.
+    let effective=attached.map(|project|resolve_effective_project(&project.id,&store.projects));
     // Probe linked MCP bridges for compact tool signatures so the model can call call_project_tool
     // on its first action without a list_project_tools round-trip. Bounded to 3 bridges, 40 tools each.
     let mut mcp_sig_context = String::new();
     if let Some(project) = attached {
+        let bridge_ids=effective.as_ref().map(|eff|eff.bridge_ids.clone()).unwrap_or_else(||project.mcp_ids.clone());
         let mut sigs: Vec<String> = Vec::new();
-        for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)).take(3) {
+        for item in store.mcps.iter().filter(|item| item.enabled && bridge_ids.contains(&item.id)).take(3) {
             if let Ok(catalog) = mcp_list_tools(item.id.clone(),item.target.clone(),item.connection_type.clone(),item.launch_command.clone(),item.launch_args.clone()).await {
                 // Sprint 3C-5f: Populate MCP_TOOL_CACHE so call_project_tool can reuse
                 // cached tools instead of calling mcp_list_tools over stdio every time.
@@ -1994,18 +1998,19 @@ pub(super) async fn run(
             tools.extend(native_mcp_tools);
         }
     }
-    let project_context=attached.map(|project|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.",project.name,excerpt(&project.description,300),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|project.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),project.mcp_ids.len(),mcp_sig_context)).unwrap_or_else(||"none".into());
+    let project_context=attached.zip(effective.as_ref()).map(|(project,effective)|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.{}",project.name,excerpt(&effective.instructions,600),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|effective.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),effective.bridge_ids.len(),mcp_sig_context,if project.appended_project_ids.is_empty(){String::new()}else{format!(" Appended projects are merged flatly into this one ({} repos, {} bridges total).",effective.repo_ids.len(),effective.bridge_ids.len())})).unwrap_or_else(||"none".into());
     // Step 1.3: Turn-1 project path injection. When a project is attached, include a
     // concise 1-line hint stating its exact manipulation_root_path (with the
     // repo_id: "project" hint) and any linked repo_id names so Iris hits the right
     // tool arguments on Turn 1 without guessing.
-    let project_path_hint = attached.map(|project| {
+    // Step 4.2: roots come from the effective union (host root first, then appended roots).
+    let project_path_hint = attached.zip(effective.as_ref()).map(|(_project,effective)| {
         let mut hint = String::new();
-        if !project.manipulation_root_path.trim().is_empty() {
-            hint.push_str(&format!("Project folder: {} (use project_files with repo_id: \"project\"). ", project.manipulation_root_path.trim()));
+        if let Some(root) = effective.additional_roots.first() {
+            hint.push_str(&format!("Project folder: {} (use project_files with repo_id: \"project\"). ", root.trim()));
         }
         let repo_ids: Vec<&str> = store.repos.iter()
-            .filter(|repo| repo.enabled && project.repo_ids.contains(&repo.id))
+            .filter(|repo| repo.enabled && effective.repo_ids.contains(&repo.id))
             .map(|repo| repo.id.as_str())
             .collect();
         if !repo_ids.is_empty() {
@@ -2014,11 +2019,13 @@ pub(super) async fn run(
         hint.trim().to_string()
     }).unwrap_or_default();
     // Sprint 3C-5e: Determine if MCP bridge is linked for Godot guidance and assessment skip.
-    let has_mcp_bridge = attached.is_some_and(|project| !project.mcp_ids.is_empty());
+    let has_mcp_bridge = effective.as_ref().is_some_and(|effective| !effective.bridge_ids.is_empty());
     let mut turn_request=request.clone();
     if let Some(project) = attached {
         // Sprint 4B-1d: Universal bridge guidance from cached MCP server instructions + user notes.
-        let bridges: Vec<crate::commands::McpConnection> = store.mcps.iter().filter(|m| project.mcp_ids.contains(&m.id)).cloned().collect();
+        // Step 4.2: bridges come from the effective appended-project union.
+        let bridge_ids=effective.as_ref().map(|eff|eff.bridge_ids.clone()).unwrap_or_else(||project.mcp_ids.clone());
+        let bridges: Vec<crate::commands::McpConnection> = store.mcps.iter().filter(|m| bridge_ids.contains(&m.id)).cloned().collect();
         let bridge_guidance = build_bridge_guidance(&bridges);
         // Sprint 4C-6: Load workspace and global rules for this project.
         let workspace_root = std::path::Path::new(&project.manipulation_root_path);
@@ -3690,6 +3697,9 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     // match by tab_id or active project id. For now, any project with SSH/repos linked
     // keeps the tools available.
     let attached = store.projects.first();
+    // Step 4.2: MCP bridge gating and file-tool availability read from the cycle-safe
+    // appended-project union so appended bridges/repos keep their tools advertised.
+    let effective = attached.map(|project| resolve_effective_project(&project.id, &store.projects));
     // Step 1.3: run_command is available whenever an active project has a
     // manipulation_root_path or a linked enabled repository; hidden otherwise.
     let run_command_available = attached.is_some_and(|project| {
@@ -3699,11 +3709,11 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     if !run_command_available {
         tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("run_command"));
     }
-    if let Some(project) = attached {
-        let has_ssh = !store.sshs.iter().any(|ssh| ssh.enabled && project.ssh_ids.contains(&ssh.id));
-        let has_mcp = !store.mcps.iter().any(|mcp| mcp.enabled && project.mcp_ids.contains(&mcp.id));
-        let has_repos = !store.repos.iter().any(|repo| repo.enabled && project.repo_ids.contains(&repo.id));
-        let has_project_folder = !project.manipulation_root_path.trim().is_empty();
+    if let Some(_project) = attached {
+        let has_ssh = !store.sshs.iter().any(|ssh| ssh.enabled && effective.as_ref().is_some_and(|eff| eff.ssh_ids.contains(&ssh.id)));
+        let has_mcp = !store.mcps.iter().any(|mcp| mcp.enabled && effective.as_ref().is_some_and(|eff| eff.bridge_ids.contains(&mcp.id)));
+        let has_repos = !store.repos.iter().any(|repo| repo.enabled && effective.as_ref().is_some_and(|eff| eff.repo_ids.contains(&repo.id)));
+        let has_project_folder = effective.as_ref().is_some_and(|eff| !eff.additional_roots.is_empty());
 
         // Remove call_project_tool and list_project_tools when no MCP bridge is linked.
         if !has_mcp {

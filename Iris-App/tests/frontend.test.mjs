@@ -19,7 +19,7 @@ const { persistSnapshot } = await loadTypescript("../src/state/memory.ts");
 const { sanitizeForSpeech, chunkForSpeech } = await loadTypescript("../src/lib/voice.ts");
 const { downsampleTo16k, pcm16Base64 } = await loadTypescript("../src/lib/whisperRecorder.ts");
 const { normalizeChatFontScale } = await loadTypescript("../src/lib/chatFontScale.ts");
-const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore } = await loadTypescript("../src/lib/projectDrafts.ts");
+const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, computeProjectDescriptionDirty, applyProjectDraftsToStore, projectWouldCycle, contributionBadge, normalizeAppendedProjectIds } = await loadTypescript("../src/lib/projectDrafts.ts");
 const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
@@ -703,5 +703,57 @@ test("App.tsx has Resume banner dismiss button with X icon", async () => {
   assert.ok(
     appSource.includes("!dismissedResumeTabs.includes(activeTab)"),
     "resumable check must respect dismissedResumeTabs"
+  );
+});
+
+// --- Step 4.2 (v0.5.2-alpha.0): flat equal-level project appending ---
+
+test("normalizeAppendedProjectIds dedupes, drops blanks and self-references", () => {
+  assert.deepEqual(normalizeAppendedProjectIds(["b", "a", "b", "", "  ", "a", "self"], "self"), ["b", "a"]);
+  assert.deepEqual(normalizeAppendedProjectIds(undefined, "a"), []);
+  assert.deepEqual(normalizeAppendedProjectIds("not-an-array", "a"), []);
+});
+
+test("projectWouldCycle flags direct and transitive cycles but allows fresh appends", () => {
+  const projects = [
+    { id: "a", name: "A", appendedProjectIds: ["b"] },
+    { id: "b", name: "B", appendedProjectIds: ["c"] },
+    { id: "c", name: "C", appendedProjectIds: [] },
+    { id: "d", name: "D" },
+  ];
+  // b already appends a -> appending a into b would cycle.
+  assert.equal(projectWouldCycle(projects, "a", "b"), true);
+  // a -> b -> c: appending c into a is transitive-safe? c does not append a, so no cycle.
+  assert.equal(projectWouldCycle(projects, "c", "a"), false);
+  // Self reference always cycles.
+  assert.equal(projectWouldCycle(projects, "d", "d"), true);
+  // Unknown candidate is safe (nothing to cycle with).
+  assert.equal(projectWouldCycle(projects, "missing", "a"), false);
+});
+
+test("contributionBadge summarizes repos, bridges and ssh concisely", () => {
+  const store = { repos: [], mcps: [], sshs: [] };
+  assert.equal(contributionBadge(store, { id: "x", name: "X", repoIds: ["r1", "r2"], mcpIds: ["m1"] }), "2 repos · 1 bridge");
+  assert.equal(contributionBadge(store, { id: "y", name: "Y" }), "");
+  assert.equal(contributionBadge(store, { id: "z", name: "Z", sshIds: ["s1"] }), "1 ssh");
+});
+
+test("App.tsx normalizes appendedProjectIds on store load and renders the checklist", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(
+    appSource.includes("normalizeAppendedProjectIds"),
+    "App.tsx must normalize appendedProjectIds when loading the store"
+  );
+  assert.ok(
+    appSource.includes("Appended projects"),
+    "Workspace -> Projects must render the Appended projects checklist"
+  );
+  assert.ok(
+    appSource.includes("projectWouldCycle(repoStore.projects, other.id, project.id)"),
+    "Appended Projects checklist must flag cycles with projectWouldCycle"
+  );
+  assert.ok(
+    appSource.includes("contributionBadge(repoStore, other)"),
+    "Appended Projects checklist must show contribution badges"
   );
 });

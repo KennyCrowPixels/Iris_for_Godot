@@ -87,3 +87,79 @@ export function applyProjectDraftsToStore<T extends ProjectLike>(
     ),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Step 4.2 (v0.5.2-alpha.0): flat equal-level project appending helpers.
+// Pure functions so the Workspace -> Projects checklist can be unit tested.
+// ---------------------------------------------------------------------------
+
+export interface AppendableProjectLike {
+  id: string;
+  name: string;
+  appendedProjectIds?: string[];
+  repoIds?: string[];
+  mcpIds?: string[];
+  sshIds?: string[];
+}
+
+/**
+ * True when appending `candidateId` into `hostId` would create a cycle:
+ * the candidate already appends the host directly or transitively, or the
+ * candidate IS the host. BFS over `appendedProjectIds` with a visited set.
+ */
+export function projectWouldCycle(
+  projects: AppendableProjectLike[],
+  candidateId: string,
+  hostId: string,
+): boolean {
+  if (candidateId === hostId) return true;
+  const start = projects.find((p) => p.id === candidateId);
+  if (!start) return false;
+  const visited = new Set<string>();
+  const queue = [...(start.appendedProjectIds ?? [])];
+  while (queue.length) {
+    const next = queue.shift() as string;
+    if (next === hostId) return true;
+    if (visited.has(next)) continue;
+    visited.add(next);
+    const node = projects.find((p) => p.id === next);
+    if (node) queue.push(...(node.appendedProjectIds ?? []));
+  }
+  return false;
+}
+
+/**
+ * Concise contribution badge for a project, e.g. "2 repos · 1 bridge".
+ * Only non-zero contributions are shown; empty string when nothing is linked.
+ */
+export function contributionBadge(
+  store: { repos?: unknown[]; mcps?: unknown[]; sshs?: unknown[] },
+  project: AppendableProjectLike,
+): string {
+  const parts: string[] = [];
+  const repos = (project.repoIds ?? []).length;
+  const bridges = (project.mcpIds ?? []).length;
+  const sshs = (project.sshIds ?? []).length;
+  if (repos > 0) parts.push(`${repos} repo${repos === 1 ? "" : "s"}`);
+  if (bridges > 0) parts.push(`${bridges} bridge${bridges === 1 ? "" : "s"}`);
+  if (sshs > 0) parts.push(`${sshs} ssh`);
+  return parts.join(" · ");
+}
+
+/**
+ * Normalize a raw appendedProjectIds value from the store: dedupe strings,
+ * drop blanks and self-references. Returns [] for legacy/missing values.
+ */
+export function normalizeAppendedProjectIds(
+  raw: unknown,
+  projectId: string,
+): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const id = String(item ?? "").trim();
+    if (!id || id === projectId) continue;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}

@@ -461,9 +461,20 @@ fn project_for_task(app: &tauri::AppHandle, task: &AgentTask) -> Result<(Project
     Ok((project, store))
 }
 
-fn linked_mcp(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<McpConnection, String> {
+/// Step 4.2 (v0.5.2-alpha.0): resolve the host project plus its flat appended-project
+/// union (cycle-safe BFS). Returns the effective view so every project-scoped tool
+/// (project_connections, project_files, linked_mcp, ssh_action, codebase_search)
+/// sees the deduplicated union of repos, bridges and SSH connections.
+fn effective_project_for_task(app: &tauri::AppHandle, task: &AgentTask) -> Result<(ProjectDef, EffectiveProject, RepoProjectStore), String> {
     let (project, store) = project_for_task(app, task)?;
-    let linked: Vec<McpConnection> = store.mcps.into_iter().filter(|connection| connection.enabled && project.mcp_ids.contains(&connection.id)).collect();
+    let effective = resolve_effective_project(&project.id, &store.projects);
+    Ok((project, effective, store))
+}
+
+fn linked_mcp(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<McpConnection, String> {
+    // Step 4.2: bridges resolve through the appended-project union.
+    let (_project, effective, store) = effective_project_for_task(app, task)?;
+    let linked: Vec<McpConnection> = store.mcps.into_iter().filter(|connection| connection.enabled && effective.bridge_ids.contains(&connection.id)).collect();
     if linked.is_empty() { return Err("No MCP bridge is enabled and linked to this project.".into()); }
     if let Some(found) = linked.iter().find(|connection| connection.id == id || connection.name == id) { return Ok(found.clone()); }
     // A small model often passes the bridge's display name or a stale id. When exactly one bridge
@@ -526,16 +537,17 @@ fn best_inspection_tool(catalog: &[McpToolInfo], goal: &str) -> Option<String> {
 /// root) resolves to the project's own `manipulation_root_path` WITHOUT requiring a linked
 /// repository or `repos_enabled`. Explicit repo ids must still be enabled and linked.
 pub(super) fn linked_root(app: &tauri::AppHandle, task: &AgentTask, id: &str) -> Result<String, String> {
-    let (project, store) = project_for_task(app, task)?;
+    // Step 4.2: roots and repos resolve through the appended-project union (host first).
+    let (_project, effective, store) = effective_project_for_task(app, task)?;
     let trimmed = id.trim();
     if trimmed == "project" {
-        if !project.manipulation_root_path.trim().is_empty() { return Ok(project.manipulation_root_path); }
+        if let Some(root) = effective.additional_roots.first() { return Ok(root.clone()); }
         return Err("This project has no local manipulation root folder set.".into());
     }
-    if trimmed.is_empty() && !project.manipulation_root_path.trim().is_empty() {
-        return Ok(project.manipulation_root_path);
+    if trimmed.is_empty() {
+        if let Some(root) = effective.additional_roots.first() { return Ok(root.clone()); }
     }
-    store.repos.into_iter().find(|repo| repo.enabled && repo.id == trimmed && project.repo_ids.contains(&repo.id)).map(|repo| repo.path)
+    store.repos.into_iter().find(|repo| repo.enabled && repo.id == trimmed && effective.repo_ids.contains(&repo.id)).map(|repo| repo.path)
         .ok_or("Repository is not enabled and linked to this project".into())
 }
 
@@ -902,12 +914,13 @@ pub(super) async fn execute(
     let mut verifies_state = !matches!(tool,"project_connections"|"list_project_tools");
     let result: Result<Value,String> = async { Ok(match tool {
         "project_connections" => {
-            let (project,store) = project_for_task(app,task)?;
-            let folder_set = !project.manipulation_root_path.trim().is_empty();
+            // Step 4.2: connections reflect the flat appended-project union (host first).
+            let (project,effective,store) = effective_project_for_task(app,task)?;
+            let folder_set = !effective.additional_roots.is_empty();
             let mut mcps = Vec::new();
             let mut any_reachable = false;
             let mut compact_signatures: Vec<String> = Vec::new();
-            for item in store.mcps.iter().filter(|item| item.enabled && project.mcp_ids.contains(&item.id)) {
+            for item in store.mcps.iter().filter(|item| item.enabled && effective.bridge_ids.contains(&item.id)) {
                 // Always probe the bridge truthfully, even when folder_first is true.
                 // The probe is lightweight (tools/list) and does not launch a GUI editor.
                 // Set any_reachable only when the bridge actually responds.
@@ -951,8 +964,8 @@ pub(super) async fn execute(
                     }
                 }
             }
-            let sshs = store.sshs.iter().filter(|item| item.enabled && project.ssh_ids.contains(&item.id)).map(|item|serde_json::json!({"id":item.id,"name":item.name,"root":item.remote_root})).collect::<Vec<_>>();
-            let mut repositories = store.repos.iter().filter(|item| item.enabled && project.repo_ids.contains(&item.id)).map(|item|serde_json::json!({"id":item.id,"name":item.name})).chain((!project.manipulation_root_path.is_empty()).then(||serde_json::json!({"id":"project","name":"Project root"}))).collect::<Vec<_>>();
+            let sshs = store.sshs.iter().filter(|item| item.enabled && effective.ssh_ids.contains(&item.id)).map(|item|serde_json::json!({"id":item.id,"name":item.name,"root":item.remote_root})).collect::<Vec<_>>();
+            let mut repositories = store.repos.iter().filter(|item| item.enabled && effective.repo_ids.contains(&item.id)).map(|item|serde_json::json!({"id":item.id,"name":item.name})).chain((!effective.additional_roots.is_empty()).then(||serde_json::json!({"id":"project","name":"Project root"}))).collect::<Vec<_>>();
             // Honor the user's configured connection-priority order (ids; "project" is the folder).
             let priority = project.connection_priority.clone();
             let prio_rank = |value: &Value| priority.iter().position(|key| Some(key.as_str()) == value.get("id").and_then(Value::as_str)).unwrap_or(usize::MAX);
@@ -964,18 +977,18 @@ pub(super) async fn execute(
             // Deterministically list the project folder's files so the model answers from real data
             // (a scene is a .tscn file) instead of orchestrating a project_files call it often malforms.
             let (file_inventory, files_auto_listed) = if folder_set {
-                match local_files(&project.manipulation_root_path, &serde_json::json!({"action":"list"})) {
+                match local_files(effective.additional_roots.first().map(String::as_str).unwrap_or(""), &serde_json::json!({"action":"list"})) {
                     Ok(listing) => (listing, true),
                     Err(_) => (serde_json::Value::Null, false),
                 }
             } else { (serde_json::Value::Null, false) };
-            let editor_state = if folder_set { godot_editor_state(&project.manipulation_root_path) } else { None };
-            let named_files = if files_auto_listed { mentioned_files(&project.manipulation_root_path, &file_inventory, &task.goal) } else { Vec::new() };
+            let editor_state = if folder_set { godot_editor_state(effective.additional_roots.first().map(String::as_str).unwrap_or("")) } else { None };
+            let named_files = if files_auto_listed { mentioned_files(effective.additional_roots.first().map(String::as_str).unwrap_or(""), &file_inventory, &task.goal) } else { Vec::new() };
             let mut preferred_order: Vec<String> = priority.iter().filter_map(|id| {
-                if id == "project" { return (!project.manipulation_root_path.is_empty()).then(|| "Project folder (direct file access)".to_string()); }
-                if let Some(found) = store.mcps.iter().find(|m| &m.id == id && m.enabled && project.mcp_ids.contains(&m.id)) { return Some(format!("MCP: {}", found.name)); }
-                if let Some(found) = store.sshs.iter().find(|s| &s.id == id && s.enabled && project.ssh_ids.contains(&s.id)) { return Some(format!("SSH: {}", found.name)); }
-                if let Some(found) = store.repos.iter().find(|r| &r.id == id && r.enabled && project.repo_ids.contains(&r.id)) { return Some(format!("repo: {}", found.name)); }
+                if id == "project" { return (!effective.additional_roots.is_empty()).then(|| "Project folder (direct file access)".to_string()); }
+                if let Some(found) = store.mcps.iter().find(|m| &m.id == id && m.enabled && effective.bridge_ids.contains(&m.id)) { return Some(format!("MCP: {}", found.name)); }
+                if let Some(found) = store.sshs.iter().find(|s| &s.id == id && s.enabled && effective.ssh_ids.contains(&s.id)) { return Some(format!("SSH: {}", found.name)); }
+                if let Some(found) = store.repos.iter().find(|r| &r.id == id && r.enabled && effective.repo_ids.contains(&r.id)) { return Some(format!("repo: {}", found.name)); }
                 None
             }).collect();
             if preferred_order.is_empty() {
@@ -1016,7 +1029,7 @@ pub(super) async fn execute(
                     "note": "Use call_project_tool with these exact fields. connection_id is optional when only one bridge is linked."
                 });
             }
-            serde_json::json!({"project":{"id":project.id,"name":project.name,"description":project.description,"cachedEngineVersion":project.godot_version_cached,"cacheIsHintNotFreshInspection":true},
+            serde_json::json!({"project":{"id":project.id,"name":project.name,"description":effective.instructions,"cachedEngineVersion":project.godot_version_cached,"appendedProjectIds":project.appended_project_ids,"cacheIsHintNotFreshInspection":true},
                 "mcps":mcps,"sshs":sshs,"repositories":repositories,"fileInventory":file_inventory,"filesAutoListed":files_auto_listed,"editorState":editor_state,"mentionedFiles":named_files,
                 "connections":connections_json,
                 "inspectable":can_bridge||can_files,"bridgeReachable":any_reachable,"autoInspected":auto_inspected,"guidance":guidance})
@@ -1200,9 +1213,10 @@ pub(super) async fn execute(
             })
         }
         "ssh_action" => {
-            let (project,store) = project_for_task(app,task)?;
+            // Step 4.2: SSH connections resolve through the appended-project union.
+            let (_project,effective,store) = effective_project_for_task(app,task)?;
             let id = string_arg(args,"connection_id")?;
-            let connection = store.sshs.into_iter().find(|connection|connection.enabled && connection.id==id && project.ssh_ids.contains(&connection.id)).ok_or("SSH connection is not linked")?;
+            let connection = store.sshs.into_iter().find(|connection|connection.enabled && connection.id==id && effective.ssh_ids.contains(&connection.id)).ok_or("SSH connection is not linked")?;
             let action = string_arg(args,"action")?.to_string();
             let arguments = args.get("arguments").cloned().ok_or("arguments is required")?;
             verifies_state = matches!(action.as_str(),"list"|"read");
@@ -1232,10 +1246,14 @@ pub(super) async fn execute(
             let repo_ids: Vec<String> = match args.get("repo_id").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty()) {
                 Some(id) => vec![id.to_string()],
                 None => {
-                    // Scope to the active project's linked repos; fall back to all indexed repos.
+                    // Scope to the active project's linked repos (Step 4.2: through the
+                    // appended-project union); fall back to all indexed repos.
                     let store = read_repo_project_store(app);
                     store.projects.iter().find(|project| project.enabled && Some(&project.id) == task.project_id.as_ref())
-                        .map(|project| store.repos.iter().filter(|repo| repo.enabled && project.repo_ids.contains(&repo.id)).map(|repo| repo.id.clone()).collect())
+                        .map(|project| {
+                            let effective = resolve_effective_project(&project.id, &store.projects);
+                            store.repos.iter().filter(|repo| repo.enabled && effective.repo_ids.contains(&repo.id)).map(|repo| repo.id.clone()).collect()
+                        })
                         .unwrap_or_default()
                 }
             };
