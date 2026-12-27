@@ -706,6 +706,21 @@ test("App.tsx has Resume banner dismiss button with X icon", async () => {
   );
 });
 
+test("App.tsx Resume/Dismiss controls gated on resumable not raw status", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Step 4.2c-6: Resume and Dismiss buttons must be gated on `resumable` (which respects dismissedResumeTabs)
+  // not raw `progress.status !== "completed"` so clicking × hides them immediately.
+  assert.ok(
+    appSource.includes(') : resumable ? ('),
+    "App.tsx must gate Resume/Dismiss controls on resumable, not raw progress.status"
+  );
+  // Verify the old pattern is gone (or at least the new one is present for the Resume block).
+  assert.ok(
+    !appSource.includes(') : progress.status !== "completed" ? (\n              <>\n              <button type="button" className="agent-task-control resume"'),
+    "App.tsx must not gate Resume button on raw progress.status !== completed"
+  );
+});
+
 // --- Step 4.2 (v0.5.2-alpha.0): flat equal-level project appending ---
 
 test("normalizeAppendedProjectIds dedupes, drops blanks and self-references", () => {

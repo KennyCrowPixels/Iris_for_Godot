@@ -6453,6 +6453,8 @@ function App() {
     activeRustRequestRef.current = requestTabId;
     clearWorkLog(requestTabId);
     clearActionTrace(requestTabId);
+    // Step 4.2c-6: Clear dismissed resume tabs when a fresh run starts in this tab.
+    setDismissedResumeTabs((prev) => prev.filter((id) => id !== requestTabId));
     setIsGenerating(true);
     setRespondingTab(requestTabId);
     setRustEngineStatus("Preparing local agent...");
@@ -16203,7 +16205,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     });
                 }
               }}><Pause size={18} /> Pause</button>
-            ) : progress.status !== "completed" ? (
+            ) : resumable ? (
               <>
               <button type="button" className="agent-task-control resume" title="Resume saved task" aria-label="Resume saved task" disabled={isGenerating} onClick={() => {
                 if (task) void toggleAutonomousPause(task.id);

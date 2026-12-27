@@ -1115,8 +1115,14 @@ async fn chat_once(
         "model": model, "messages": messages, "stream": true, "think": think.unwrap_or(false), "keep_alive": model_keep_alive(),
         "options": {"num_ctx": budget.context_tokens, "num_predict": budget.output_tokens, "temperature": temperature, "repeat_penalty": 1.1}
     });
+    // Step 4.2c-6: Explicitly send presence_penalty 0.0 for tool-calling turns so a Modelfile's
+    // presence_penalty 1 cannot leak into tool calls and cause models to abandon/mangle tool_calls.
+    let tools_active = tools_payload.as_ref().map_or(false, |t| !t.is_empty());
     // Sprint 4B-1: Fix format-vs-tools collision — when tools are present, omit format to allow native tool calling.
     apply_tools_or_format(&mut request, schema, tools_payload);
+    if tools_active {
+        request["options"]["presence_penalty"] = json!(0.0);
+    }
     let mut response = tokio::select! {
         _ = control.cancelled() => return Err("Cancelled".into()),
         response = client.post(format!("{OLLAMA_BASE}/api/chat")).json(&request).send() => response.map_err(|err| format!("Model request failed: {err}"))?,
@@ -1811,6 +1817,15 @@ pub(super) fn clamp_presence_penalty(presence_penalty: Option<f64>, tools_active
     if tools_active { Some(0.0) } else { presence_penalty }
 }
 
+/// Step 4.2c-6: Compute an expanded output budget for a single automatic retry after
+/// the model hits its response length limit. Doubles current_output capped at 16384,
+/// then caps the result at (context_tokens / 2).max(1024), never shrinking below current_output.
+pub(super) fn expanded_retry_output_budget(current_output: usize, context_tokens: usize) -> usize {
+    let doubled = (current_output * 2).min(16384);
+    let context_cap = (context_tokens / 2).max(1024);
+    doubled.min(context_cap).max(current_output)
+}
+
 /// Step 4.2c-4: Format project_files with its action for live status / work-log text emitted to the UI.
 /// Returns "project_files: read", "project_files: search", etc. for project_files; returns tool unchanged for other tools.
 pub(super) fn tool_display_label(tool: &str, args: &Value) -> String {
@@ -2335,6 +2350,8 @@ pub(super) async fn run(
     // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated (tool, normalized_error) pairs
     // so we can reject identical failing calls locally without mutating ollama_tools_payload.
     let mut repeated_failures: HashMap<(String, String), usize> = HashMap::new();
+    // Step 4.2c-6: Track whether a single length-limit retry has already fired for the current step.
+    let mut output_limit_retry_fired = false;
     // Step 2.5: Discovery-first preflight state. `discovery_done` flips true once a
     // lightweight inventory/connection check has run this turn; `range_read_retries`
     // caps scoped truncation fallbacks at ONE bounded range read per turn.
@@ -2908,12 +2925,41 @@ pub(super) async fn run(
             if let Err(ref err) = raw_result {
                 if is_tools_unsupported_error(400, err) {
                     record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
-                    raw_result = next_action(&client, &task.model, messages, &budget, &control, None, |delta| {
+                    raw_result = next_action(&client, &task.model, messages.clone(), &budget, &control, None, |delta| {
                         if can_stream {
                             displayed.push_str(delta);
                             let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
                         }
                     }, None, &setup_flags.inference_provider).await;
+                }
+            }
+            
+            // Step 4.2c-6: Auto-retry once on output length limit with expanded ceiling.
+            if let Err(ref err) = raw_result {
+                if err.contains("The model reached its response length limit") && !output_limit_retry_fired {
+                    output_limit_retry_fired = true;
+                    record_reasoning(window, event_name, &mut task, "Output length limit hit; retrying once with expanded output ceiling.");
+                    let mut retry_budget = budget.clone();
+                    retry_budget.output_tokens = expanded_retry_output_budget(budget.output_tokens, budget.context_tokens);
+                    let recovery_hint = "Keep reasoning concise. Emit one concrete tool call or final answer immediately.";
+                    let messages_with_hint = {
+                        let mut msgs = if use_native_transcript { native_messages.clone() } else { messages.clone() };
+                        let existing_content = msgs.last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(Value::Object(map)) = msgs.last_mut() {
+                            map.insert("content".to_string(), json!(format!("{}\n\n{}", existing_content, recovery_hint)));
+                        }
+                        msgs
+                    };
+                    raw_result = next_action(&client, &task.model, messages_with_hint, &retry_budget, &control, repair_schema.take(), |delta| {
+                        if can_stream {
+                            displayed.push_str(delta);
+                            let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
+                        }
+                    }, if use_native_transcript { Some(ollama_tools_payload.clone()) } else { None }, &setup_flags.inference_provider).await;
                 }
             }
             
@@ -7012,6 +7058,18 @@ mod step_4_1b_tests {
         let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
         assert_eq!(new_obs, running_total - last_compacted_tool_count);
         assert!(should, "High token usage + >=4 new observations must re-open the gate");
+    }
+
+    #[test]
+    fn expanded_retry_output_budget_doubles_and_caps() {
+        // 4096/65536 -> 8192
+        assert_eq!(expanded_retry_output_budget(4096, 65536), 8192);
+        // 8192/65536 -> 16384
+        assert_eq!(expanded_retry_output_budget(8192, 65536), 16384);
+        // 16384/65536 -> 16384 (capped)
+        assert_eq!(expanded_retry_output_budget(16384, 65536), 16384);
+        // 4096/6000 -> 4096 (never shrinks below current)
+        assert_eq!(expanded_retry_output_budget(4096, 6000), 4096);
     }
 }
 
