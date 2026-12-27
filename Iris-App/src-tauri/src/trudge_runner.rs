@@ -2,6 +2,7 @@
 // Sprint 3C-2a: Core module & Tauri command wiring (Backend Only)
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -712,6 +713,173 @@ fn trudge_state_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 // ============================================================================
+// Step 4.2c-9: Pure shelving & File Cabinet helpers (zero-loss archiving)
+// ============================================================================
+
+/// Estimate context usage as a percentage of the input char budget by summing
+/// approximate serialized sizes of the native transcript messages.
+/// Result is clamped to `0.0..=100.0`.
+pub fn estimate_native_messages_usage_pct(messages: &[Value], input_char_budget: usize) -> f32 {
+    let total_chars: usize = messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0))
+        .sum();
+    let pct = total_chars as f32 / input_char_budget.max(1) as f32 * 100.0;
+    pct.clamp(0.0, 100.0)
+}
+
+/// Step 4.2c-9: Decide whether to shelve now. True ONLY when the tier is
+/// Tier2/Tier3, real usage >= 75%, more than 8 messages exist, and either no
+/// shelf has been taken yet or at least 8 actions have elapsed since the last
+/// shelf (cooldown window).
+pub fn should_shelve_now(
+    tier: PromptTier,
+    usage_pct: f32,
+    actions_taken: usize,
+    last_shelved_action: Option<usize>,
+    message_count: usize,
+) -> bool {
+    if !matches!(tier, PromptTier::Tier2 | PromptTier::Tier3) {
+        return false;
+    }
+    if usage_pct < 75.0 {
+        return false;
+    }
+    if message_count <= 8 {
+        return false;
+    }
+    match last_shelved_action {
+        None => true,
+        Some(last) => actions_taken.saturating_sub(last) >= 8,
+    }
+}
+
+/// Step 4.2c-9: Result of partitioning the native transcript for shelving.
+#[derive(Debug, Clone)]
+pub struct ShelfPartition {
+    /// Leading `system` messages plus the first `user` message verbatim (never dropped).
+    pub kept_head: Vec<Value>,
+    /// Every message strictly between head and tail — archived verbatim to the shelf file.
+    pub evicted: Vec<Value>,
+    /// At least the last `keep_tail_min` messages, with the cut walked backward past
+    /// `tool` messages so no tool result is ever orphaned from its assistant call.
+    pub kept_tail: Vec<Value>,
+}
+
+/// Step 4.2c-9: Partition native messages into kept head / evicted / kept tail.
+///
+/// - `kept_head`: leading `system` messages + the FIRST `role == "user"` message verbatim.
+///   If no user message exists, one is synthesized from `fallback_user_goal`.
+/// - `kept_tail`: at least the last `keep_tail_min` messages; the cut index walks
+///   backward while `messages[cut]["role"] == "tool"` so a tool message is never
+///   separated from its preceding assistant message carrying `tool_calls`.
+/// - `evicted`: every message strictly between head and tail (no duplicates, no loss).
+pub fn partition_native_messages_for_shelving(
+    messages: &[Value],
+    fallback_user_goal: &str,
+    keep_tail_min: usize,
+) -> ShelfPartition {
+    let role_of = |m: &Value| m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+
+    // --- kept_head: leading system messages + first user message verbatim ---
+    let mut kept_head: Vec<Value> = Vec::new();
+    for msg in messages {
+        if role_of(msg) == "system" {
+            kept_head.push(msg.clone());
+        } else {
+            break;
+        }
+    }
+    // head_end is the exclusive index where evicted messages begin. When no user
+    // message exists, a synthesized one goes into kept_head and everything after
+    // the leading system block is evictable.
+    let (head_end, synthesized_user) = match messages.iter().position(|m| role_of(m) == "user") {
+        Some(idx) => {
+            kept_head.push(messages[idx].clone());
+            (idx + 1, false)
+        }
+        None => {
+            kept_head.push(json!({"role": "user", "content": fallback_user_goal}));
+            (kept_head.len(), true)
+        }
+    };
+
+    // --- kept_tail: last keep_tail_min messages, walked back past tool messages ---
+    let mut cut = if synthesized_user {
+        // Only real messages after the leading system block are candidates.
+        head_end.min(messages.len())
+    } else {
+        messages.len().saturating_sub(keep_tail_min)
+    };
+    while cut > head_end && role_of(&messages[cut]) == "tool" {
+        cut -= 1;
+    }
+    cut = cut.max(head_end);
+
+    let kept_tail: Vec<Value> = if synthesized_user { Vec::new() } else { messages[cut..].to_vec() };
+    let evicted: Vec<Value> = if synthesized_user { messages[head_end..].to_vec() } else { messages[head_end..cut].to_vec() };
+
+    ShelfPartition { kept_head, evicted, kept_tail }
+}
+
+/// Step 4.2c-9: Render a compact human-readable Markdown archive of the evicted
+/// messages. Header carries shelf metadata; every evicted message is appended verbatim.
+pub fn format_shelf_markdown(
+    shelf_num: usize,
+    usage_pct: f32,
+    actions_taken: usize,
+    evicted: &[Value],
+) -> String {
+    let mut tools_seen: Vec<String> = Vec::new();
+    for msg in evicted {
+        if let Some(name) = msg.get("tool_name").and_then(Value::as_str) {
+            if !tools_seen.iter().any(|t| t == name) {
+                tools_seen.push(name.to_string());
+            }
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Shelf #{shelf_num} — Clean-Desk Archive\n\n\
+         - Usage at shelving: {:.1}%\n\
+         - Actions taken: {actions_taken}\n\
+         - Messages archived: {}\n\
+         - Tools seen: {}\n\n",
+        usage_pct,
+        evicted.len(),
+        if tools_seen.is_empty() {
+            "(none)".to_string()
+        } else {
+            tools_seen.join(", ")
+        }
+    ));
+    out.push_str("## Archived messages (verbatim)\n");
+    for msg in evicted {
+        out.push_str("\n```json\n");
+        out.push_str(&serde_json::to_string_pretty(msg).unwrap_or_else(|_| msg.to_string()));
+        out.push_str("\n```\n");
+    }
+    out
+}
+
+/// Step 4.2c-9: Save the shelf Markdown fail-soft to
+/// `<trudge_dir>/shelves/<run_id>/shelf_{:03}.md`, returning the file path string.
+pub fn append_shelf_file(
+    app: &AppHandle,
+    run_id: &str,
+    shelf_num: usize,
+    markdown: &str,
+) -> Result<String, String> {
+    let dir = trudge_state_dir(app)?
+        .join("shelves")
+        .join(run_id);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("shelf_{:03}.md", shelf_num));
+    fs::write(&path, markdown).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+// ============================================================================
 // Tauri Commands
 // ============================================================================
 
@@ -1147,5 +1315,113 @@ Empty line above.
         assert!(!state.exit_gates_green);
         assert_eq!(state.record_post_green_call(), 1);
         assert!(!state.is_exit_on_green_satisfied());
+    }
+
+    // ========================================================================
+    // Step 4.2c-9: Shelving & File Cabinet helper tests
+    // ========================================================================
+
+    #[test]
+    fn estimate_usage_scales_with_content_and_clamps() {
+        let small = vec![json!({"role": "user", "content": "hi"})];
+        let big = vec![json!({"role": "user", "content": "x".repeat(500)})];
+        let pct_small = estimate_native_messages_usage_pct(&small, 1000);
+        let pct_big = estimate_native_messages_usage_pct(&big, 1000);
+        assert!(pct_small < pct_big, "usage must scale with serialized size");
+        assert!(pct_small >= 0.0 && pct_small <= 100.0);
+        assert!(pct_big >= 0.0 && pct_big <= 100.0);
+        // Oversized content clamps to 100.0 rather than exceeding it.
+        let huge = vec![json!({"role": "user", "content": "y".repeat(50_000)})];
+        assert_eq!(estimate_native_messages_usage_pct(&huge, 100), 100.0);
+        // Empty transcript is 0%, and a zero budget never divides by zero.
+        assert_eq!(estimate_native_messages_usage_pct(&[], 1000), 0.0);
+        let _ = estimate_native_messages_usage_pct(&small, 0);
+    }
+
+    #[test]
+    fn should_shelve_now_gates() {
+        // Below 75% usage: never shelve.
+        assert!(!should_shelve_now(PromptTier::Tier3, 74.9, 10, None, 20));
+        // Within the 8-action cooldown window: no.
+        assert!(!should_shelve_now(PromptTier::Tier2, 90.0, 15, Some(10), 20));
+        // Exactly 8 actions after last shelf: yes (saturating_sub >= 8).
+        assert!(should_shelve_now(PromptTier::Tier2, 90.0, 18, Some(10), 20));
+        // Tier1 never shelves regardless of usage.
+        assert!(!should_shelve_now(PromptTier::Tier1, 99.0, 50, None, 100));
+        // <= 8 messages: no.
+        assert!(!should_shelve_now(PromptTier::Tier3, 99.0, 50, None, 8));
+        // All conditions pass: yes.
+        assert!(should_shelve_now(PromptTier::Tier3, 75.0, 12, None, 9));
+    }
+
+    #[test]
+    fn partition_keeps_head_user_prompt_and_walks_past_tools() {
+        let messages = vec![
+            json!({"role": "system", "content": "SYS"}),
+            json!({"role": "user", "content": "GOAL"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_name": "read_file", "content": "out1"}),
+            json!({"role": "assistant", "content": "mid"}),
+            json!({"role": "tool", "tool_name": "grep", "content": "out2"}),
+        ];
+        let p = partition_native_messages_for_shelving(&messages, "FALLBACK", 6);
+        // Head keeps system + first user verbatim.
+        assert_eq!(p.kept_head.len(), 2);
+        assert_eq!(p.kept_head[0]["content"], json!("SYS"));
+        assert_eq!(p.kept_head[1]["content"], json!("GOAL"));
+        // keep_tail_min (6) >= len, cut walks back past trailing tool to index 2
+        // so no orphaned tool message starts kept_tail.
+        assert_eq!(p.kept_tail.len(), 4);
+        assert_ne!(p.kept_tail[0]["role"], json!("tool"));
+        // Every middle message is evicted exactly once — zero loss.
+        assert_eq!(p.evicted.len(), messages.len() - p.kept_head.len() - p.kept_tail.len());
+        // With the whole transcript inside keep_tail_min, nothing is evicted here;
+        // a smaller tail window evicts the middle messages verbatim instead.
+        // keep_tail_min=4: cut starts at index 2 (assistant w/ tool_calls), so the
+        // assistant->tool pair stays intact and indices 2..6 form kept_tail.
+        let p_small = partition_native_messages_for_shelving(&messages, "FALLBACK", 4);
+        assert_eq!(p_small.evicted.len(), 0);
+        assert_ne!(p_small.kept_tail[0]["role"], json!("tool"));
+        // keep_tail_min=3: cut starts at index 3 (tool), walks back to the assistant
+        // at index 2 — zero orphaned tool messages, evicted stays empty.
+        let p_tight = partition_native_messages_for_shelving(&messages, "FALLBACK", 3);
+        assert_ne!(p_tight.kept_tail[0]["role"], json!("tool"));
+        assert_eq!(p_tight.evicted.len(), 0);
+        // keep_tail_min=1: cut walks back from the trailing tool (index 5) to the
+        // assistant at index 4; nothing between head and tail is evicted.
+        let p_one = partition_native_messages_for_shelving(&messages, "FALLBACK", 1);
+        assert_ne!(p_one.kept_tail[0]["role"], json!("tool"));
+        // Zero-loss accounting always holds regardless of window size.
+        for part in [&p, &p_small, &p_tight, &p_one] {
+            assert_eq!(part.kept_tail.len() + part.evicted.len() + part.kept_head.len().min(messages.len()), messages.len());
+        }
+        // A transcript with a long middle genuinely evicts the middle verbatim:
+        // keep_tail_min=2 keeps only the final assistant->tool pair.
+        let p_mid = partition_native_messages_for_shelving(&messages, "FALLBACK", 2);
+        assert_eq!(p_mid.evicted.len(), messages.len() - p_mid.kept_head.len() - p_mid.kept_tail.len());
+        assert_eq!(p_mid.evicted[0]["role"], json!("assistant"));
+
+        // No user message present: synthesize from fallback_user_goal.
+        let no_user = vec![
+            json!({"role": "system", "content": "SYS"}),
+            json!({"role": "assistant", "content": "a"}),
+        ];
+        let p2 = partition_native_messages_for_shelving(&no_user, "FALLBACK GOAL", 6);
+        assert_eq!(p2.kept_head.last().unwrap()["content"], json!("FALLBACK GOAL"));
+        assert_eq!(p2.kept_head.last().unwrap()["role"], json!("user"));
+    }
+
+    #[test]
+    fn format_shelf_markdown_preserves_text_and_lists_tools() {
+        let evicted = vec![
+            json!({"role": "tool", "tool_name": "read_file", "content": "UNIQUE_BODY_12345"}),
+            json!({"role": "assistant", "content": "thinking"}),
+            json!({"role": "tool", "tool_name": "grep", "content": "body2"}),
+        ];
+        let md = format_shelf_markdown(1, 78.5, 12, &evicted);
+        assert!(md.contains("Shelf #1"));
+        assert!(md.contains("UNIQUE_BODY_12345"), "evicted text must be verbatim");
+        assert!(md.contains("read_file") && md.contains("grep"), "tool names listed");
+        assert!(md.contains("78.5") || md.contains("78.5%"));
     }
 }

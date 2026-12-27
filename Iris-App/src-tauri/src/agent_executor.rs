@@ -1074,6 +1074,9 @@ fn apply_tools_or_format(request: &mut Value, schema: Option<Value>, tools_paylo
 
 /// Sprint 4B-1: Determine if Tier 3 context should be shelved at ~50% usage.
 /// Returns true at >= 50.0% on Tier 3; never on Tier 0/1.
+/// Step 4.2c-9: superseded by `trudge_runner::should_shelve_now` in the live loop;
+/// retained for contract-compatibility tests.
+#[allow(dead_code)]
 fn should_shelve_trudge_context(tier: trudge_runner::PromptTier, context_usage_percent: f32) -> bool {
     matches!(tier, trudge_runner::PromptTier::Tier3) && context_usage_percent >= 50.0
 }
@@ -2644,7 +2647,13 @@ pub(super) async fn run(
         const TIERED_HISTORY_VERBATIM_TURNS: usize = 6;
         history_msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS)
     };
-    
+
+    // Step 4.2c-9: Clean-desk shelving state — real usage measurement, cooldown tracking,
+    // and the File Cabinet index of archived shelf files (zero-loss archiving).
+    let mut last_shelved_action: Option<usize> = None;
+    let mut shelf_index: Vec<String> = Vec::new();
+    let mut shelf_counter: usize = 0;
+
     for _ in 0..budget.max_actions {
         if task.status != TaskStatus::Running {break;}
         if task.total_actions.saturating_sub(action_start)>=budget.max_actions {break;}
@@ -2662,25 +2671,29 @@ pub(super) async fn run(
             break;
         }
         
-        // Sprint 4B-1: Live context tracking & ~50% clean-desk shelving for Tier 2/3 trudge runs.
-        // Note: Full context tracking would require access to the actual prompt messages,
-        // which are built later in the loop. For now, we use a simplified approach that
-        // tracks based on task progress and action count.
+        // Step 4.2c-9: Live context tracking & zero-loss clean-desk shelving for Tier 2/3 trudge runs.
+        // Usage is measured from the REAL serialized native transcript when available;
+        // shelving archives evicted messages verbatim to shelf files (File Cabinet)
+        // and rebuilds the transcript as system + user goal + Desk Note Card + intact tail.
         if let Some(ref mut run_state) = trudge_run {
             if matches!(run_state.tier, trudge_runner::PromptTier::Tier2 | trudge_runner::PromptTier::Tier3) {
-                // Estimate context usage based on actions taken (simplified heuristic).
-                // In a full implementation, this would measure actual prompt character count.
                 let actions_taken = task.total_actions.saturating_sub(action_start);
-                let estimated_usage = (actions_taken as f32 / budget.max_actions as f32 * 100.0).clamp(0.0, 100.0);
+                // Measure real context usage from the native transcript; fall back to the
+                // action heuristic only when no native transcript exists.
+                let estimated_usage = if use_native_transcript && !native_messages.is_empty() {
+                    trudge_runner::estimate_native_messages_usage_pct(&native_messages, budget.input_char_budget())
+                } else {
+                    (actions_taken as f32 / budget.max_actions as f32 * 100.0).clamp(0.0, 100.0)
+                };
                 run_state.context_usage_percent = estimated_usage;
-                
-                // Check if we should shelve context at >= 50% on Tier 3.
-                if should_shelve_trudge_context(run_state.tier, estimated_usage) {
+
+                // Gate shelving on real usage, message count, and the 8-action cooldown.
+                if trudge_runner::should_shelve_now(run_state.tier, estimated_usage, actions_taken, last_shelved_action, native_messages.len()) {
                     // Save current state (skeleton steps, verbatim bookmarks, recent corrections).
                     if let Err(e) = run_state.save(app) {
                         eprintln!("Warning: Failed to save Trudge run state before shelving: {}", e);
                     }
-                    
+
                     // Build fresh resume packet.
                     let packet = trudge_runner::build_resume_packet(
                         &run_state.steps,
@@ -2688,52 +2701,88 @@ pub(super) async fn run(
                         &run_state.corrections,
                         estimated_usage,
                     );
-                    
-                    // Sprint 4B-1d: Reset native_messages to stable system prompt + fresh RESUME PACKET + latest tool result.
+
+                    // Step 4.2c-9: Zero-loss File Cabinet shelving on the native transcript.
                     if use_native_transcript {
-                        let mut reset_prefix = Vec::new();
-                        // Stable system prompt.
-                        let system_content = action_messages_with_autopilot(&turn_request, &task, if direct_answer {None} else {previous.as_ref()}, &budget, &tools, "", "", autopilot)
-                            .iter().find(|msg| msg.get("role").and_then(Value::as_str) == Some("system"))
-                            .and_then(|msg| msg.get("content").and_then(Value::as_str))
-                            .unwrap_or("")
-                            .to_string();
-                        if !system_content.is_empty() {
-                            reset_prefix.push(json!({"role": "system", "content": system_content}));
-                        }
-                        // Fresh RESUME PACKET.
-                        if !packet.active_steps.is_empty() || !packet.bookmarks.is_empty() || !packet.recent_corrections.is_empty() {
-                            let mut resume_lines = vec!["RESUME PACKET (open loops, verbatim bookmarks, recent corrections):".to_string()];
+                        let partition = trudge_runner::partition_native_messages_for_shelving(&native_messages, &task.goal, 6);
+                        if !partition.evicted.is_empty() {
+                            shelf_counter += 1;
+                            let markdown = trudge_runner::format_shelf_markdown(shelf_counter, estimated_usage, actions_taken, &partition.evicted);
+                            // Fail-soft: a disk write failure logs a warning but never aborts the turn.
+                            let shelf_path = match trudge_runner::append_shelf_file(app, &run_state.run_id, shelf_counter, &markdown) {
+                                Ok(path) => Some(path),
+                                Err(e) => {
+                                    eprintln!("Warning: Failed to write shelf file #{}: {}", shelf_counter, e);
+                                    None
+                                }
+                            };
+                            let mut tools_seen: Vec<String> = Vec::new();
+                            for msg in &partition.evicted {
+                                if let Some(name) = msg.get("tool_name").and_then(Value::as_str) {
+                                    if !tools_seen.iter().any(|t| t == name) {
+                                        tools_seen.push(name.to_string());
+                                    }
+                                }
+                            }
+                            let tools_label = if tools_seen.is_empty() { "(none)".to_string() } else { tools_seen.join(", ") };
+                            let file_name = format!("shelf_{:03}.md", shelf_counter);
+                            let index_entry = match &shelf_path {
+                                Some(path) => format!("{}: {} msgs archived at action {} ({}); path={}", file_name, partition.evicted.len(), actions_taken, tools_label, path),
+                                None => format!("{}: {} msgs archived at action {} ({}) [write failed]", file_name, partition.evicted.len(), actions_taken, tools_label),
+                            };
+                            shelf_index.push(index_entry.clone());
+
+                            // Rebuild the transcript: kept head (system + original user goal verbatim),
+                            // one compact Desk Note Card (RESUME PACKET + FILE CABINET INDEX + honesty note),
+                            // then the intact kept tail (assistant(tool_calls) -> tool pairs).
+                            let mut rebuilt: Vec<Value> = Vec::new();
+                            for msg in &partition.kept_head {
+                                if msg.get("role").and_then(Value::as_str) == Some("system") {
+                                    rebuilt.push(msg.clone());
+                                }
+                            }
+                            if let Some(user_msg) = partition.kept_head.iter().find(|msg| msg.get("role").and_then(Value::as_str) == Some("user")) {
+                                rebuilt.push(user_msg.clone());
+                            }
+                            let mut note_lines = vec!["RESUME PACKET (open loops, verbatim bookmarks, recent corrections):".to_string()];
                             if !packet.active_steps.is_empty() {
-                                resume_lines.push("Open loops:".to_string());
+                                note_lines.push("Open loops:".to_string());
                                 for s in &packet.active_steps {
-                                    resume_lines.push(format!("- {}: {}", s.id, s.description));
+                                    note_lines.push(format!("- {}: {}", s.id, s.description));
                                 }
                             }
                             if !packet.bookmarks.is_empty() {
-                                resume_lines.push("Verbatim bookmarks:".to_string());
+                                note_lines.push("Verbatim bookmarks:".to_string());
                                 for b in &packet.bookmarks {
-                                    resume_lines.push(format!("- [{}]: {}", b.timestamp, b.content));
+                                    note_lines.push(format!("- [{}]: {}", b.timestamp, b.content));
                                 }
                             }
                             if !packet.recent_corrections.is_empty() {
-                                resume_lines.push("Recent corrections:".to_string());
+                                note_lines.push("Recent corrections:".to_string());
                                 for c in &packet.recent_corrections {
-                                    resume_lines.push(format!("- {c}"));
+                                    note_lines.push(format!("- {c}"));
                                 }
                             }
-                            reset_prefix.push(json!({"role": "system", "content": resume_lines.join("\n")}));
+                            note_lines.push("FILE CABINET INDEX (zero-loss archives):".to_string());
+                            for entry in &shelf_index {
+                                note_lines.push(format!("- {entry}"));
+                            }
+                            note_lines.push("Nothing was deleted: prior tool outputs remain retrievable via read_agent_evidence(id), and evicted transcript messages are archived verbatim in the shelf file(s) listed above.".to_string());
+                            rebuilt.push(json!({"role": "system", "content": note_lines.join("\n")}));
+                            for msg in &partition.kept_tail {
+                                rebuilt.push(msg.clone());
+                            }
+
+                            let before_usage = estimated_usage;
+                            native_messages = rebuilt;
+                            last_shelved_action = Some(actions_taken);
+                            run_state.context_usage_percent = trudge_runner::estimate_native_messages_usage_pct(&native_messages, budget.input_char_budget());
+
+                            record_reasoning(window, event_name, &mut task, &format!("Clean-desk shelf #{}: {:.0}% -> {:.0}% (archived {} msgs to {}; user prompt and 6 recent msgs preserved).", shelf_counter, before_usage, run_state.context_usage_percent, partition.evicted.len(), file_name));
                         }
-                        // Latest tool result (if any).
-                        if let Some(last_tool_msg) = native_messages.iter().rev().find(|msg| msg.get("role").and_then(Value::as_str) == Some("tool")) {
-                            reset_prefix.push(last_tool_msg.clone());
-                        }
-                        native_messages = reset_prefix;
                     }
-                    
-                    record_reasoning(window, event_name, &mut task, &format!("Clean-desk context shelving at {:.0}%: compacted history and restored open-loop resume packet.", estimated_usage));
                 }
-                
+
                 // Persist updated context usage.
                 if let Err(e) = run_state.save(app) {
                     eprintln!("Warning: Failed to persist Trudge context usage: {}", e);
