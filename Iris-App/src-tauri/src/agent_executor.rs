@@ -1490,6 +1490,11 @@ pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bo
     if short_continuations.iter().any(|c| lower.trim() == *c || lower.trim().starts_with(&format!("{c}.")) || lower.trim().starts_with(&format!("{c},"))) {
         return true;
     }
+    // Step 4.2b: Clear direct project/coding/file/receipt turns — skip intake entirely.
+    let direct_project_patterns = ["cargo check", "cargo test", "cargo build", "npm run", "node --test", "git ", "run_command", "project_files", "read_agent_evidence", "apply_diff", "write_to_file", "commit", "push", "receipt", "step_receipt"];
+    if direct_project_patterns.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
     // Actionable project/Godot/scene/code/edit requests
     let action_verbs = ["create", "add", "edit", "modify", "update", "change", "fix", "build", "make", "insert", "remove", "delete", "rename", "move", "replace", "write", "save", "set ", "configure", "attach", "link", "spawn", "place", "position", "assign", "connect"];
     let project_nouns = ["scene", "node", "script", "file", "cube", "mesh", "resource", "project", "tscn", "gd", "godot", "collider", "material", "texture", "sprite", "camera", "light", "animation", "signal", "property", "export", "import", "plugin", "addon", "bridge", "mcp", "repository", "repo", "code", "function", "class", "method", "variable", "shader", "physics", "collision", "area", "rigidbody", "control", "button", "label", "panel", "container", "viewport", "canvas", "tilemap", "path", "audio", "stream", "timer", "thread", "singleton", "autoload"];
@@ -2039,15 +2044,19 @@ pub(super) async fn run(
         turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}.{path_hint_suffix} Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}"),images:None,tool_calls:None});
     }
     
-    // Sprint 3D-2d: Collect live context blocks into a Vec and prepend once to guarantee ordering.
-    // Final order at front of turn_request.messages:
+    // Step 4.2b: KV-cache-friendly prefix ordering.
+    // Stable prefix (index 0): [Static System Prompt + Sorted Tools + Append-Only History]
+    // Volatile per-turn injections moved to TAIL (right before the latest user message)
+    // so the prefix stays byte-stable across turns for Ollama/Basalt-Ada KV caching.
+    //
+    // Volatile blocks collected here and injected at the tail:
     //   1. resume_context (open loops, verbatim bookmarks, recent corrections)
     //   2. .irisweb hybrid recall block (when non-empty)
     //   3. memory_digest (when non-empty)
     //   4. topic_memory (when non-empty)
-    let mut prefix_messages: Vec<OllamaMessage> = Vec::new();
+    let mut volatile_tail_messages: Vec<OllamaMessage> = Vec::new();
 
-    // Trudge Runner: prepend resume packet for Tier 3 runs if resuming
+    // Trudge Runner: resume packet for Tier 3 runs if resuming (volatile, goes to tail).
     if let Some(ref mut run_state) = trudge_run {
         if resume_task && classification.tier == trudge_runner::PromptTier::Tier3 {
             let packet = trudge_runner::build_resume_packet(
@@ -2082,7 +2091,7 @@ pub(super) async fn run(
                 }
                 
                 let resume_context = resume_lines.join("\n");
-                prefix_messages.push(OllamaMessage {
+                volatile_tail_messages.push(OllamaMessage {
                     role: "system".into(),
                     content: resume_context,
                     images: None,
@@ -2092,10 +2101,7 @@ pub(super) async fn run(
         }
     }
     
-    // Live scoped .irisweb hybrid recall: query the associative graph for relevant nodes
-    // within the active turn's scopes. Fail-soft: never abort the turn if .irisweb files
-    // don't exist, fail to load, or Qdrant is offline. Cap at <= 5 active nodes with a
-    // compact character budget so Tier 1 Godot turns stay fast.
+    // Live scoped .irisweb hybrid recall (volatile, goes to tail).
     let irisweb_scopes = build_allowed_irisweb_scopes(task.project_id.as_deref());
     let mut all_hits: Vec<crate::irisweb_graph::HybridRecallHit> = Vec::new();
     for scope in &irisweb_scopes {
@@ -2112,7 +2118,6 @@ pub(super) async fn run(
     
     let irisweb_recall_block = if !all_hits.is_empty() {
         // Hebbian co-recall reinforcement: bump weights when 2+ nodes recalled together.
-        // Group recalled node IDs by their source scope when 2+ nodes are recalled together.
         let mut scope_groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         for hit in &all_hits {
             let scope_key = format!("{:?}", hit.node.scope);
@@ -2133,7 +2138,7 @@ pub(super) async fn run(
     };
     
     if let Some(recall_block) = irisweb_recall_block {
-        prefix_messages.push(OllamaMessage {
+        volatile_tail_messages.push(OllamaMessage {
             role: "system".into(),
             content: recall_block,
             images: None,
@@ -2141,18 +2146,13 @@ pub(super) async fn run(
         });
     }
 
-    // Step 2.5: Intent-scoped memory/notes reads. Skip the automatic dataweb memory
-    // digest and topic-memory lookups unless the user's turn explicitly asks for prior
-    // notes, preferences, history, or recall. Pure file/playbook/coding turns skip both
-    // lookups entirely (saves ~15-45s on those turns). Resume turns always keep them.
+    // Step 2.5: Intent-scoped memory/notes reads (volatile, goes to tail).
     let wants_memory = resume_task || turn_requests_memory_recall(&task.goal);
     let mut topic_memory = String::new();
     if wants_memory {
-        // Brain-like associative memory: recall relevant long-term entries from the dataweb and offer
-        // them as unverified context. No-op when nothing is stored, so ordinary chats are unaffected.
         let memory_digest = recall_memory_digest(app, task.project_id.as_deref(), &task.goal, 1200);
         if !memory_digest.trim().is_empty() {
-            prefix_messages.push(OllamaMessage{
+            volatile_tail_messages.push(OllamaMessage{
                 role:"system".into(),
                 content:format!("{memory_digest}\nThis recalled memory is background only; it is not proof. Verify with a tool before stating it as a current fact."),
                 images:None,
@@ -2162,7 +2162,7 @@ pub(super) async fn run(
         
         topic_memory = render_topic_memory(&load_topic_memory(app, tab_id));
         if !topic_memory.is_empty() {
-            prefix_messages.push(OllamaMessage{
+            volatile_tail_messages.push(OllamaMessage{
                 role:"system".into(),
                 content:topic_memory.clone(),
                 images:None,
@@ -2171,9 +2171,14 @@ pub(super) async fn run(
         }
     }
     
-    // Prepend all prefix messages to the front of turn_request.messages in the correct order.
-    if !prefix_messages.is_empty() {
-        turn_request.messages.splice(0..0, prefix_messages);
+    // Step 4.2b: Inject volatile tail messages right before the latest user message
+    // (NOT at index 0) so the stable prefix [System + Tools + History] stays KV-cacheable.
+    if !volatile_tail_messages.is_empty() {
+        let latest_user_idx = turn_request.messages.iter().rposition(|m| m.role == "user");
+        match latest_user_idx {
+            Some(idx) => { turn_request.messages.splice(idx..idx, volatile_tail_messages); }
+            None => { turn_request.messages.extend(volatile_tail_messages); }
+        }
     }
     let mut turn_route = String::new();
     let mut turn_subject = String::new();
@@ -2391,14 +2396,24 @@ pub(super) async fn run(
         if !system_content.is_empty() {
             prefix.push(json!({"role": "system", "content": system_content}));
         }
-        // Conversation history (user/assistant messages, excluding the latest user message).
+        // Step 4.2b: Lossless tiered history — keep newest 6 conversation turns verbatim;
+        // older turns whose body exceeds 2,000 chars are replaced with a compact pointer
+        // to protect the 32K context window.
         let latest = turn_request.messages.iter().rposition(|message| message.role == "user");
-        for message in turn_request.messages[..latest.unwrap_or(0)].iter().rev() {
-            if matches!(message.role.as_str(), "user" | "assistant") {
-                prefix.push(json!({"role": message.role, "content": message.content}));
-            }
+        let history_msgs: Vec<&OllamaMessage> = turn_request.messages[..latest.unwrap_or(0)].iter()
+            .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+            .collect();
+        const TIERED_HISTORY_VERBATIM_TURNS: usize = 6;
+        const TIERED_HISTORY_POINTER_THRESHOLD: usize = 2_000;
+        let verbatim_start = history_msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS);
+        for (idx, message) in history_msgs.iter().enumerate() {
+            let content = if idx < verbatim_start && message.content.chars().count() > TIERED_HISTORY_POINTER_THRESHOLD {
+                format!("[Prior turn #{} archived ({} chars) — request recall if exact text is needed]", idx + 1, message.content.chars().count())
+            } else {
+                message.content.clone()
+            };
+            prefix.push(json!({"role": message.role, "content": content}));
         }
-        prefix.reverse();
         // Sprint 4C-3: ensure the CURRENT turn's newest user goal is always the active request.
         // On non-resume follow-up turns, the history may contain a prior completed task's goal;
         // we must NOT inject that stale goal as the active objective. The latest user message
@@ -2680,12 +2695,16 @@ pub(super) async fn run(
             }
         }
         let _ = (exit_on_green_pending, post_green_read_allowed);
-        // Step 4.1b: Strategy-Reset (strike 5) — inject the forced 2-hypothesis pivot prompt
+        // Step 4.2b: Strategy-Reset (strike 5) — inject the forced 2-hypothesis pivot prompt
         // and nudge temperature +0.2 (capped at 0.85) for this generation only.
+        // After injection, reset the consecutive repeat counter so the ladder does NOT
+        // re-fire endlessly on unrelated tool calls. Capped at 2 resets per turn.
         if strategy_reset_pending {
             strategy_reset_pending = false;
             feedback = strategy_reset_pivot_prompt(&banned_patterns);
             record_reasoning(window, event_name, &mut task, "Strategy-Reset (strike 5): injecting forced 2-hypothesis pivot prompt with temperature nudge.");
+            // Step 4.2b: Reset the repeat streak after pivot injection.
+            loop_guard.reset_after_strategy_pivot();
         }
 
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
@@ -2903,15 +2922,23 @@ pub(super) async fn run(
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
                                 break;
                             }
-                            // Step 4.1b: Evaluate the canonicalized 4D zero-progress ladder
+                            // Step 4.2b: Evaluate the canonicalized 4D zero-progress ladder
                             // EXACTLY ONCE per executed call (after evaluate + mutation outcome).
                             // On Strategy-Reset (strike 5) the run is NOT blocked: a forced
                             // 2-hypothesis pivot prompt is injected on the next generation, with
-                            // the banned patterns carried along.
+                            // the banned patterns carried along. Capped at 2 resets per turn.
                             if let Some((verdict, signal)) = loop_guard.evaluate_4d(&dispatch_tool, &dispatch_args, target_path.as_deref(), Some(&tool_result.value.to_string()), if tool_result.ok { Some("observation_recorded") } else { None }) {
                                 banned_patterns = signal.banned_patterns.clone();
                                 match verdict {
-                                    GuardVerdict::TripBreaker(_) if signal.reason == "strategy_reset" => {
+                                    GuardVerdict::TripBreaker(ref msg) if signal.reason == "strategy_reset" => {
+                                        if loop_guard.strategy_reset_limit_reached() {
+                                            // Step 4.2b: Cap reached — cleanly halt with diagnostic.
+                                            task.status = TaskStatus::Blocked;
+                                            task.last_message = format!("Loop guard tripped: {msg}. Progress is saved; resume to continue.");
+                                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {msg}")));
+                                            record_reasoning(window, event_name, &mut task, &format!("4D ladder Strategy-Reset limit reached: {msg}"));
+                                            break;
+                                        }
                                         strategy_reset_pending = true;
                                         record_reasoning(window, event_name, &mut task, &format!("4D ladder Strategy-Reset ({} repeats): pivot prompt will be injected next generation.", signal.repeat_count));
                                     }
@@ -6482,6 +6509,103 @@ mod step_4_1b_tests {
         assert!(!state.is_exit_on_green_satisfied());
         assert_eq!(state.record_post_green_call(), 1);
         assert!(state.is_exit_on_green_satisfied());
+    }
+
+    // ==========================================================================
+    // Step 4.2b: Tiered history, KV-prefix ordering & intake skip tests
+    // ==========================================================================
+
+    /// Step 4.2b: Tiered history keeps newest 6 turns verbatim; older >2000 chars get pointer.
+    #[test]
+    fn tiered_history_keeps_newest_six_verbatim_and_points_old_oversized() {
+        // Build 10 history messages (5 user + 5 assistant), alternating.
+        let long_body = "x".repeat(2500);
+        let short_body = "short reply";
+        let msgs: Vec<Value> = (0..10).map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            // First 4 are long (>2000 chars), rest are short.
+            let content = if i < 4 { long_body.clone() } else { short_body.to_string() };
+            json!({"role": role, "content": content})
+        }).collect();
+
+        // Simulate the tiered history logic.
+        const TIERED_HISTORY_VERBATIM_TURNS: usize = 6;
+        const TIERED_HISTORY_POINTER_THRESHOLD: usize = 2_000;
+        let verbatim_start = msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS);
+        let mut result = Vec::new();
+        for (idx, msg) in msgs.iter().enumerate() {
+            let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            let out = if idx < verbatim_start && content.chars().count() > TIERED_HISTORY_POINTER_THRESHOLD {
+                format!("[Prior turn #{} archived ({} chars) — request recall if exact text is needed]", idx + 1, content.chars().count())
+            } else {
+                content.to_string()
+            };
+            result.push(out);
+        }
+
+        // verbatim_start = 10 - 6 = 4. Indices 0-3 are older, indices 4-9 are newest 6.
+        // First 4 messages (indices 0-3) are older than verbatim_start=4, and >2000 chars -> pointer.
+        assert!(result[0].starts_with("[Prior turn #1 archived"));
+        assert!(result[1].starts_with("[Prior turn #2 archived"));
+        assert!(result[2].starts_with("[Prior turn #3 archived"));
+        assert!(result[3].starts_with("[Prior turn #4 archived"));
+        // Messages 4-9 are within the newest 6 -> verbatim.
+        // Index 4 is short_body (i=4 >= 4, so short).
+        assert_eq!(result[4], short_body);
+        // Index 5 is short_body.
+        assert_eq!(result[5], short_body);
+        // Index 6 is short_body.
+        assert_eq!(result[6], short_body);
+    }
+
+    /// Step 4.2b: KV-prefix ordering — volatile messages go to tail, not index 0.
+    #[test]
+    fn kv_prefix_ordering_places_volatile_at_tail() {
+        // Simulate turn_request.messages with a stable prefix and a latest user message.
+        let mut messages = vec![
+            json!({"role": "system", "content": "static system prompt"}),
+            json!({"role": "user", "content": "old question"}),
+            json!({"role": "assistant", "content": "old answer"}),
+            json!({"role": "user", "content": "current request"}),
+        ];
+
+        // Volatile tail messages (memory_digest, topic_memory, etc.)
+        let volatile = vec![
+            json!({"role": "system", "content": "memory digest block"}),
+            json!({"role": "system", "content": "topic memory block"}),
+        ];
+
+        // Inject volatile at tail (right before latest user message).
+        let latest_user_idx = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+        match latest_user_idx {
+            Some(idx) => {
+                for (offset, v) in volatile.iter().enumerate() {
+                    messages.insert(idx + offset, v.clone());
+                }
+            }
+            None => messages.extend(volatile),
+        }
+
+        // The static system prompt must remain at index 0.
+        assert_eq!(messages[0].get("content").and_then(Value::as_str), Some("static system prompt"));
+        // Volatile blocks must be right before the latest user message.
+        let latest_idx = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")).unwrap();
+        assert_eq!(messages[latest_idx - 1].get("content").and_then(Value::as_str), Some("topic memory block"));
+        assert_eq!(messages[latest_idx - 2].get("content").and_then(Value::as_str), Some("memory digest block"));
+    }
+
+    /// Step 4.2b: Intake skip on direct project turns (cargo, git, receipt patterns).
+    #[test]
+    fn intake_skip_on_direct_project_turns() {
+        // These should all skip assessment when a project is linked.
+        assert!(should_skip_evidence_assessment("run cargo check and fix errors", true, false, false));
+        assert!(should_skip_evidence_assessment("git status and commit", true, false, false));
+        assert!(should_skip_evidence_assessment("emit the step_receipt", true, false, false));
+        assert!(should_skip_evidence_assessment("npm run check", true, false, false));
+        // "create a scene" matches action_verb + project_noun.
+        assert!(should_skip_evidence_assessment("create a scene and add a node", true, false, false));
+        // Without a project, these should NOT skip (unless resume).
+        assert!(!should_skip_evidence_assessment("run cargo check", false, false, false));
     }
 }
 

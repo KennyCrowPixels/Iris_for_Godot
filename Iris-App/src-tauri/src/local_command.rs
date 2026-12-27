@@ -203,15 +203,35 @@ pub fn cap_output(text: &str) -> (String, bool) {
 
 /// Build the environment for the child process, prepending Homebrew and Cargo
 /// paths so non-interactive shells find `cargo`, `node`, etc.
+/// Step 4.2b: Windows-aware — uses USERPROFILE/HOMEPATH and semicolon PATH separator.
 fn build_env() -> std::collections::HashMap<String, String> {
     let mut env = std::collections::HashMap::new();
-    if let Ok(path) = std::env::var("PATH") {
-        let mut entries: Vec<String> = vec!["/opt/homebrew/bin".to_string(), format!("{}/.cargo/bin", std::env::var("HOME").unwrap_or_default())];
-        entries.push(path);
-        env.insert("PATH".to_string(), entries.join(":"));
+    if cfg!(target_os = "windows") {
+        // Step 4.2b: Windows uses semicolon-separated PATH and USERPROFILE.
+        if let Ok(path) = std::env::var("PATH") {
+            let cargo_bin = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOMEPATH").map(|h| format!("{h}\\cargo\\bin")))
+                .unwrap_or_default();
+            let mut entries: Vec<String> = vec![];
+            if !cargo_bin.is_empty() {
+                entries.push(format!("{cargo_bin}\\cargo\\bin"));
+            }
+            entries.push(path);
+            env.insert("PATH".to_string(), entries.join(";"));
+        }
+        // Preserve Windows console code page for UTF-8 output.
+        env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
+        if let Ok(profile) = std::env::var("USERPROFILE") { env.insert("USERPROFILE".to_string(), profile); }
+    } else {
+        // Unix: prepend Homebrew and Cargo paths with colon separator.
+        if let Ok(path) = std::env::var("PATH") {
+            let mut entries: Vec<String> = vec!["/opt/homebrew/bin".to_string(), format!("{}/.cargo/bin", std::env::var("HOME").unwrap_or_default())];
+            entries.push(path);
+            env.insert("PATH".to_string(), entries.join(":"));
+        }
+        if let Ok(home) = std::env::var("HOME") { env.insert("HOME".to_string(), home); }
+        if let Ok(lang) = std::env::var("LANG") { env.insert("LANG".to_string(), lang); }
     }
-    if let Ok(home) = std::env::var("HOME") { env.insert("HOME".to_string(), home); }
-    if let Ok(lang) = std::env::var("LANG") { env.insert("LANG".to_string(), lang); }
     env
 }
 
@@ -223,9 +243,16 @@ fn build_env() -> std::collections::HashMap<String, String> {
 pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResult {
     let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_TIMEOUT_SECS));
     let env = build_env();
+    // Step 4.2b: Windows hygiene — use -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    // with UTF-8 output encoding, and set [Console]::OutputEncoding for cargo/git.
     let mut process = if cfg!(target_os = "windows") {
         let mut child = Command::new("powershell.exe");
-        child.args(["-NoProfile", "-Command", command]);
+        // Step 4.2b: Wrap command to ensure UTF-8 output and accurate exit codes.
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {} ; exit $LASTEXITCODE",
+            command
+        );
+        child.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &wrapped]);
         child
     } else {
         let shell = if Path::new("/bin/zsh").exists() { "/bin/zsh" } else { "/bin/sh" };

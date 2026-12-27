@@ -154,7 +154,7 @@ impl ToolClass {
     }
 }
 
-/// Step 4.1a: Canonicalize tool arguments into a stable, loop-detection-friendly form.
+/// Step 4.2b: Canonicalize tool arguments into a stable, loop-detection-friendly form.
 ///
 /// Strips noise that makes two *semantically identical* calls look different:
 /// - all whitespace (runs collapsed to single spaces, trimmed),
@@ -163,9 +163,31 @@ impl ToolClass {
 ///   are normalized to `-n <N>` / `cut -c1-<N>` (the limit is loop noise, not intent),
 /// - JSON argument key order (object keys are sorted recursively).
 ///
+/// Step 4.2b: For `project_files`, the semantic slice coordinates (`action`, `path`,
+/// `start_line`, `end_line`) are PRESERVED verbatim so reading different slices of the
+/// same file never collides into a false 4D repeat. Only pure noise keys (e.g. loop
+/// counters, echo markers) are stripped from the canonical form.
+///
 /// Pure function: identical canonical output => the calls are treated as repeats.
 #[allow(dead_code)]
 pub fn canonicalize_tool_args(tool: &str, args: &Value) -> String {
+    // Step 4.2b: project_files reads with distinct line ranges must not collide.
+    if tool == "project_files" {
+        if let Value::Object(map) = args {
+            let mut semantic = serde_json::Map::new();
+            for key in ["action", "path", "start_line", "end_line"] {
+                if let Some(value) = map.get(key) {
+                    semantic.insert(key.to_string(), value.clone());
+                }
+            }
+            // If we captured at least the action+path, use the semantic subset;
+            // otherwise fall through to full canonicalization.
+            if semantic.contains_key("action") && semantic.contains_key("path") {
+                let raw = serde_json::Value::Object(semantic).to_string();
+                return canonicalize_text(&raw);
+            }
+        }
+    }
     let _ = tool; // Tool name is not part of the argument payload; kept for API symmetry.
     let raw = match args {
         Value::String(s) => s.clone(),
@@ -407,6 +429,10 @@ struct ZeroProgressState {
     repeat_count: usize,
     /// Canonical patterns banned for the current stuck episode.
     banned_patterns: Vec<String>,
+    /// Step 4.2b: Recent observation hashes to distinguish "new content = progress" from loops.
+    recent_obs_hashes: Vec<String>,
+    /// Step 4.2b: Total Strategy-Resets fired this turn (capped at MAX_STRATEGY_RESETS).
+    strategy_reset_count: usize,
 }
 
 impl ZeroProgressState {
@@ -414,6 +440,15 @@ impl ZeroProgressState {
         self.recent.clear();
         self.repeat_count = 0;
         self.banned_patterns.clear();
+        self.recent_obs_hashes.clear();
+        // Note: strategy_reset_count is NOT cleared here — it persists for the turn.
+    }
+
+    /// Step 4.2b: Reset only the repeat streak (called after a Strategy-Reset pivot).
+    fn reset_streak(&mut self) {
+        self.recent.clear();
+        self.repeat_count = 0;
+        // Keep banned_patterns and strategy_reset_count — they persist for the turn.
     }
 }
 
@@ -422,6 +457,8 @@ const JACCARD_THRESHOLD: f64 = 0.85;
 const RECENT_WINDOW: usize = 12;
 const WARN_AT_REPEATS: usize = 3;
 const RESET_AT_REPEATS: usize = 5;
+/// Step 4.2b: Maximum Strategy-Resets per turn before cleanly halting.
+const MAX_STRATEGY_RESETS: usize = 2;
 
 /// Internal state for the consecutive identical-call breaker.
 #[derive(Clone, Debug, Default)]
@@ -518,13 +555,14 @@ impl AgentLoopGuard {
         self.zero_progress.reset();
     }
 
-    /// Step 4.1a: Evaluate a call through the canonicalized 4D zero-progress ladder.
+    /// Step 4.2b: Evaluate a call through the canonicalized 4D zero-progress ladder.
     ///
     /// Detects *near-identical* repeats that survive exact-signature checks: same tool class
-    /// with Jaccard token similarity >= 0.85 (or an identical canonical pattern).
+    /// with Jaccard token similarity >= 0.85 (or an identical canonical pattern) AND the
+    /// normalized observation hash also matches a prior return (new file content = progress).
     /// Escalation on consecutive zero-progress repeats:
     /// - 3 repeats: `WarnAndRedirect` + the pattern is banned,
-    /// - 5 repeats: `TripBreaker` requesting a Strategy-Reset.
+    /// - 5 repeats: `TripBreaker` requesting a Strategy-Reset (capped at MAX_STRATEGY_RESETS per turn).
     ///
     /// Returns `Some((verdict, signal))` when the ladder fires, `None` otherwise.
     /// Call exactly once per tool invocation, after [`evaluate`].
@@ -537,24 +575,44 @@ impl AgentLoopGuard {
         observation_or_error: Option<&str>,
         state_delta: Option<&str>,
     ) -> Option<(GuardVerdict, StuckSignal)> {
-        let _ = (target_resource, observation_or_error, state_delta);
+        let _ = (target_resource, state_delta);
         let canonical = canonicalize_tool_args(tool, args);
         let action_class = ToolClass::classify(tool, args);
+
+        // Step 4.2b: Compute normalized observation hash for progress detection.
+        let obs_hash = observation_or_error
+            .map(|obs| format!("{:016x}", stable_hash(&canonicalize_text(obs))))
+            .unwrap_or_default();
 
         // First observation of an episode: seed the window and count it as repeat #1.
         if self.zero_progress.recent.is_empty() {
             self.push_zero_progress_entry(action_class, &canonical);
+            self.zero_progress.recent_obs_hashes.push(obs_hash.clone());
             self.zero_progress.repeat_count = 1;
             return None;
         }
 
-        // A genuinely different call (progress made) clears the stuck episode.
-        if !self.is_zero_progress_repeat(action_class, &canonical) {
-            self.zero_progress.reset();
+        // Step 4.2b: A genuinely different call (progress made) clears the stuck episode.
+        // Progress = different canonical args OR different observation hash (new content).
+        let is_repeat = self.is_zero_progress_repeat(action_class, &canonical);
+        let obs_matches_prior = self.zero_progress.recent_obs_hashes.contains(&obs_hash);
+
+        if !is_repeat || !obs_matches_prior {
+            // New file content or different call = progress, reset streak.
+            self.zero_progress.reset_streak();
+            self.push_zero_progress_entry(action_class, &canonical);
+            self.zero_progress.recent_obs_hashes.push(obs_hash);
+            self.zero_progress.repeat_count = 1;
             return None;
         }
 
         self.zero_progress.repeat_count += 1;
+        self.zero_progress.recent_obs_hashes.push(obs_hash);
+        // Bound the obs hash window.
+        if self.zero_progress.recent_obs_hashes.len() > RECENT_WINDOW {
+            let excess = self.zero_progress.recent_obs_hashes.len() - RECENT_WINDOW;
+            self.zero_progress.recent_obs_hashes.drain(0..excess);
+        }
         let count = self.zero_progress.repeat_count;
 
         // Ban the repeating pattern from the warn threshold onward.
@@ -563,11 +621,23 @@ impl AgentLoopGuard {
         }
 
         let verdict = if count >= RESET_AT_REPEATS {
-            GuardVerdict::TripBreaker(format!(
-                "Zero-progress loop detected: {} consecutive near-identical {} calls with no state change. \
-                 Strategy-Reset required: stop retrying this approach, re-plan from the dead-end ledger, and try a different strategy.",
-                count, tool
-            ))
+            // Step 4.2b: Cap total Strategy-Resets per turn.
+            self.zero_progress.strategy_reset_count += 1;
+            if self.zero_progress.strategy_reset_count > MAX_STRATEGY_RESETS {
+                // Cleanly halt with diagnostic summary instead of firing endlessly.
+                GuardVerdict::TripBreaker(format!(
+                    "Zero-progress loop detected: {} consecutive near-identical {} calls with no state change. \
+                     Strategy-Reset limit reached ({} resets this turn). Halting to prevent infinite repetition. \
+                     Diagnostic: the agent is stuck on a pattern that produces no new observations.",
+                    count, tool, MAX_STRATEGY_RESETS
+                ))
+            } else {
+                GuardVerdict::TripBreaker(format!(
+                    "Zero-progress loop detected: {} consecutive near-identical {} calls with no state change. \
+                     Strategy-Reset required (reset {}/{}): stop retrying this approach, re-plan from the dead-end ledger, and try a different strategy.",
+                    count, tool, self.zero_progress.strategy_reset_count, MAX_STRATEGY_RESETS
+                ))
+            }
         } else if count >= WARN_AT_REPEATS {
             GuardVerdict::WarnAndRedirect(format!(
                 "You are repeating a near-identical {} call ({} zero-progress repeats). \
@@ -588,6 +658,20 @@ impl AgentLoopGuard {
             banned_patterns: self.zero_progress.banned_patterns.clone(),
         };
         Some((verdict, signal))
+    }
+
+    /// Step 4.2b: Reset the consecutive repeat streak after a Strategy-Reset pivot prompt
+    /// is injected. This prevents the ladder from re-firing on unrelated tool calls.
+    /// The banned patterns and strategy_reset_count persist for the turn.
+    #[allow(dead_code)]
+    pub fn reset_after_strategy_pivot(&mut self) {
+        self.zero_progress.reset_streak();
+    }
+
+    /// Step 4.2b: Whether the Strategy-Reset cap has been reached (clean halt required).
+    #[allow(dead_code)]
+    pub fn strategy_reset_limit_reached(&self) -> bool {
+        self.zero_progress.strategy_reset_count > MAX_STRATEGY_RESETS
     }
 
     /// Step 4.1a: Check whether a canonicalized call is a zero-progress repeat of a recent
@@ -1196,10 +1280,11 @@ mod tests {
         // Two repeats (below warn threshold).
         assert!(guard.evaluate_4d("project_files", &args_a, Some("foo.rs"), None, None).is_none());
         assert!(guard.evaluate_4d("project_files", &args_a, Some("foo.rs"), None, None).is_none());
-        // A genuinely different call clears the episode.
+        // A genuinely different call clears the episode and seeds a new one (count=1).
         let args_b = json!({"action": "write", "path": "bar.rs"});
         assert!(guard.evaluate_4d("project_files", &args_b, Some("bar.rs"), None, None).is_none());
-        assert_eq!(guard.zero_progress_count(), 0);
+        // Step 4.2b: After reset+reseed, count is 1 (new episode seeded), banned patterns cleared.
+        assert_eq!(guard.zero_progress_count(), 1);
         assert!(guard.banned_patterns().is_empty());
     }
 
@@ -1214,5 +1299,96 @@ mod tests {
         guard.reset_stagnation();
         assert_eq!(guard.zero_progress_count(), 0);
         assert!(guard.banned_patterns().is_empty());
+    }
+
+    // ==========================================================================
+    // Step 4.2b: 4D guard false-positive & strategy-reset cap tests
+    // ==========================================================================
+
+    /// Step 4.2b: Distinct project_files line-range reads must NOT trip the 4D guard.
+    #[test]
+    fn test_4d_distinct_line_range_reads_do_not_collide() {
+        let mut guard = AgentLoopGuard::new();
+        // Reading different slices of the same file: these are progress, not a loop.
+        let args_1 = json!({"action": "read", "path": "agent_executor.rs", "start_line": 100, "end_line": 200});
+        let args_2 = json!({"action": "read", "path": "agent_executor.rs", "start_line": 201, "end_line": 300});
+        let args_3 = json!({"action": "read", "path": "agent_executor.rs", "start_line": 301, "end_line": 400});
+        // Each distinct range read should NOT escalate.
+        assert!(guard.evaluate_4d("project_files", &args_1, Some("agent_executor.rs"), Some("file content A"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args_2, Some("agent_executor.rs"), Some("file content B"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args_3, Some("agent_executor.rs"), Some("file content C"), None).is_none());
+        // The guard should not have accumulated a high repeat count.
+        assert!(guard.zero_progress_count() <= 1);
+    }
+
+    /// Step 4.2b: Strategy-Reset resets the repeat streak and caps at 2 per turn.
+    #[test]
+    fn test_4d_strategy_reset_resets_streak_and_caps() {
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"action": "read", "path": "stuck.rs"});
+        let obs = "same observation content";
+
+        // Fire 5 repeats to trigger Strategy-Reset.
+        for _ in 0..4 {
+            let _ = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None);
+        }
+        let (verdict5, signal5) = guard
+            .evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected Strategy-Reset on 5th repeat");
+        assert_eq!(signal5.reason, "strategy_reset");
+        assert!(!guard.strategy_reset_limit_reached());
+
+        // Simulate executor resetting streak after pivot injection.
+        guard.reset_after_strategy_pivot();
+        assert_eq!(guard.zero_progress_count(), 0);
+
+        // Fire another 5 repeats — second Strategy-Reset should fire.
+        for _ in 0..4 {
+            let _ = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None);
+        }
+        let (_verdict6, signal6) = guard
+            .evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected second Strategy-Reset");
+        assert_eq!(signal6.reason, "strategy_reset");
+
+        // Third reset attempt should hit the cap.
+        guard.reset_after_strategy_pivot();
+        for _ in 0..4 {
+            let _ = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None);
+        }
+        let (verdict7, _signal7) = guard
+            .evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected cap-hit verdict");
+        assert!(guard.strategy_reset_limit_reached());
+        match verdict7 {
+            GuardVerdict::TripBreaker(msg) => assert!(msg.contains("limit reached") || msg.contains("Halting")),
+            _ => panic!("Expected TripBreaker on cap hit"),
+        }
+    }
+
+    /// Step 4.2b: New observation content (different hash) counts as progress, not a loop.
+    #[test]
+    fn test_4d_new_observation_hash_is_progress() {
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"action": "read", "path": " evolving.rs"});
+        // Same call but different observation content each time = progress.
+        assert!(guard.evaluate_4d("project_files", &args, Some("evolving.rs"), Some("content v1"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args, Some("evolving.rs"), Some("content v2"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args, Some("evolving.rs"), Some("content v3"), None).is_none());
+        // Should NOT escalate because observations are genuinely different.
+        assert!(guard.zero_progress_count() <= 1);
+    }
+
+    /// Step 4.2b: canonicalize_tool_args preserves line-range keys for project_files.
+    #[test]
+    fn test_canonicalize_preserves_line_range_for_project_files() {
+        let args_a = json!({"action": "read", "path": "foo.rs", "start_line": 10, "end_line": 50});
+        let args_b = json!({"action": "read", "path": "foo.rs", "start_line": 51, "end_line": 100});
+        let canon_a = canonicalize_tool_args("project_files", &args_a);
+        let canon_b = canonicalize_tool_args("project_files", &args_b);
+        assert_ne!(canon_a, canon_b, "Different line ranges must produce different canonical forms");
+        // Same range should produce identical canonical form.
+        let canon_a2 = canonicalize_tool_args("project_files", &args_a);
+        assert_eq!(canon_a, canon_a2);
     }
 }
