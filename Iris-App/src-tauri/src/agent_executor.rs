@@ -1781,6 +1781,17 @@ pub(super) fn clamp_presence_penalty(presence_penalty: Option<f64>, tools_active
     if tools_active { Some(0.0) } else { presence_penalty }
 }
 
+/// Step 4.2c-4: Format project_files with its action for live status / work-log text emitted to the UI.
+/// Returns "project_files: read", "project_files: search", etc. for project_files; returns tool unchanged for other tools.
+pub(super) fn tool_display_label(tool: &str, args: &Value) -> String {
+    if tool == "project_files" {
+        if let Some(action) = args.get("action").and_then(Value::as_str) {
+            return format!("project_files: {action}");
+        }
+    }
+    tool.to_string()
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
@@ -1805,7 +1816,8 @@ fn narration_is_unexecuted_filler(message: &str) -> bool {
     if !contains_filler { return false; }
     // A filler reply that ALSO reports a concrete completed outcome is a real answer; only pure
     // promises-to-act count as unexecuted narration.
-    let reports_completion = ["done", "completed", "finished", "created the", "saved the", "wrote the", "here is", "here are"]
+    // Step 4.2c-4: Expand completion markers to include updated/appended/verified/applied/inserted/replaced/logged/confirmed/committed/changed/standing by
+    let reports_completion = ["done", "completed", "finished", "created the", "saved the", "wrote the", "here is", "here are", "updated", "appended", "verified", "applied", "inserted", "replaced", "logged", "confirmed", "committed", "changed", "standing by"]
         .iter().any(|marker| lower.contains(marker));
     !reports_completion
 }
@@ -2923,7 +2935,9 @@ pub(super) async fn run(
                     let arguments = call.arguments.clone();
                     
                     // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
-                    let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
+                    // Step 4.2c-4: Use canonicalize_tool_args so distinct project_files reads/searches/edits
+                    // never collide into a false Alternating cycle.
+                    let args_fingerprint = crate::agent_guards::canonicalize_tool_args(&tool, &arguments);
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
                     // Sprint 4C-5: classify read vs mutation from tool name + arguments.
                     // project_files(read/list/search) and call_project_tool(effect:"read")
@@ -2968,7 +2982,8 @@ pub(super) async fn run(
                             });
                             ("call_project_tool".to_string(), wrapped_args, format!("call_project_tool({})", tool))
                         } else {
-                            (tool.clone(), arguments.clone(), tool.clone())
+                            // Step 4.2c-4: Use tool_display_label for live status text so project_files shows its action.
+                            (tool.clone(), arguments.clone(), tool_display_label(&tool, &arguments))
                         }
                     } else {
                         (tool.clone(), arguments.clone(), tool.clone())
@@ -3463,7 +3478,9 @@ pub(super) async fn run(
                     // "repeating the exact same tool call" warning. The record is moved into
                     // Option here so the post-execution block can only record the outcome of the
                     // call that was actually executed (never re-evaluate the same call).
-                    let args_fingerprint = serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string());
+                    // Step 4.2c-4: Use canonicalize_tool_args so distinct project_files reads/searches/edits
+                    // never collide into a false Alternating cycle.
+                    let args_fingerprint = crate::agent_guards::canonicalize_tool_args(&tool, &arguments);
                     let target_path = arguments.get("path").and_then(Value::as_str).map(String::from);
                     // Sprint 4C-5: classify read vs mutation from tool name + arguments.
                     // project_files(read/list/search) and call_project_tool(effect:"read")
@@ -3563,9 +3580,10 @@ pub(super) async fn run(
                                 };
                                 // For call_project_tool, label the trace with the INNER MCP tool name
                                 // (e.g. "call_project_tool(add_node)") so the trace shows what ran.
+                                // Step 4.2c-4: Use tool_display_label for live status text so project_files shows its action.
                                 let trace_tool = if tool == "call_project_tool" {
                                     arguments.get("tool_name").and_then(Value::as_str).map(|inner| format!("call_project_tool({inner})")).unwrap_or_else(|| tool.clone())
-                                } else { tool.clone() };
+                                } else { tool_display_label(&tool, &arguments) };
                                 record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {trace_tool} {}.{error_detail}",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                                 let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
                                 // Record the executed call's outcome on the SAME record that was
@@ -4540,6 +4558,31 @@ mod tests {
         // are caught as premature completion attempts and nudged back into execution.
         assert!(narration_is_unexecuted_filler("**Review:** Step 1 (inspect scene) was already completed..."));
         assert!(narration_is_unexecuted_filler("Review: The tool call failed but I'll try again."));
+        
+        // Step 4.2c-4: Expanded completion markers should prevent false filler detection.
+        assert!(!narration_is_unexecuted_filler("Perfect! All updates are verified. Let me provide a concise summary:\n- line 28"));
+        assert!(!narration_is_unexecuted_filler("I have updated the file and appended the new content."));
+        assert!(!narration_is_unexecuted_filler("The changes were applied successfully."));
+    }
+
+    #[test]
+    fn tool_display_label_formats_project_files_actions() {
+        // Step 4.2c-4: tool_display_label should format project_files with its action.
+        let read_args = json!({"action": "read", "path": "test.rs"});
+        assert_eq!(tool_display_label("project_files", &read_args), "project_files: read");
+        
+        let search_args = json!({"action": "search", "query": "fn main"});
+        assert_eq!(tool_display_label("project_files", &search_args), "project_files: search");
+        
+        let replace_args = json!({"action": "replace", "path": "test.rs", "old_text": "a", "new_text": "b"});
+        assert_eq!(tool_display_label("project_files", &replace_args), "project_files: replace");
+        
+        let write_args = json!({"action": "write", "path": "test.rs", "content": "hello"});
+        assert_eq!(tool_display_label("project_files", &write_args), "project_files: write");
+        
+        // Other tools should be returned unchanged.
+        assert_eq!(tool_display_label("run_command", &json!({"command": "ls"})), "run_command");
+        assert_eq!(tool_display_label("call_project_tool", &json!({"tool_name": "add_node"})), "call_project_tool");
     }
 
     #[test]

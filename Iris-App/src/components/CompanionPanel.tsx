@@ -38,7 +38,7 @@ const COMPANION_STATE_LABELS: Record<CompanionState, string> = {
 const ERROR_PATTERN = /\b(error|failed|failure|exception|crash(ed)?|panic)\b/i;
 const WARN_PATTERN = /\b(warn(ing)?|retry|retrying|timeout|timed out|slow|blocked|denied)\b/i;
 const READ_PATTERN = /\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching|open(ed|ing)? file|view(ing)?)\b/i;
-const EDIT_PATTERN = /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating|insert|inserting)\b/i;
+const EDIT_PATTERN = /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating|insert|inserting|replace|replacing|mkdir|move file|delete file)\b/i;
 const TOOL_PATTERN = /\b(tool|mcp|exec(ute|uting)?|command|shell|terminal|run(ning)? (a )?tool|invoke|subprocess)\b/i;
 
 export function classifyCompanionEntry(text: string): CompanionEntryStatus {

@@ -532,7 +532,10 @@ impl AgentLoopGuard {
     /// (before or after executing the tool). Calling it twice for the same call double-counts
     /// the signature and produces false "repeating the exact same tool call" warnings.
     pub fn evaluate(&mut self, record: &ToolCallRecord) -> GuardVerdict {
-        let signature = format!("{}:{}", record.tool, record.args_fingerprint);
+        // Step 4.2c-4: Use canonicalize_tool_args for the signature so distinct project_files
+        // reads (start_line/end_line), searches (query/pattern), and edits (old_text/new_text
+        // hashes) never collide into a false Alternating cycle.
+        let signature = canonicalize_tool_args(&record.tool, &Value::String(record.args_fingerprint.clone()));
 
         // 1. Alternating-cycle breaker (check first to avoid false consecutive triggers).
         let cycle_verdict = self.check_cycle(&signature);
@@ -857,6 +860,9 @@ impl AgentLoopGuard {
         };
         if succeeded && !noop {
             self.stagnation.path_counts.remove(path);
+            // Step 4.2c-4: Clear cycle history on successful mutation so legitimate
+            // read -> edit -> read-back verification flows do not trip Alternating cycle.
+            self.cycle.history.clear();
             return None;
         }
         let count = self.stagnation.path_counts.entry(path.to_string()).or_insert(0);
@@ -1102,6 +1108,43 @@ mod tests {
             GuardVerdict::TripBreaker(_) => {}
             _ => panic!("Expected TripBreaker on 3rd full cycle (6th call)"),
         }
+    }
+
+    #[test]
+    fn test_distinct_project_files_slices_do_not_trip_cycle() {
+        // Step 4.2c-4: Distinct project_files reads with different line ranges should not
+        // collide into a false Alternating cycle.
+        let mut guard = AgentLoopGuard::new();
+        let read1 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs", "start_line": 1, "end_line": 50})), Some("test.rs"), false);
+        let read2 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs", "start_line": 51, "end_line": 100})), Some("test.rs"), false);
+        let read3 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs", "start_line": 101, "end_line": 150})), Some("test.rs"), false);
+        
+        // These should all be allowed without tripping the cycle breaker.
+        assert_eq!(guard.evaluate(&read1), GuardVerdict::Allow);
+        assert_eq!(guard.evaluate(&read2), GuardVerdict::Allow);
+        assert_eq!(guard.evaluate(&read3), GuardVerdict::Allow);
+    }
+
+    #[test]
+    fn test_read_edit_readback_flow_does_not_trip_cycle() {
+        // Step 4.2c-4: A legitimate read -> successful replace -> read-back verification flow
+        // should not trip Alternating cycle because the mutation clears cycle history.
+        let mut guard = AgentLoopGuard::new();
+        
+        // Read the file.
+        let read1 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs"})), Some("test.rs"), false);
+        assert_eq!(guard.evaluate(&read1), GuardVerdict::Allow);
+        
+        // Replace content (mutation).
+        let replace = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "replace", "path": "test.rs", "old_text": "old", "new_text": "new"})), Some("test.rs"), true);
+        assert_eq!(guard.evaluate(&replace), GuardVerdict::Allow);
+        
+        // Record the successful mutation outcome (this clears cycle history).
+        let _ = guard.record_mutation_outcome(Some("test.rs"), true, false);
+        
+        // Read back to verify.
+        let read2 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs"})), Some("test.rs"), false);
+        assert_eq!(guard.evaluate(&read2), GuardVerdict::Allow);
     }
 
     #[test]
