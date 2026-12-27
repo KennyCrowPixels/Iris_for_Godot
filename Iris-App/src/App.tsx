@@ -59,6 +59,8 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
+import { ThinkingDots } from "./components/ThinkingDots";
+import { CompanionPanel, deriveCompanionState } from "./components/CompanionPanel";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
@@ -227,6 +229,10 @@ type AutonomousTaskRuntime = {
 };
 
 const AUTONOMOUS_PANEL_PREFS_KEY = "iris_autonomous_panel_prefs";
+const COMPANION_PANEL_PREFS_KEY = "iris_companion_panel_prefs";
+// Step 4.2c-2: raised from 24 so long runs stop cutting off the per-turn
+// reasoning log after ~8 tool actions.
+const WORK_LOG_RETENTION_CAP = 300;
 const AUTONOMOUS_TASKS_KEY = "iris_autonomous_tasks";
 const AUTONOMOUS_RUNTIME_KEY = "iris_autonomous_runtime";
 
@@ -250,6 +256,20 @@ function createBlankAutonomousTask(): AutonomousTaskDraft {
 function readAutonomousPanelPrefs(): { enabled: boolean; collapsed: boolean } {
   try {
     const raw = localStorage.getItem(AUTONOMOUS_PANEL_PREFS_KEY);
+    if (!raw) return { enabled: false, collapsed: false };
+    const parsed = JSON.parse(raw);
+    return {
+      enabled: !!parsed?.enabled,
+      collapsed: !!parsed?.collapsed,
+    };
+  } catch {
+    return { enabled: false, collapsed: false };
+  }
+}
+
+function readCompanionPanelPrefs(): { enabled: boolean; collapsed: boolean } {
+  try {
+    const raw = localStorage.getItem(COMPANION_PANEL_PREFS_KEY);
     if (!raw) return { enabled: false, collapsed: false };
     const parsed = JSON.parse(raw);
     return {
@@ -3314,6 +3334,10 @@ function App() {
   const [messageLogCopied, setMessageLogCopied] = useState(false);
   const [autonomousPanelEnabled, setAutonomousPanelEnabled] = useState<boolean>(() => readAutonomousPanelPrefs().enabled);
   const [autonomousPanelCollapsed, setAutonomousPanelCollapsed] = useState<boolean>(() => readAutonomousPanelPrefs().collapsed);
+  // Step 4.2c-2: toggleable Companion / Activity side panel (off by default so
+  // the main chat stays clean).
+  const [companionPanelEnabled, setCompanionPanelEnabled] = useState<boolean>(() => readCompanionPanelPrefs().enabled);
+  const [companionPanelCollapsed, setCompanionPanelCollapsed] = useState<boolean>(() => readCompanionPanelPrefs().collapsed);
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
   const [autonomousRuntimeById, setAutonomousRuntimeById] = useState<Record<string, AutonomousTaskRuntime>>(() => readAutonomousRuntimeFromStorage());
   const [autonomousDeleteConfirmId, setAutonomousDeleteConfirmId] = useState<string | null>(null);
@@ -4293,6 +4317,15 @@ function App() {
       }));
     } catch {}
   }, [autonomousPanelEnabled, autonomousPanelCollapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMPANION_PANEL_PREFS_KEY, JSON.stringify({
+        enabled: companionPanelEnabled,
+        collapsed: companionPanelCollapsed,
+      }));
+    } catch {}
+  }, [companionPanelEnabled, companionPanelCollapsed]);
 
   useEffect(() => {
     try {
@@ -6123,7 +6156,7 @@ function App() {
     if (existing.length > 0 && existing[existing.length - 1].text === normalized) {
       return;
     }
-    const next = [...existing, { ts, text: normalized }].slice(-24);
+    const next = [...existing, { ts, text: normalized }].slice(-WORK_LOG_RETENTION_CAP);
     workLogByTabRef.current[tabId] = next;
     setWorkLogByTab((prev) => ({ ...prev, [tabId]: next }));
   }
@@ -11926,6 +11959,23 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
               <div
                 className="dropdown-item"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const next = !companionPanelEnabled;
+                  setCompanionPanelEnabled(next);
+                  if (next) {
+                    setCompanionPanelCollapsed(false);
+                  }
+                  setOpenSubmenu(null);
+                  setOpenMenu(null);
+                }}
+                title="Show or hide the Companion / Activity side panel"
+              >
+                <span>{companionPanelEnabled ? "✓ " : ""}Companion / Activity Panel</span>
+              </div>
+
+              <div
+                className="dropdown-item"
                 onClick={async (e) => {
                   e.stopPropagation();
                   const next = !desktopDashboardEnabled;
@@ -12289,6 +12339,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {currentStatusText()}
             {ellipsis}
           </strong>
+          {/* Step 4.2c-2: 5-dot theme-aware thinking indicator in the pending
+              reply slot while Iris works and before final text streams. */}
+          {(irisStatus === "thinking" || irisStatus === "coding") && (
+            <ThinkingDots className="thinking-indicator-dots" />
+          )}
           {(() => {
             const runtimeState = activeRuntimeStateForTab(activeTab);
             if (!runtimeState) return null;
@@ -12975,6 +13030,35 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               onClick={() => setAutonomousPanelCollapsed(false)}
               title="Show Auto Tasks"
               aria-label="Show Auto Tasks"
+              aria-expanded={false}
+            >
+              <ArrowRight size={20} aria-hidden="true" />
+            </button>
+          )}
+
+          {companionPanelEnabled && !companionPanelCollapsed && (
+            <CompanionPanel
+              state={deriveCompanionState({
+                latestEntry: (workLogByTab[activeTab] || [])[((workLogByTab[activeTab] || []).length - 1)] || null,
+                isRunning: isGenerating && respondingTab === activeTab,
+                isPaused: false,
+              })}
+              entries={workLogByTab[activeTab] || []}
+              durations={(workLogByTab[activeTab] || []).map((entry, entryIdx, arr) => {
+                const next = arr[entryIdx + 1];
+                return next && Number.isFinite(next.ts) && Number.isFinite(entry.ts) ? Math.max(0, next.ts - entry.ts) : undefined;
+              })}
+              isRunning={isGenerating && respondingTab === activeTab}
+            />
+          )}
+
+          {companionPanelEnabled && companionPanelCollapsed && (
+            <button
+              type="button"
+              className="autonomous-reveal-handle"
+              onClick={() => setCompanionPanelCollapsed(false)}
+              title="Show Companion / Activity Panel"
+              aria-label="Show Companion / Activity Panel"
               aria-expanded={false}
             >
               <ArrowRight size={20} aria-hidden="true" />

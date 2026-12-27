@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.5.2-alpha.1"
+version = "0.5.2-alpha.2"
 dependencies = [
  "axum",
  "base64 0.22.1",

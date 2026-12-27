@@ -1,0 +1,152 @@
+// Step 4.2c-2: Toggleable Companion / Activity side panel.
+// Header: compact swappable avatar/face stage driven by `companionState`.
+// Body: live, uncapped, auto-scrolling list of reasoning steps / tool calls for
+// the active or most recent prompt with compact timestamps, step durations and
+// subtle ok/warn/error dots.
+
+import { useEffect, useRef } from "react";
+
+export type CompanionState =
+  | "idle"
+  | "thinking"
+  | "reading"
+  | "editing"
+  | "running_tool"
+  | "paused"
+  | "error";
+
+export type CompanionWorkLogEntry = {
+  ts: number;
+  text: string;
+  durationMs?: number;
+};
+
+export type CompanionEntryStatus = "ok" | "warn" | "error";
+
+// Single state-to-visual map so custom animated images/sprites can be dropped
+// in later with minimal edits (swap the JSX inside each case).
+const COMPANION_STATE_LABELS: Record<CompanionState, string> = {
+  idle: "Idle",
+  thinking: "Thinking",
+  reading: "Reading",
+  editing: "Editing",
+  running_tool: "Running tool",
+  paused: "Paused",
+  error: "Error",
+};
+
+const ERROR_PATTERN = /\b(error|failed|failure|exception|crash(ed)?|panic)\b/i;
+const WARN_PATTERN = /\b(warn(ing)?|retry|retrying|timeout|timed out|slow|blocked|denied)\b/i;
+const READ_PATTERN = /\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching|open(ed|ing)? file|view(ing)?)\b/i;
+const EDIT_PATTERN = /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating|insert|inserting)\b/i;
+const TOOL_PATTERN = /\b(tool|mcp|exec(ute|uting)?|command|shell|terminal|run(ning)? (a )?tool|invoke|subprocess)\b/i;
+
+export function classifyCompanionEntry(text: string): CompanionEntryStatus {
+  const normalized = String(text || "");
+  if (ERROR_PATTERN.test(normalized)) return "error";
+  if (WARN_PATTERN.test(normalized)) return "warn";
+  return "ok";
+}
+
+/** Derive the companion visual state from the latest live work-log entry. */
+export function deriveCompanionState(args: {
+  latestEntry?: CompanionWorkLogEntry | null;
+  isRunning?: boolean;
+  isPaused?: boolean;
+  lastStatus?: CompanionEntryStatus | null;
+}): CompanionState {
+  if (args.isPaused) return "paused";
+  const status = args.lastStatus || (args.latestEntry ? classifyCompanionEntry(args.latestEntry.text) : "ok");
+  if (status === "error") return "error";
+  const text = String(args.latestEntry?.text || "").toLowerCase();
+  if (!args.isRunning) {
+    // Not actively working: keep a reading/editing hint only while a recent
+    // entry is present; otherwise idle.
+    if (!text) return "idle";
+    if (TOOL_PATTERN.test(text)) return "running_tool";
+    if (EDIT_PATTERN.test(text)) return "editing";
+    if (READ_PATTERN.test(text)) return "reading";
+    return "thinking";
+  }
+  if (TOOL_PATTERN.test(text)) return "running_tool";
+  if (EDIT_PATTERN.test(text)) return "editing";
+  if (READ_PATTERN.test(text)) return "reading";
+  return "thinking";
+}
+
+export function companionStateLabel(state: CompanionState): string {
+  return COMPANION_STATE_LABELS[state] || "Idle";
+}
+
+function formatClock(ts: number): string {
+  const date = new Date(ts);
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatStepDuration(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(Math.round(seconds % 60)).padStart(2, "0")}s`;
+}
+
+type CompanionPanelProps = {
+  state: CompanionState;
+  entries: CompanionWorkLogEntry[];
+  /** Duration in ms for each entry (usually derived from consecutive timestamps). */
+  durations?: Array<number | undefined>;
+  isRunning?: boolean;
+};
+
+export function CompanionPanel({ state, entries, durations, isRunning }: CompanionPanelProps) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-scroll to the newest step whenever the log grows.
+  useEffect(() => {
+    const node = listRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [entries.length]);
+
+  return (
+    <aside className="companion-panel" aria-label="Companion activity panel">
+      <div className="companion-header">
+        <div className={`companion-avatar companion-avatar-${state}`} data-state={state} title={companionStateLabel(state)}>
+          {/* Minimal vector face/orb placeholder — swap for animated sprites later. */}
+          <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
+            <circle cx="24" cy="24" r="20" className="companion-orb" />
+            <circle cx="17" cy="21" r="3" className="companion-eye" />
+            <circle cx="31" cy="21" r="3" className="companion-eye" />
+            <path d="M16 30 Q24 36 32 30" className="companion-mouth" fill="none" />
+          </svg>
+        </div>
+        <div className="companion-header-text">
+          <strong>Companion</strong>
+          <span className="companion-state-label">{companionStateLabel(state)}{isRunning ? "…" : ""}</span>
+        </div>
+      </div>
+      <div className="companion-list" ref={listRef}>
+        {entries.length === 0 && (
+          <div className="companion-empty">No activity yet for this turn.</div>
+        )}
+        {entries.map((entry, idx) => {
+          const status = classifyCompanionEntry(entry.text);
+          const duration = durations?.[idx];
+          return (
+            <div key={`${entry.ts}_${idx}`} className={`companion-step companion-step-${status}`}>
+              <span className={`companion-dot companion-dot-${status}`} aria-hidden="true" />
+              <span className="companion-step-time">{formatClock(entry.ts)}</span>
+              {duration !== undefined && Number.isFinite(duration) && (
+                <span className="companion-step-duration">{formatStepDuration(duration)}</span>
+              )}
+              <span className="companion-step-text" title={entry.text}>{entry.text}</span>
+            </div>
+          );
+        })}
+      </div>
+    </aside>
+  );
+}
+
+export default CompanionPanel;

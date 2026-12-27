@@ -757,3 +757,40 @@ test("App.tsx normalizes appendedProjectIds on store load and renders the checkl
     "Appended Projects checklist must show contribution badges"
   );
 });
+
+test("companionState derivation maps live work-log entries to visual states", async () => {
+  const { deriveCompanionState, classifyCompanionEntry } = await loadTypescript("../src/components/CompanionPanel.tsx");
+  const mk = (text) => ({ ts: Date.now(), text });
+
+  assert.equal(deriveCompanionState({ isPaused: true }), "paused");
+  assert.equal(deriveCompanionState({ latestEntry: null, isRunning: false }), "idle");
+  assert.equal(deriveCompanionState({ latestEntry: mk("Planning next move"), isRunning: true }), "thinking");
+  assert.equal(deriveCompanionState({ latestEntry: mk("Reading file src/main.rs"), isRunning: true }), "reading");
+  assert.equal(deriveCompanionState({ latestEntry: mk("Editing App.tsx patch"), isRunning: true }), "editing");
+  assert.equal(deriveCompanionState({ latestEntry: mk("Running tool: shell command"), isRunning: true }), "running_tool");
+  assert.equal(deriveCompanionState({ latestEntry: mk("Build failed with error"), isRunning: true }), "error");
+  assert.equal(classifyCompanionEntry("warning: retrying request"), "warn");
+  assert.equal(classifyCompanionEntry("step completed"), "ok");
+});
+
+test("work-log retention cap keeps more than 24 entries (60 preserved intact)", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(
+    appSource.includes("WORK_LOG_RETENTION_CAP = 300"),
+    "App.tsx must define a work-log retention cap of at least 300"
+  );
+  assert.ok(
+    !appSource.includes(".slice(-24)"),
+    "App.tsx must no longer truncate the work log at 24 entries"
+  );
+  // Simulate the append+cap logic with 60 entries and confirm none are dropped.
+  const CAP = 300;
+  let log = [];
+  for (let i = 0; i < 60; i++) {
+    log = [...log, { ts: i, text: `step ${i}` }].slice(-CAP);
+  }
+  assert.ok(log.length > 24, "retention cap must preserve more than 24 entries");
+  assert.equal(log.length, 60);
+  assert.equal(log[0].text, "step 0");
+  assert.equal(log[59].text, "step 59");
+});

@@ -2307,7 +2307,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   color: var(--app-text, #dfe7f3);
   display: grid;
   gap: 8px;
-  max-height: 260px;
+  /* Step 4.2c-2: taller scrollable area so uncapped logs stay readable. */
+  max-height: 420px;
   overflow-y: auto;
 }
 
@@ -2644,4 +2645,212 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   margin-left: 6px;
   vertical-align: middle;
   opacity: 0.5;
+}
+
+/* ============================================================
+   Step 4.2c-2: 5-dot theme-aware thinking indicator
+   ============================================================ */
+
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.thinking-indicator-dots {
+  display: flex;
+  margin: 6px 0 2px;
+}
+
+.thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--app-text, #dfe7f3) 55%, var(--app-accent, #64d6b3) 45%);
+  animation: thinking-dot-wave 1.1s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.thinking-dot:nth-child(1) { animation-delay: 0s; }
+.thinking-dot:nth-child(2) { animation-delay: 0.12s; }
+.thinking-dot:nth-child(3) { animation-delay: 0.24s; }
+.thinking-dot:nth-child(4) { animation-delay: 0.36s; }
+.thinking-dot:nth-child(5) { animation-delay: 0.48s; }
+
+@keyframes thinking-dot-wave {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.55;
+  }
+  30% {
+    transform: translateY(-5px);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dot {
+    animation: none;
+    opacity: 0.8;
+  }
+}
+
+/* ============================================================
+   Step 4.2c-2: Companion / Activity side panel
+   ============================================================ */
+
+.companion-panel {
+  width: 260px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--app-border, #2d2d2d);
+  background: var(--app-panel-bg, #151d28);
+  overflow: hidden;
+}
+
+.companion-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--app-border, #2d2d2d);
+}
+
+.companion-avatar {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(var(--app-accent-rgb, 100 214 179), 0.08);
+}
+
+.companion-orb {
+  fill: none;
+  stroke: var(--app-accent, #64d6b3);
+  stroke-width: 2;
+  opacity: 0.85;
+}
+
+.companion-eye {
+  fill: var(--app-text, #dfe7f3);
+  opacity: 0.9;
+}
+
+.companion-mouth {
+  stroke: var(--app-text, #dfe7f3);
+  stroke-width: 2;
+  stroke-linecap: round;
+  opacity: 0.75;
+}
+
+.companion-avatar-thinking .companion-orb,
+.companion-avatar-running_tool .companion-orb {
+  animation: companion-orb-pulse 1.6s ease-in-out infinite;
+}
+
+.companion-avatar-error .companion-orb {
+  stroke: #dc5d5d;
+}
+
+.companion-avatar-paused .companion-orb {
+  opacity: 0.45;
+}
+
+@keyframes companion-orb-pulse {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .companion-avatar-thinking .companion-orb,
+  .companion-avatar-running_tool .companion-orb {
+    animation: none;
+  }
+}
+
+.companion-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.companion-header-text strong {
+  font-size: 12px;
+  color: var(--app-text, #dfe7f3);
+}
+
+.companion-state-label {
+  font-size: 11px;
+  color: var(--app-muted, #9aa7b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.companion-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.companion-empty {
+  font-size: 11px;
+  color: var(--app-muted, #9aa7b8);
+  padding: 6px 2px;
+}
+
+.companion-step {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--app-text, #dfe7f3);
+}
+
+.companion-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.companion-dot-ok { background: var(--app-accent, #64d6b3); opacity: 0.8; }
+.companion-dot-warn { background: #d6b364; }
+.companion-dot-error { background: #dc5d5d; }
+
+.companion-step-time {
+  color: var(--app-muted, #9aa7b8);
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 9.5px;
+  flex-shrink: 0;
+}
+
+.companion-step-duration {
+  color: var(--app-muted, #9aa7b8);
+  font-size: 9.5px;
+  flex-shrink: 0;
+}
+
+.companion-step-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chat-root.light-theme .companion-panel {
+  background: var(--app-panel-bg, #ffffff);
+  border-left-color: var(--app-border, #cccccc);
 }
