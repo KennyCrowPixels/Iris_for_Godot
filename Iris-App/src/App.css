@@ -2697,6 +2697,17 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   }
 }
 
+.thinking-dots-bubble {
+  align-self: flex-start;
+  padding: 10px 14px;
+  margin: 6px 0;
+  opacity: 0.85;
+}
+
+.thinking-dots-bubble .thinking-dots {
+  margin-left: 0;
+}
+
 /* ============================================================
    Step 4.2c-2: Companion / Activity side panel
    ============================================================ */

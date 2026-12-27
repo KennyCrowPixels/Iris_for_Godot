@@ -12748,6 +12748,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               );
             })}
+            {isGenerating && respondingTab === activeTab && !chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx) && (
+              <div className="bubble llm thinking-dots-bubble">
+                <ThinkingDots />
+              </div>
+            )}
             <div ref={chatEndRef} />
             </div>
           </div>
@@ -16208,7 +16213,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {showActivity && (() => {
             const durations = workLogDurations(activity);
             const stepCount = activity.length;
-            const summaryText = running ? `Reasoning log (${stepCount > 0 ? `${stepCount} step${stepCount === 1 ? "" : "s"}` : "starting..."})` : "Reasoning log";
+            const summaryText = running ? `Reasoning log (last ${stepCount} step${stepCount === 1 ? "" : "s"})` : "Reasoning log";
             return <details className="agent-activity"><summary>{summaryText}</summary><ol>{activity.map((entry, index) => {
               const current = running && index === activity.length - 1;
               const took = current ? `${formatStepDuration(Math.max(0, runtimeNow - entry.ts))}…` : formatStepDuration(durations[index]);
