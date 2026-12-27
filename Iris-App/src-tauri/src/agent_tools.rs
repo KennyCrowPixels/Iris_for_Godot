@@ -142,9 +142,12 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
         tools.push(schema("ssh_action", "Use linked SSH within its root. Mutation/exec needs approval.", serde_json::json!({"connection_id":{"type":"string"},"action":{"enum":["list","read","write","mkdir","move","delete","exec"]},"arguments":{"type":"object"}}), &["connection_id","action","arguments"]));
     }
     if flags.repos_enabled {
-        tools.push(schema("project_files", "List/search all scoped files with pagination; read line ranges; write or exact replace with approval.", serde_json::json!({
-            "repo_id":{"type":"string"},"action":{"enum":["list","search","read","write","replace","mkdir","move","delete"]},
-            "path":{"type":"string"},"query":{"type":"string"},"extension":{"type":"string"},"offset":{"type":"integer","minimum":0},
+        tools.push(schema("project_files", "List/search all scoped files with pagination; read line ranges; write, exact replace, or multi-hunk apply_diff with approval. read requires a file path (use list for directories); search requires non-empty query; apply_diff applies SEARCH/REPLACE diffs.", serde_json::json!({
+            "repo_id":{"type":"string"},
+            "action":{"enum":["list","search","read","write","replace","apply_diff","mkdir","move","delete"]},
+            "path":{"type":"string","description":"Relative file path for read/write/replace/apply_diff; directory path for list (never use read on a directory)."},
+            "query":{"type":"string","description":"Required non-empty literal substring for action=\"search\"."},
+            "extension":{"type":"string"},"offset":{"type":"integer","minimum":0},
             "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"content":{"type":"string"},
             "old_text":{"type":"string"},"new_text":{"type":"string"},"to":{"type":"string"},"overwrite":{"type":"boolean"},
             "worktree_path":{"type":"string"}

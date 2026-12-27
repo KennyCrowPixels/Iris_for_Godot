@@ -982,8 +982,19 @@ async fn next_action(
     schema: Option<Value>, on_delta: impl FnMut(&str), tools_payload: Option<Vec<Value>>,
     provider_config: &crate::openai_provider::InferenceProviderConfig,
 ) -> Result<String, String> {
-    let temperature = if schema.is_some() {0.1} else {0.6};
-    let result = chat_once(client, model, messages, budget, control, schema, temperature, None, on_delta, tools_payload, provider_config).await?;
+    let mut _unused_reasoning = String::new();
+    next_action_with_opts(client, model, messages, budget, control, schema, 0, on_delta, &mut _unused_reasoning, tools_payload, provider_config).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn next_action_with_opts(
+    client: &reqwest::Client, model: &str, messages: Vec<Value>, budget: &ModelBudget, control: &RunControl,
+    schema: Option<Value>, boost_steps_remaining: usize, on_delta: impl FnMut(&str), reasoning_out: &mut String,
+    tools_payload: Option<Vec<Value>>, provider_config: &crate::openai_provider::InferenceProviderConfig,
+) -> Result<String, String> {
+    let base_temp = if schema.is_some() {0.1} else {0.6};
+    let temperature = boosted_temperature(base_temp, boost_steps_remaining);
+    let result = chat_once_with_reasoning(client, model, messages, budget, control, schema, temperature, None, on_delta, reasoning_out, tools_payload, provider_config).await?;
     // Sprint 4B-1b: If native tool_calls were captured, serialize them as JSON for the caller.
     if !result.tool_calls.is_empty() {
         let msg = json!({"role": "assistant", "content": result.content, "tool_calls": result.tool_calls});
@@ -1107,7 +1118,18 @@ pub(super) fn should_use_openai_provider(config: &crate::openai_provider::Infere
 #[allow(clippy::too_many_arguments)]
 async fn chat_once(
     client: &reqwest::Client, model: &str, messages: Vec<Value>, budget: &ModelBudget, control: &RunControl,
+    schema: Option<Value>, temperature: f64, think: Option<bool>, on_delta: impl FnMut(&str),
+    tools_payload: Option<Vec<Value>>, provider_config: &crate::openai_provider::InferenceProviderConfig,
+) -> Result<ChatOnceResult, String> {
+    let mut _unused_reasoning = String::new();
+    chat_once_with_reasoning(client, model, messages, budget, control, schema, temperature, think, on_delta, &mut _unused_reasoning, tools_payload, provider_config).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_once_with_reasoning(
+    client: &reqwest::Client, model: &str, messages: Vec<Value>, budget: &ModelBudget, control: &RunControl,
     schema: Option<Value>, temperature: f64, think: Option<bool>, mut on_delta: impl FnMut(&str),
+    reasoning_out: &mut String,
     tools_payload: Option<Vec<Value>>, provider_config: &crate::openai_provider::InferenceProviderConfig,
 ) -> Result<ChatOnceResult, String> {
     let _permit = tokio::select! {
@@ -1143,7 +1165,12 @@ async fn chat_once(
                 on_delta(&delta);
                 Ok(())
             },
-            |_reasoning| Ok(()), // Reasoning not currently forwarded to on_delta
+            |reasoning| {
+                if reasoning_out.len() < 4000 {
+                    reasoning_out.push_str(&reasoning);
+                }
+                Ok(())
+            },
             |calls| {
                 tool_calls.extend(calls);
                 Ok(())
@@ -1880,6 +1907,128 @@ pub(super) fn tool_display_label(tool: &str, args: &Value) -> String {
     tool.to_string()
 }
 
+/// Step 4.2c-10: Bump decoding temperature briefly after loop-guard auto-recovery to break
+/// deterministic copying loops (e.g. repeated tg=41 tool echoes), clamping at 1.0.
+pub(super) fn boosted_temperature(base_temp: f64, boost_steps_remaining: usize) -> f64 {
+    if boost_steps_remaining > 0 {
+        (base_temp + 0.25).min(1.0)
+    } else {
+        base_temp
+    }
+}
+
+/// Step 4.2c-10: Persistent ok:false signature counter (survives auto-recovery resets).
+pub(super) fn record_tool_outcome_for_soft_block(
+    counts: &mut std::collections::HashMap<String, usize>,
+    sig: &str,
+    ok: bool,
+) -> usize {
+    if ok {
+        counts.remove(sig);
+        0
+    } else {
+        let entry = counts.entry(sig.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+}
+
+/// Step 4.2c-10: Format a compact, single-line tool label with key arguments (<= 110 chars)
+/// for native Reasoning Log entries while staying compatible with action_trace parsing.
+pub(super) fn format_tool_trace_label(tool: &str, args: &Value) -> String {
+    let trunc = |s: &str, max: usize| -> String {
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            let head: String = s.chars().take(max.saturating_sub(3)).collect();
+            format!("{head}...")
+        }
+    };
+    let raw = match tool {
+        "project_files" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("?").trim();
+            match action {
+                "read" => {
+                    let path = args.get("path").and_then(Value::as_str).unwrap_or("?").trim();
+                    let range = match (
+                        args.get("start_line").and_then(Value::as_u64),
+                        args.get("end_line").and_then(Value::as_u64),
+                    ) {
+                        (Some(s), Some(e)) => format!(":{s}-{e}"),
+                        (Some(s), None) => format!(":{s}-"),
+                        (None, Some(e)) => format!(":1-{e}"),
+                        (None, None) => String::new(),
+                    };
+                    format!("project_files(read {path}{range})")
+                }
+                "search" => {
+                    let query = args.get("query")
+                        .or_else(|| args.get("pattern"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    format!("project_files(search \"{query}\")")
+                }
+                "list" => {
+                    let path = args.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
+                    format!("project_files(list {path})")
+                }
+                other => {
+                    let path = args.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).unwrap_or("");
+                    if path.is_empty() {
+                        format!("project_files({other})")
+                    } else {
+                        format!("project_files({other} {path})")
+                    }
+                }
+            }
+        }
+        "run_command" => {
+            let cmd = args.get("command")
+                .or_else(|| args.get("cmd"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("run_command(\"{}\")", trunc(&cmd, 60))
+        }
+        "call_project_tool" => {
+            let inner = args.get("tool_name").and_then(Value::as_str).unwrap_or("?").trim();
+            format!("call_project_tool({inner})")
+        }
+        _ => tool_display_label(tool, args),
+    };
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sanitized = single_line
+        .replace(" returned a result", "")
+        .replace(" did not return usable evidence", "");
+    trunc(&sanitized, 110)
+}
+
+/// Step 4.2c-10: Extract a concise single-line error preview from structured tool output JSON.
+pub(super) fn compact_tool_error_detail(value: &Value, limit: usize) -> String {
+    let raw = if let Some(err) = value.get("error").and_then(Value::as_str) {
+        err.to_string()
+    } else if let Some(exit_code) = value.get("exitCode").and_then(Value::as_i64) {
+        let stderr_line = value.get("stderr").and_then(Value::as_str)
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()));
+        let stdout_line = value.get("stdout").and_then(Value::as_str)
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()));
+        let line = stderr_line.or(stdout_line).unwrap_or("(no output)");
+        format!("exitCode={exit_code}: {line}")
+    } else {
+        String::new()
+    };
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= limit {
+        single_line
+    } else {
+        let head: String = single_line.chars().take(limit.saturating_sub(3)).collect();
+        format!("{head}...")
+    }
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
@@ -2556,6 +2705,10 @@ pub(super) async fn run(
     // pausing for Resume, up to MAX_LOOP_AUTO_RECOVERIES (3) times per turn.
     let auto_recover_loop_guard = setup_flags.auto_recover_loop_guard;
     let mut loop_auto_recoveries: usize = 0;
+    // Step 4.2c-10: Persistent ok:false failure counts (never cleared on auto-recovery)
+    // and brief temperature boost countdown after a loop-guard auto-recovery pivot.
+    let mut failed_tool_sig_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut auto_recovery_temp_boost_steps: usize = 0;
     // Step 4.1b: Exit-on-Green state — set once all trudge exit gates pass with no new
     // mutation; allows at most ONE brief read-only confirmation before the deterministic
     // completion directive is injected. `strategy_reset_pending` forces a 2-hypothesis pivot
@@ -2954,7 +3107,12 @@ pub(super) async fn run(
             loop_guard.reset_after_strategy_pivot();
         }
 
+        let mut turn_reasoning = String::new();
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
+            let boost_steps = auto_recovery_temp_boost_steps;
+            if auto_recovery_temp_boost_steps > 0 {
+                auto_recovery_temp_boost_steps -= 1;
+            }
             // Try native tool_calls first, fall back to JSON-text if unsupported.
             let mut raw_result = if use_native_transcript {
                 // Step 4.2c-1: KV-cache-safe batch checkpoint compaction.
@@ -2999,32 +3157,33 @@ pub(super) async fn run(
                         .count();
                 }
                 
-                next_action(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), |delta| {
+                next_action_with_opts(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), boost_steps, |delta| {
                     if can_stream {
                         displayed.push_str(delta);
                         let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
                     }
-                }, Some(ollama_tools_payload.clone()), &setup_flags.inference_provider).await
+                }, &mut turn_reasoning, Some(ollama_tools_payload.clone()), &setup_flags.inference_provider).await
             } else {
                 // Legacy JSON-text fallback path.
-                next_action(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), |delta| {
+                next_action_with_opts(&client, &task.model, messages.clone(), &budget, &control, repair_schema.take(), boost_steps, |delta| {
                     if can_stream {
                         displayed.push_str(delta);
                         let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
                     }
-                }, Some(ollama_tools_payload.clone()), &setup_flags.inference_provider).await
+                }, &mut turn_reasoning, Some(ollama_tools_payload.clone()), &setup_flags.inference_provider).await
             };
             
             // If native tools were used and we got an unsupported-tools error, retry without tools.
             if let Err(ref err) = raw_result {
                 if is_tools_unsupported_error(400, err) {
                     record_reasoning(window,event_name,&mut task,"Native tools not supported by this model; falling back to JSON-text action format.");
-                    raw_result = next_action(&client, &task.model, messages.clone(), &budget, &control, None, |delta| {
+                    turn_reasoning.clear();
+                    raw_result = next_action_with_opts(&client, &task.model, messages.clone(), &budget, &control, None, boost_steps, |delta| {
                         if can_stream {
                             displayed.push_str(delta);
                             let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
                         }
-                    }, None, &setup_flags.inference_provider).await;
+                    }, &mut turn_reasoning, None, &setup_flags.inference_provider).await;
                 }
             }
             
@@ -3048,18 +3207,28 @@ pub(super) async fn run(
                         }
                         msgs
                     };
-                    raw_result = next_action(&client, &task.model, messages_with_hint, &retry_budget, &control, repair_schema.take(), |delta| {
+                    turn_reasoning.clear();
+                    raw_result = next_action_with_opts(&client, &task.model, messages_with_hint, &retry_budget, &control, repair_schema.take(), boost_steps, |delta| {
                         if can_stream {
                             displayed.push_str(delta);
                             let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));
                         }
-                    }, if use_native_transcript { Some(ollama_tools_payload.clone()) } else { None }, &setup_flags.inference_provider).await;
+                    }, &mut turn_reasoning, if use_native_transcript { Some(ollama_tools_payload.clone()) } else { None }, &setup_flags.inference_provider).await;
                 }
             }
             
             raw_result
         };
         
+        let thinking_preview = turn_reasoning
+            .replace("<think>", "")
+            .replace("</think>", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !thinking_preview.is_empty() {
+            record_reasoning(window, event_name, &mut task, &format!("Thinking: {}", excerpt(&thinking_preview, 260)));
+        }
         let raw = match generated {
             Ok(raw) => raw,
             Err(err) => {
@@ -3129,7 +3298,7 @@ pub(super) async fn run(
                         GuardVerdict::TripBreaker(reason) => {
                             if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                 loop_auto_recoveries += 1;
-                                loop_guard.reset_for_auto_recovery();
+                                loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
                                 record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                 feedback = reason;
@@ -3164,7 +3333,7 @@ pub(super) async fn run(
                             (tool.clone(), arguments.clone(), tool_display_label(&tool, &arguments))
                         }
                     } else {
-                        (tool.clone(), arguments.clone(), tool.clone())
+                        (tool.clone(), arguments.clone(), tool_display_label(&tool, &arguments))
                     };
                     
                     // Sprint 4C-4: Enforce the advertised-vs-enabled invariant on the native path.
@@ -3186,6 +3355,44 @@ pub(super) async fn run(
                         continue;
                     }
 
+                    // Step 4.2c-10: Persistent ok:false soft-block (keeps search query distinct even when path is ".").
+                    let search_query_key = if dispatch_tool == "project_files"
+                        && dispatch_args.get("action").and_then(Value::as_str) == Some("search")
+                    {
+                        let q = dispatch_args.get("query")
+                            .or_else(|| dispatch_args.get("pattern"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        format!(":q={q}")
+                    } else {
+                        String::new()
+                    };
+                    let fail_sig = format!("{dispatch_tool}:{}{search_query_key}", crate::agent_guards::canonicalize_tool_args(&dispatch_tool, &dispatch_args));
+                    let prior_fails = failed_tool_sig_counts.get(&fail_sig).copied().unwrap_or(0);
+                    let rich_label = format_tool_trace_label(&dispatch_tool, &dispatch_args);
+                    if prior_fails >= 2 {
+                        let block_count = prior_fails + 1;
+                        failed_tool_sig_counts.insert(fail_sig.clone(), block_count);
+                        record_reasoning(window, event_name, &mut task, &format!("Soft-blocked repeated failing call: {rich_label} (failed {prior_fails}x earlier)."));
+                        let block_msg = format!("BLOCKED: '{rich_label}' already failed {prior_fails} times with these exact arguments. Do NOT retry it; fix the arguments (use action='list' for directories, non-empty 'query' for search) or choose a different tool/step.");
+                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), block_msg.clone()));
+                        feedback = block_msg;
+                        if block_count >= 5 {
+                            if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                loop_auto_recoveries += 1;
+                                loop_guard.reset_for_auto_recovery();
+                                auto_recovery_temp_boost_steps = 2;
+                                record_reasoning(window, event_name, &mut task, &format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): repeated soft-blocked call '{rich_label}' — pivoting strategy."));
+                                continue;
+                            }
+                            task.status = TaskStatus::Blocked;
+                            task.last_message = format!("Loop guard tripped: repeated failing call '{rich_label}' could not be recovered. Progress is saved; resume to continue.");
+                            break;
+                        }
+                        continue;
+                    }
+
                     // Execute the tool through the existing dispatch path.
                     let result = if agent_tools::handles(&dispatch_tool) {
                         agent_tools::execute(app, window, event_name, &control, &task, &dispatch_tool, &dispatch_args, request.read_only, tier1_fast_path).await
@@ -3199,6 +3406,7 @@ pub(super) async fn run(
                     
                     match result {
                         Ok(tool_result) => {
+                            record_tool_outcome_for_soft_block(&mut failed_tool_sig_counts, &fail_sig, tool_result.ok);
                             // Step 2.5: Discovery-first preflight — mark discovery done when a
                             // lightweight inventory/connection check succeeded this turn, so the
                             // failed-path-read guard below permits exactly one corrected retry.
@@ -3243,7 +3451,7 @@ pub(super) async fn run(
                             if let Some(GuardVerdict::TripBreaker(reason)) = guard_verdict {
                                 if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                     loop_auto_recoveries += 1;
-                                    loop_guard.reset_for_auto_recovery();
+                                    loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
                                     record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                     native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                     feedback = reason;
@@ -3284,9 +3492,14 @@ pub(super) async fn run(
                             save_observation(app, &task, evidence, &tool_result.value)?;
                             update_skill(app, &dispatch_tool, tool_result.ok, false)?;
                             
-                            let trace_tool = trace_label.clone();
-                            record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {trace_tool} {}.", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
-                            let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
+                            let error_detail = if tool_result.ok {
+                                String::new()
+                            } else {
+                                let detail = compact_tool_error_detail(&tool_result.value, 220);
+                                if detail.is_empty() { String::new() } else { format!(" The tool reported an error: {detail}") }
+                            };
+                            record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {rich_label} {}.{error_detail}", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
+                            let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: trace_label.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
                             
                             // Step 4.1b: Exit-on-Green bookkeeping — count post-green calls and
                             // record failed attempts in the dead-end ledger when a call fails.
@@ -3326,7 +3539,7 @@ pub(super) async fn run(
                                 if let Some(GuardVerdict::TripBreaker(reason)) = verdict {
                                     if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                         loop_auto_recoveries += 1;
-                                        loop_guard.reset_for_auto_recovery();
+                                        loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
                                         record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                         native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                         feedback = reason;
@@ -3695,7 +3908,7 @@ pub(super) async fn run(
                         GuardVerdict::TripBreaker(reason) => {
                             if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                 loop_auto_recoveries += 1;
-                                loop_guard.reset_for_auto_recovery();
+                                loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
                                 record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                 feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
                                 continue;
@@ -3814,7 +4027,7 @@ pub(super) async fn run(
                                             GuardVerdict::TripBreaker(reason) => {
                                                 if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                                     loop_auto_recoveries += 1;
-                                                    loop_guard.reset_for_auto_recovery();
+                                                    loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
                                                     record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                                     feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
                                                     continue;
@@ -5030,6 +5243,85 @@ mod tests {
         task.plan(vec![crate::agent_runtime::PlanItem { title: "Step".into(), acceptance: "Done".into(), requires_evidence: true }], None).unwrap();
         assert!(task.completion_ready(false).is_err());
         assert!(task.completion_ready(true).is_ok());
+    }
+
+    #[test]
+    fn format_tool_trace_label_covers_core_tools_and_bounds_length() {
+        assert_eq!(
+            format_tool_trace_label("project_files", &json!({"action": "read", "path": "commands.rs"})),
+            "project_files(read commands.rs)"
+        );
+        assert_eq!(
+            format_tool_trace_label("project_files", &json!({"action": "read", "path": "commands.rs", "start_line": 40, "end_line": 160})),
+            "project_files(read commands.rs:40-160)"
+        );
+        assert_eq!(
+            format_tool_trace_label("project_files", &json!({"action": "search", "query": "ProjectDef"})),
+            "project_files(search \"ProjectDef\")"
+        );
+        assert_eq!(
+            format_tool_trace_label("project_files", &json!({"action": "search"})),
+            "project_files(search \"\")"
+        );
+        assert_eq!(
+            format_tool_trace_label("project_files", &json!({"action": "list"})),
+            "project_files(list .)"
+        );
+        assert_eq!(
+            format_tool_trace_label("call_project_tool", &json!({"tool_name": "add_node"})),
+            "call_project_tool(add_node)"
+        );
+        let long_cmd = format!("cargo test {}", "very_long_arg ".repeat(15));
+        let cmd_label = format_tool_trace_label("run_command", &json!({"command": format!("{long_cmd}\nreturned a result")}));
+        assert!(cmd_label.starts_with("run_command(\""));
+        assert!(cmd_label.chars().count() <= 110);
+        assert!(!cmd_label.contains('\n'));
+        assert!(!cmd_label.contains(" returned a result"));
+    }
+
+    #[test]
+    fn compact_tool_error_detail_handles_error_and_exit_code() {
+        let dir_err = json!({"error": "Path '.' is a directory;\nuse action=\"list\" instead."});
+        assert_eq!(
+            compact_tool_error_detail(&dir_err, 220),
+            "Path '.' is a directory; use action=\"list\" instead."
+        );
+        let cmd_err = json!({"exitCode": 101, "stderr": "\nerror[E0425]: boom\nsecond line", "stdout": ""});
+        assert_eq!(
+            compact_tool_error_detail(&cmd_err, 220),
+            "exitCode=101: error[E0425]: boom"
+        );
+        let huge = json!({"error": "x".repeat(120)});
+        let bounded = compact_tool_error_detail(&huge, 40);
+        assert_eq!(bounded.chars().count(), 40);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn descriptive_evidence_line_remains_action_trace_compatible() {
+        let label = format_tool_trace_label("project_files", &json!({"action": "read", "path": "."}));
+        let detail = compact_tool_error_detail(&json!({"error": "Path '.' is a directory; use action=\"list\"."}), 220);
+        let line = format!("Evidence #28: {label} did not return usable evidence. The tool reported an error: {detail}");
+        let rest = line.strip_prefix("Evidence #").unwrap();
+        let (number, tail) = rest.split_once(':').unwrap();
+        let (tool, remainder) = tail.trim().split_once(" did not return usable evidence").unwrap();
+        let parsed_detail = remainder.split_once("The tool reported an error: ").unwrap().1.trim();
+        assert_eq!(number, "28");
+        assert_eq!(tool.trim(), "project_files(read .)");
+        assert_eq!(parsed_detail, "Path '.' is a directory; use action=\"list\".");
+    }
+
+    #[test]
+    fn soft_block_counter_and_temp_boost_behavior() {
+        let mut counts = std::collections::HashMap::new();
+        assert_eq!(record_tool_outcome_for_soft_block(&mut counts, "pf:read:.", false), 1);
+        assert_eq!(record_tool_outcome_for_soft_block(&mut counts, "pf:read:.", false), 2);
+        assert!(counts["pf:read:."] >= 2);
+        assert_eq!(record_tool_outcome_for_soft_block(&mut counts, "pf:read:.", true), 0);
+        assert!(!counts.contains_key("pf:read:."));
+        assert!((boosted_temperature(0.6, 2) - 0.85).abs() < 1e-9);
+        assert!((boosted_temperature(0.9, 1) - 1.0).abs() < 1e-9);
+        assert!((boosted_temperature(0.6, 0) - 0.6).abs() < 1e-9);
     }
 
     #[test]
