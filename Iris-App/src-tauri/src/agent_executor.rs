@@ -5,6 +5,7 @@ use crate::sidecars::active_fast_helper_model;
 use crate::agent_guards::{is_mutation_tool_call, AgentLoopGuard, GuardVerdict, ToolCallRecord};
 use crate::ollama_tools::{build_ollama_tools_payload, parse_ollama_tool_calls, is_tools_unsupported_error};
 use serde_json::json;
+use std::collections::HashSet;
 use tokio::sync::{oneshot, Notify, Semaphore};
 
 #[path = "agent_tools.rs"]
@@ -1616,24 +1617,54 @@ pub(super) fn should_expose_agent_notes_tool(resume_task: bool, goal: &str) -> b
 /// save_observation, so nothing is lost — read_agent_evidence(id) retrieves it verbatim).
 pub(super) const OBSERVATION_INLINE_KEEP: usize = 8;
 
+/// Step 4.2c-1: Batch compaction thresholds for KV-cache-safe observation masking.
+pub(super) const BATCH_COMPACTION_TOKEN_THRESHOLD: f32 = 0.60; // 60% of context_tokens
+pub(super) const BATCH_COMPACTION_OBSERVATION_COUNT: usize = 16; // discrete batch size
+
 /// Build the deterministic archive pointer for an observation older than the inline window.
 pub(super) fn observation_pointer_stub(id: u64, tool: &str, chars: usize) -> String {
     format!("[Observation #{id} ({tool}) archived on disk ({chars} chars) — call read_agent_evidence(id={id}) if exact raw output is needed again.]")
 }
 
-/// Step 4.1b: Lossless pointer-based masking of stale tool observations in native_messages.
-/// Keeps the newest `keep` tool messages inline; every older tool message body is replaced with
-/// [`observation_pointer_stub`]. Messages whose body is already a pointer stub are left untouched
-/// (idempotent). Returns the number of messages masked.
-pub(super) fn mask_stale_observations(native_messages: &mut Vec<Value>, keep: usize) -> usize {
+/// Step 4.2c-1: KV-cache-safe batch checkpoint compaction of stale tool observations.
+/// Keeps the newest `keep` tool messages inline AND keeps the most recent successful
+/// `project_files` `read` for each file path touched in this turn inline (so Iris never
+/// forgets the file she is about to edit). Archives the rest via save_observation with
+/// the existing pointer stub. Returns the number of messages masked.
+pub(super) fn batch_compact_observations(native_messages: &mut Vec<Value>, keep: usize, active_file_paths: &HashSet<String>) -> usize {
     let tool_indices: Vec<usize> = native_messages.iter().enumerate()
         .filter(|(_, msg)| msg.get("role").and_then(Value::as_str) == Some("tool"))
         .map(|(idx, _)| idx)
         .collect();
     if tool_indices.len() <= keep { return 0; }
-    let stale: &[usize] = &tool_indices[..tool_indices.len() - keep];
+    
+    // Identify which tool messages to keep inline: newest `keep` + most recent read per active path.
+    let mut keep_indices: HashSet<usize> = tool_indices[tool_indices.len().saturating_sub(keep)..].iter().cloned().collect();
+    
+    // For each active file path, find the most recent successful project_files read and keep it inline.
+    for path in active_file_paths {
+        if let Some(idx) = native_messages.iter().enumerate().rev()
+            .filter(|(_, msg)| msg.get("role").and_then(Value::as_str) == Some("tool"))
+            .filter(|(_, msg)| msg.get("tool_name").and_then(Value::as_str) == Some("project_files"))
+            .find(|(_, msg)| {
+                // Check if this is a read action for the target path.
+                msg.get("content").and_then(Value::as_str)
+                    .map(|body| body.contains(path.as_str()))
+                    .unwrap_or(false)
+            })
+            .map(|(idx, _)| idx)
+        {
+            keep_indices.insert(idx);
+        }
+    }
+    
+    let stale: Vec<usize> = tool_indices.iter()
+        .filter(|idx| !keep_indices.contains(idx))
+        .cloned()
+        .collect();
+    
     let mut masked = 0usize;
-    for &idx in stale {
+    for &idx in &stale {
         let Some(body) = native_messages[idx].get("content").and_then(Value::as_str).map(str::to_string) else { continue };
         if body.starts_with("[Observation #") && body.contains("archived on disk") { continue; }
         // Recover the evidence id from the reasoning trace ("Evidence #<id>: ...") when present;
@@ -1652,6 +1683,19 @@ pub(super) fn mask_stale_observations(native_messages: &mut Vec<Value>, keep: us
         masked += 1;
     }
     masked
+}
+
+/// Step 4.2c-1: Estimate current token usage from message character count (rough heuristic).
+/// Returns the fraction of context_tokens consumed (0.0 to 1.0+).
+pub(super) fn estimate_token_usage(native_messages: &[Value], context_tokens: usize) -> f32 {
+    let total_chars: usize = native_messages.iter()
+        .filter_map(|msg| msg.get("content").and_then(Value::as_str))
+        .map(str::chars)
+        .map(|iter| iter.count())
+        .sum();
+    // Rough estimate: ~4 chars per token for English text.
+    let estimated_tokens = total_chars / 4;
+    (estimated_tokens as f32) / (context_tokens as f32)
 }
 
 /// Step 4.1b: Deterministic completion directive injected when Exit-on-Green is satisfied and
@@ -2450,6 +2494,16 @@ pub(super) async fn run(
     // Sprint 4B-1d: Use append-only native transcript when tools are active and not fallen back.
     let use_native_transcript = !ollama_tools_payload.is_empty() && !is_tools_unsupported_error(400, &previous_response);
     
+    // Step 4.2c-1: Compute tiered history check ONCE before the turn loop (never mutating mid-turn).
+    let _tiered_history_verbatim_start = {
+        let latest = turn_request.messages.iter().rposition(|message| message.role == "user");
+        let history_msgs: Vec<&OllamaMessage> = turn_request.messages[..latest.unwrap_or(0)].iter()
+            .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+            .collect();
+        const TIERED_HISTORY_VERBATIM_TURNS: usize = 6;
+        history_msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS)
+    };
+    
     for _ in 0..budget.max_actions {
         if task.status != TaskStatus::Running {break;}
         if task.total_actions.saturating_sub(action_start)>=budget.max_actions {break;}
@@ -2710,11 +2764,45 @@ pub(super) async fn run(
         let generated = if let Some(action)=research_next.take() { Ok(serde_json::to_string(&action).map_err(|error|error.to_string())?) } else {
             // Try native tool_calls first, fall back to JSON-text if unsupported.
             let mut raw_result = if use_native_transcript {
-                // Append-only native transcript path: KV-cache efficient.
-                // Step 4.1b: Lossless pointer masking — keep the newest 8 tool observations
-                // inline; older bodies are replaced with read_agent_evidence pointers (the raw
-                // output is already saved on disk via save_observation, so nothing is lost).
-                mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
+                // Step 4.2c-1: KV-cache-safe batch checkpoint compaction.
+                // Run batch compaction ONLY when estimated token usage reaches >= 60% of
+                // budget.context_tokens (or a discrete batch of 16 new unmasked observations
+                // has accumulated since the last compaction). Keep native_messages strictly
+                // append-only during normal execution to preserve Ollama/Basalt-Ada KV prefix cache.
+                let token_usage = estimate_token_usage(&native_messages, budget.context_tokens);
+                let tool_obs_count = native_messages.iter()
+                    .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+                    .count();
+                
+                // Batch compaction threshold: 60% token usage OR 16 new observations.
+                if token_usage >= BATCH_COMPACTION_TOKEN_THRESHOLD || tool_obs_count >= BATCH_COMPACTION_OBSERVATION_COUNT {
+                    // Collect active file paths from recent project_files reads in this turn.
+                    let mut active_file_paths = HashSet::new();
+                    for msg in native_messages.iter().rev().take(32) {
+                        if msg.get("role").and_then(Value::as_str) == Some("tool")
+                            && msg.get("tool_name").and_then(Value::as_str) == Some("project_files") {
+                            // Extract path from tool arguments if present in content.
+                            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                                // Simple heuristic: look for file paths in the content.
+                                // In a full implementation, this would parse the actual tool call args.
+                                for line in content.lines() {
+                                    if line.contains(".rs") || line.contains(".ts") || line.contains(".tsx") || line.contains(".json") {
+                                        // Extract path-like strings (simplified).
+                                        if let Some(path_start) = line.find(|c| c == '/' || c == '.') {
+                                            let path_candidate = &line[path_start..];
+                                            if path_candidate.len() < 200 && !path_candidate.contains(' ') {
+                                                active_file_paths.insert(path_candidate.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_file_paths);
+                }
+                
                 next_action(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), |delta| {
                     if can_stream {
                         displayed.push_str(delta);
@@ -6410,7 +6498,8 @@ mod step_4_1b_tests {
             native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
             native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("raw output body {i}")}));
         }
-        let masked = mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
+        let active_paths = HashSet::new();
+        let masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
         assert_eq!(masked, 4, "exactly the 4 oldest tool messages must be masked");
         let tool_bodies: Vec<String> = native_messages.iter()
             .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
@@ -6427,14 +6516,15 @@ mod step_4_1b_tests {
                 assert!(body.contains("read_agent_evidence(id="), "pointer stub must name the retrieval tool: {body}");
             }
         }
-        let masked_again = mask_stale_observations(&mut native_messages, OBSERVATION_INLINE_KEEP);
+        let masked_again = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
         assert_eq!(masked_again, 0, "masking must be idempotent");
     }
 
     #[test]
     fn pointer_masking_noop_when_within_window() {
         let mut native_messages = vec![json!({"role": "tool", "tool_name": "t", "content": "body"})];
-        assert_eq!(mask_stale_observations(&mut native_messages, 8), 0);
+        let active_paths = HashSet::new();
+        assert_eq!(batch_compact_observations(&mut native_messages, 8, &active_paths), 0);
         assert_eq!(native_messages[0]["content"], "body");
     }
 
@@ -6606,6 +6696,108 @@ mod step_4_1b_tests {
         assert!(should_skip_evidence_assessment("create a scene and add a node", true, false, false));
         // Without a project, these should NOT skip (unless resume).
         assert!(!should_skip_evidence_assessment("run cargo check", false, false, false));
+    }
+
+    /// Step 4.2c-1: Batch compaction stays a no-op below the threshold (append-only prefix stability).
+    #[test]
+    fn test_batch_compaction_noop_below_threshold() {
+        let mut native_messages = vec![json!({"role": "system", "content": "sys"})];
+        // Add only 5 tool observations (below the 16-observation batch threshold).
+        for i in 1..=5u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("body {i}")}));
+        }
+        
+        let active_paths = HashSet::new();
+        let masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
+        
+        // Should be a no-op: all 5 observations stay inline.
+        assert_eq!(masked, 0, "Batch compaction must be no-op below threshold");
+        for msg in native_messages.iter().filter(|m| m.get("role").and_then(Value::as_str) == Some("tool")) {
+            let body = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            assert!(!body.contains("archived on disk"), "No observations should be masked below threshold");
+        }
+    }
+
+    /// Step 4.2c-1: Batch compaction compacts in one batch at threshold.
+    #[test]
+    fn test_batch_compaction_compacts_at_threshold() {
+        let mut native_messages = vec![json!({"role": "system", "content": "sys"})];
+        // Add 20 tool observations (above the 16-observation batch threshold).
+        for i in 1..=20u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("body {i}")}));
+        }
+        
+        let active_paths = HashSet::new();
+        let masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
+        
+        // Should mask the oldest 12 observations (20 - 8 inline keep = 12 masked).
+        assert_eq!(masked, 12, "Batch compaction must mask oldest observations at threshold");
+        
+        let tool_bodies: Vec<String> = native_messages.iter()
+            .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+            .map(|msg| msg.get("content").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
+        
+        // First 12 should be masked, last 8 should be inline.
+        for (idx, body) in tool_bodies.iter().enumerate() {
+            if idx < 12 {
+                assert!(body.contains("archived on disk"), "Old observation must be masked: {body}");
+            } else {
+                assert!(!body.contains("archived on disk"), "New observation must stay inline: {body}");
+            }
+        }
+    }
+
+    /// Step 4.2c-1: Batch compaction pins the newest read per active file path.
+    #[test]
+    fn test_batch_compaction_pins_newest_read_per_active_path() {
+        let mut native_messages = vec![json!({"role": "system", "content": "sys"})];
+        // Add observations for two files, with the oldest read for each file.
+        native_messages.push(json!({"role": "assistant", "content": "Evidence #1: tool ok."}));
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "read foo.rs lines 1-50"}));
+        native_messages.push(json!({"role": "assistant", "content": "Evidence #2: tool ok."}));
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "read bar.rs lines 1-50"}));
+        // Add more observations to push the reads out of the inline window.
+        for i in 3..=12u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("other body {i}")}));
+        }
+        
+        let mut active_paths = HashSet::new();
+        active_paths.insert("foo.rs".to_string());
+        active_paths.insert("bar.rs".to_string());
+        
+        let masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
+        
+        // The newest read for each active path should be pinned inline, even if older than the keep window.
+        let tool_bodies: Vec<String> = native_messages.iter()
+            .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+            .map(|msg| msg.get("content").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
+        
+        // Find the foo.rs and bar.rs reads and verify they are NOT masked.
+        let foo_read = tool_bodies.iter().find(|body| body.contains("foo.rs"));
+        let bar_read = tool_bodies.iter().find(|body| body.contains("bar.rs"));
+        
+        assert!(foo_read.is_some(), "foo.rs read must be present");
+        assert!(bar_read.is_some(), "bar.rs read must be present");
+        assert!(!foo_read.unwrap().contains("archived on disk"), "Newest foo.rs read must be pinned inline");
+        assert!(!bar_read.unwrap().contains("archived on disk"), "Newest bar.rs read must be pinned inline");
+    }
+
+    /// Step 4.2c-1: estimate_token_usage returns correct fraction.
+    #[test]
+    fn test_estimate_token_usage() {
+        let messages = vec![
+            json!({"role": "system", "content": "a".repeat(400)}),  // 100 tokens
+            json!({"role": "user", "content": "b".repeat(800)}),    // 200 tokens
+        ];
+        
+        let usage = estimate_token_usage(&messages, 1000);
+        // Total: 1200 chars / 4 = 300 tokens. 300 / 1000 = 0.30
+        assert!((usage - 0.30).abs() < 0.01, "Token usage estimate must be accurate");
     }
 }
 

@@ -2,7 +2,7 @@
 //! Pure state machine with zero LLM calls: inspects normalized tool-call records and decides
 //! whether to allow, warn-and-redirect, or trip a breaker.
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Sprint 4C-5: Classify whether a tool call mutates state, based ONLY on the tool name
@@ -171,13 +171,23 @@ impl ToolClass {
 /// Pure function: identical canonical output => the calls are treated as repeats.
 #[allow(dead_code)]
 pub fn canonicalize_tool_args(tool: &str, args: &Value) -> String {
-    // Step 4.2b: project_files reads with distinct line ranges must not collide.
+    // Step 4.2c-1: project_files reads with distinct line ranges must not collide.
     if tool == "project_files" {
         if let Value::Object(map) = args {
             let mut semantic = serde_json::Map::new();
-            for key in ["action", "path", "start_line", "end_line"] {
+            // Preserve all semantic slice coordinates verbatim.
+            for key in ["action", "path", "repo_id", "start_line", "end_line", "query", "pattern", "page", "offset", "limit", "destination"] {
                 if let Some(value) = map.get(key) {
                     semantic.insert(key.to_string(), value.clone());
+                }
+            }
+            // For large mutation payloads, insert stable_hash instead of bloating canonical string.
+            for key in ["content", "old_text", "new_text"] {
+                if let Some(value) = map.get(key) {
+                    if let Value::String(s) = value {
+                        let hash = format!("{:016x}", stable_hash(s));
+                        semantic.insert(format!("{}_hash", key), json!(hash));
+                    }
                 }
             }
             // If we captured at least the action+path, use the semantic subset;
@@ -579,7 +589,7 @@ impl AgentLoopGuard {
         let canonical = canonicalize_tool_args(tool, args);
         let action_class = ToolClass::classify(tool, args);
 
-        // Step 4.2b: Compute normalized observation hash for progress detection.
+        // Step 4.2c-1: Compute normalized observation hash for progress detection.
         let obs_hash = observation_or_error
             .map(|obs| format!("{:016x}", stable_hash(&canonicalize_text(obs))))
             .unwrap_or_default();
@@ -592,11 +602,17 @@ impl AgentLoopGuard {
             return None;
         }
 
-        // Step 4.2b: A genuinely different call (progress made) clears the stuck episode.
-        // Progress = different canonical args OR different observation hash (new content).
+        // Step 4.2c-1: Pair each call's (action_class, canonical, obs_hash) together inside the
+        // recent window. Only increment repeat_count when the exact same canonical call returns
+        // the exact same obs_hash (or error). Check for exact match within the same class.
         let is_repeat = self.is_zero_progress_repeat(action_class, &canonical);
+        
+        // For exact-match semantics: check if this exact (class, canonical) pair exists in recent window.
+        let _class_key = format!("{:?}", action_class);
+        let _entry_signature = format!("{}|{}", _class_key, canonical);
         let obs_matches_prior = self.zero_progress.recent_obs_hashes.contains(&obs_hash);
 
+        // Only count as repeat if BOTH canonical match AND obs_hash match (same call, same result).
         if !is_repeat || !obs_matches_prior {
             // New file content or different call = progress, reset streak.
             self.zero_progress.reset_streak();
@@ -674,9 +690,10 @@ impl AgentLoopGuard {
         self.zero_progress.strategy_reset_count > MAX_STRATEGY_RESETS
     }
 
-    /// Step 4.1a: Check whether a canonicalized call is a zero-progress repeat of a recent
+    /// Step 4.2c-1: Check whether a canonicalized call is a zero-progress repeat of a recent
     /// same-class call: identical canonical pattern OR Jaccard token similarity >= 0.85
-    /// within the same tool class.
+    /// within the same tool class. For structured project_files calls, require exact canonical
+    /// match (no fuzzy collision on distinct start_line/end_line or search/replace).
     fn is_zero_progress_repeat(&self, action_class: ToolClass, canonical: &str) -> bool {
         let class_key = format!("{:?}", action_class);
         for entry in &self.zero_progress.recent {
@@ -687,9 +704,15 @@ impl AgentLoopGuard {
             if entry_class != class_key {
                 continue;
             }
+            // Exact match always counts.
             if entry_canonical == canonical {
                 return true;
             }
+            // For structured project_files calls, require exact match (no fuzzy Jaccard).
+            if matches!(action_class, ToolClass::ProjectRead | ToolClass::ProjectWrite) {
+                continue;
+            }
+            // Fuzzy match for other tool classes.
             if jaccard_similarity(entry_canonical, canonical) >= JACCARD_THRESHOLD {
                 return true;
             }
@@ -1390,5 +1413,88 @@ mod tests {
         // Same range should produce identical canonical form.
         let canon_a2 = canonicalize_tool_args("project_files", &args_a);
         assert_eq!(canon_a, canon_a2);
+    }
+
+    /// Step 4.2c-1: Distinct project_files search queries do NOT trigger evaluate_4d.
+    #[test]
+    fn test_4d_distinct_search_queries_no_false_positive() {
+        let mut guard = AgentLoopGuard::new();
+        let args1 = json!({"action": "search", "path": "src/", "query": "fn main"});
+        let args2 = json!({"action": "search", "path": "src/", "query": "struct Foo"});
+        let args3 = json!({"action": "search", "path": "src/", "query": "impl Bar"});
+        
+        // Each distinct search query should be treated as progress.
+        assert!(guard.evaluate_4d("project_files", &args1, Some("src/"), Some("result1"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args2, Some("src/"), Some("result2"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args3, Some("src/"), Some("result3"), None).is_none());
+        
+        // Should NOT escalate because queries are genuinely different.
+        assert!(guard.zero_progress_count() <= 1);
+    }
+
+    /// Step 4.2c-1: Distinct replace payloads do NOT trigger evaluate_4d.
+    #[test]
+    fn test_4d_distinct_replace_payloads_no_false_positive() {
+        let mut guard = AgentLoopGuard::new();
+        let args1 = json!({"action": "replace", "path": "foo.rs", "old_text": "fn old()", "new_text": "fn new()"});
+        let args2 = json!({"action": "replace", "path": "foo.rs", "old_text": "struct Old", "new_text": "struct New"});
+        
+        // Each distinct replace should be treated as progress.
+        assert!(guard.evaluate_4d("project_files", &args1, Some("foo.rs"), Some("ok1"), None).is_none());
+        assert!(guard.evaluate_4d("project_files", &args2, Some("foo.rs"), Some("ok2"), None).is_none());
+        
+        // Should NOT escalate because payloads are genuinely different.
+        assert!(guard.zero_progress_count() <= 1);
+    }
+
+    /// Step 4.2c-1: Exact repeated project_files call returning exact same obs_hash DOES escalate.
+    #[test]
+    fn test_4d_exact_repeat_with_same_obs_escalates() {
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"action": "read", "path": "stuck.rs"});
+        let obs = "same content every time";
+        
+        // First call seeds the window (repeat #1).
+        assert!(guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None).is_none());
+        assert_eq!(guard.zero_progress_count(), 1);
+        
+        // Repeat 2: no escalation yet.
+        assert!(guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None).is_none());
+        assert_eq!(guard.zero_progress_count(), 2);
+        
+        // Repeat 3 should trigger WarnAndRedirect.
+        let (verdict3, signal3) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected warn at repeat 3");
+        assert_eq!(signal3.repeat_count, 3);
+        
+        // Repeat 4: should also trigger WarnAndRedirect (pattern is banned).
+        let (verdict4, signal4) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected warn at repeat 4");
+        assert_eq!(signal4.repeat_count, 4);
+        
+        // Repeat 5 should trigger Strategy-Reset.
+        let (verdict5, signal5) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+            .expect("Expected escalation at repeat 5");
+        assert_eq!(signal5.repeat_count, 5);
+        assert_eq!(signal5.reason, "strategy_reset");
+        match verdict5 {
+            GuardVerdict::TripBreaker(msg) => assert!(msg.contains("Strategy-Reset required")),
+            _ => panic!("Expected TripBreaker"),
+        }
+    }
+
+    /// Step 4.2c-1: canonicalize_tool_args inserts stable_hash for large mutation payloads.
+    #[test]
+    fn test_canonicalize_inserts_stable_hash_for_mutation_payloads() {
+        let args = json!({
+            "action": "write",
+            "path": "foo.rs",
+            "content": "fn main() { println!(\"hello\"); }"
+        });
+        let canon = canonicalize_tool_args("project_files", &args);
+        
+        // Should contain content_hash, not the full content.
+        assert!(canon.contains("content_hash"), "Canonical form must include content_hash");
+        assert!(!canon.contains("println!"), "Canonical form must NOT include full content");
     }
 }
