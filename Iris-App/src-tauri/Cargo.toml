@@ -1,6 +1,6 @@
 [package]
 name = "iris-app"
-version = "0.5.2-alpha.12"
+version = "0.5.2-alpha.13"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"

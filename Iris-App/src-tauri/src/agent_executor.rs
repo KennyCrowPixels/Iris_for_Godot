@@ -2275,7 +2275,7 @@ pub(super) async fn run(
     
     // Trudge Runner: classify prompt and initialize/persist run state for Tier 1-3
     let goal = latest_user_message(&request.messages).unwrap_or("").to_string();
-    let classification = trudge_runner::classify_prompt(&goal);
+    let mut classification = trudge_runner::classify_prompt(&goal);
     let mut trudge_run: Option<trudge_runner::TrudgeRunState> = None;
     // Tier 1 fast-path: skip mandatory multi-step planning and intermediate progress reviews
     // unless a tool actually fails and needs recovery. Tier 2/3 retain full planning.
@@ -2308,6 +2308,11 @@ pub(super) async fn run(
     let mut task = AgentTask::new(id, tab_id, project_id, goal, request.model.clone());
     if resume_task {
         task = resumed_task(previous.as_ref(),task.project_id.as_ref(),&request.model)?;
+        // Step 4.2d-1: Re-classify the EFFECTIVE task.goal after resume so resumed Tier 3
+        // tasks keep PromptTier::Tier3 (shelving + milestone reviews) instead of being
+        // classified from the generic "Continue the saved task..." resume message.
+        let effective_goal = latest_user_message(&request.messages).unwrap_or(task.goal.as_str()).to_string();
+        classification = trudge_runner::classify_prompt(&effective_goal);
     }
     // Sprint 3C-5e: Set autopilot flag on the task so legacy checkpoint gates are bypassed
     // for Autopilot / Tier 1 native-direct runs.
@@ -2842,6 +2847,9 @@ pub(super) async fn run(
     let mut last_shelved_action: Option<usize> = None;
     let mut shelf_index: Vec<String> = Vec::new();
     let mut shelf_counter: usize = 0;
+    // Step 4.2d-1: Working Note Card ledger — compact facts of what was already
+    // inspected/changed, merged from each shelving partition's evicted messages.
+    let mut working_ledger: Vec<String> = Vec::new();
 
     for _ in 0..budget.max_actions {
         if task.status != TaskStatus::Running {break;}
@@ -2895,6 +2903,13 @@ pub(super) async fn run(
                     if use_native_transcript {
                         let partition = trudge_runner::partition_native_messages_for_shelving(&native_messages, &task.goal, 6);
                         if !partition.evicted.is_empty() {
+                            // Step 4.2d-1: merge evicted-message facts into the working ledger
+                            // (deduplicated, capped at 40 entries) for the Working Note Card.
+                            for entry in trudge_runner::extract_working_ledger_entries(&partition.evicted) {
+                                if !working_ledger.contains(&entry) && working_ledger.len() < 40 {
+                                    working_ledger.push(entry);
+                                }
+                            }
                             shelf_counter += 1;
                             let markdown = trudge_runner::format_shelf_markdown(shelf_counter, estimated_usage, actions_taken, &partition.evicted);
                             // Fail-soft: a disk write failure logs a warning but never aborts the turn.
@@ -2951,6 +2966,13 @@ pub(super) async fn run(
                                 for c in &packet.recent_corrections {
                                     note_lines.push(format!("- {c}"));
                                 }
+                            }
+                            if !working_ledger.is_empty() {
+                                note_lines.push("WORKING NOTE CARD — ALREADY INSPECTED / COMPLETED:".to_string());
+                                for entry in &working_ledger {
+                                    note_lines.push(format!("- {}", entry));
+                                }
+                                note_lines.push("DO NOT re-read already-inspected file ranges listed below unless you modified them or need a different line slice. Proceed directly to writing/editing code and running verification.".to_string());
                             }
                             note_lines.push("FILE CABINET INDEX (zero-loss archives):".to_string());
                             for entry in &shelf_index {
@@ -3193,7 +3215,86 @@ pub(super) async fn run(
                         .count();
                 }
                 
-                next_action_with_opts(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), boost_steps, |delta| {
+                // Step 4.2d-1: Hard pre-flight context guard. Estimate the prompt size
+                // (messages + tools) and clamp output_tokens so prompt + max_tokens can
+                // NEVER exceed budget.context_tokens (prevents HTTP 400 overflow errors).
+                let mut est_prompt = trudge_runner::estimate_prompt_tokens(&native_messages, Some(&ollama_tools_payload));
+                if use_native_transcript
+                    && est_prompt + budget.output_tokens > budget.context_tokens.saturating_sub(512)
+                    && native_messages.len() > 8
+                {
+                    // Emergency clean-desk shelf: bypass the 8-action cooldown, archive the
+                    // evicted middle to the next shelf file, update the working ledger, and
+                    // rebuild the transcript around a Desk Note Card.
+                    let partition = trudge_runner::partition_native_messages_for_shelving(&native_messages, &task.goal, 6);
+                    if !partition.evicted.is_empty() {
+                        for entry in trudge_runner::extract_working_ledger_entries(&partition.evicted) {
+                            if !working_ledger.contains(&entry) && working_ledger.len() < 40 {
+                                working_ledger.push(entry);
+                            }
+                        }
+                        shelf_counter += 1;
+                        let actions_taken = task.total_actions.saturating_sub(action_start);
+                        let markdown = trudge_runner::format_shelf_markdown(shelf_counter, 95.0, actions_taken, &partition.evicted);
+                        let run_id = trudge_run.as_ref().map(|rs| rs.run_id.clone()).unwrap_or_default();
+                        let shelf_path = match trudge_runner::append_shelf_file(app, &run_id, shelf_counter, &markdown) {
+                            Ok(path) => Some(path),
+                            Err(e) => {
+                                eprintln!("Warning: Failed to write emergency shelf file #{}: {}", shelf_counter, e);
+                                None
+                            }
+                        };
+                        let file_name = format!("shelf_{:03}.md", shelf_counter);
+                        let index_entry = match &shelf_path {
+                            Some(path) => format!("{}: {} msgs archived at action {} (emergency pre-flight guard); path={}", file_name, partition.evicted.len(), actions_taken, path),
+                            None => format!("{}: {} msgs archived at action {} (emergency pre-flight guard) [write failed]", file_name, partition.evicted.len(), actions_taken),
+                        };
+                        shelf_index.push(index_entry.clone());
+
+                        let mut rebuilt: Vec<Value> = Vec::new();
+                        for msg in &partition.kept_head {
+                            if msg.get("role").and_then(Value::as_str) == Some("system") {
+                                rebuilt.push(msg.clone());
+                            }
+                        }
+                        if let Some(user_msg) = partition.kept_head.iter().find(|msg| msg.get("role").and_then(Value::as_str) == Some("user")) {
+                            rebuilt.push(user_msg.clone());
+                        }
+                        let mut note_lines = vec!["RESUME PACKET (open loops, verbatim bookmarks, recent corrections):".to_string()];
+                        if let Some(ref run_state) = trudge_run {
+                            if !run_state.steps.is_empty() {
+                                note_lines.push("Open loops:".to_string());
+                                for s in &run_state.steps {
+                                    note_lines.push(format!("- {}: {}", s.id, s.description));
+                                }
+                            }
+                        }
+                        if !working_ledger.is_empty() {
+                            note_lines.push("WORKING NOTE CARD — ALREADY INSPECTED / COMPLETED:".to_string());
+                            for entry in &working_ledger {
+                                note_lines.push(format!("- {}", entry));
+                            }
+                            note_lines.push("DO NOT re-read already-inspected file ranges listed below unless you modified them or need a different line slice. Proceed directly to writing/editing code and running verification.".to_string());
+                        }
+                        note_lines.push("FILE CABINET INDEX (zero-loss archives):".to_string());
+                        for entry in &shelf_index {
+                            note_lines.push(format!("- {entry}"));
+                        }
+                        note_lines.push("Nothing was deleted: prior tool outputs remain retrievable via read_agent_evidence(id), and evicted transcript messages are archived verbatim in the shelf file(s) listed above.".to_string());
+                        rebuilt.push(json!({"role": "system", "content": note_lines.join("\n")}));
+                        for msg in &partition.kept_tail {
+                            rebuilt.push(msg.clone());
+                        }
+                        native_messages = rebuilt;
+                        last_shelved_action = Some(actions_taken);
+                        record_reasoning(window, event_name, &mut task, &format!("Emergency pre-flight shelf #{}: prompt estimate {} tokens + output {} exceeded context {} - 512; archived {} msgs to {}.", shelf_counter, est_prompt, budget.output_tokens, budget.context_tokens, partition.evicted.len(), file_name));
+                        // Recompute the prompt estimate after the emergency shelf.
+                        est_prompt = trudge_runner::estimate_prompt_tokens(&native_messages, Some(&ollama_tools_payload));
+                    }
+                }
+                let mut call_budget = budget.clone();
+                call_budget.output_tokens = trudge_runner::clamp_output_tokens_for_context(est_prompt, budget.output_tokens, budget.context_tokens);
+                next_action_with_opts(&client, &task.model, native_messages.clone(), &call_budget, &control, repair_schema.take(), boost_steps, |delta| {
                     if can_stream {
                         displayed.push_str(delta);
                         let _ = window.emit(event_name, IrisEvent::Delta(delta.to_string()));

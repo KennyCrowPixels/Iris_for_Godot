@@ -258,34 +258,16 @@ pub async fn stream_openai_chat(
         None
     };
 
-    let mut request_body = json!({
-        "model": model,
-        "messages": openai_messages,
-        "stream": true,
-    });
-
-    if let Some(tools) = openai_tools {
-        request_body["tools"] = serde_json::Value::Array(tools);
-    }
-    if let Some(temp) = temperature {
-        request_body["temperature"] = json!(temp);
-    }
-    // Step 4.1b: Tool-call sampling hygiene — presence_penalty is clamped to 0.0 whenever a
-    // tools payload is active (non-zero values make models abandon or mangle native tool_calls).
-    // On prose turns (no tools) the caller's default is preserved by simply not setting it here;
-    // if the caller ever passes one through, clamp it deterministically for tool turns.
-    if request_body.get("tools").is_some() {
-        if let Some(penalty) = request_body.get("presence_penalty").and_then(Value::as_f64) {
-            let _ = penalty; // user default acknowledged; overwritten below for tool turns
-        }
-        request_body["presence_penalty"] = json!(0.0);
-    }
-    if let Some(limit) = max_tokens {
-        request_body["max_tokens"] = json!(limit);
-    }
-    if let Some(effort) = reasoning_effort {
-        request_body["reasoning_effort"] = json!(effort);
-    }
+    // Step 4.2d-1: Body construction extracted so the tool-turn presence_penalty=0.0
+    // invariant is unit-testable without a live HTTP server.
+    let request_body = build_openai_request_body(
+        model,
+        openai_messages,
+        openai_tools,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+    );
 
     let mut request = client.post(&url).json(&request_body);
     if let Some(key) = config.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
@@ -674,9 +656,86 @@ fn convert_tools_to_openai(tools: &[Value]) -> Result<Vec<Value>, String> {
     Ok(openai_tools)
 }
 
+/// Step 4.2d-1: Build the exact JSON request body sent to `/chat/completions`.
+/// Extracted from `stream_openai_chat` so the tool-turn `presence_penalty: 0.0`
+/// invariant is unit-testable without a live HTTP server.
+pub fn build_openai_request_body(
+    model: &str,
+    openai_messages: Vec<Value>,
+    openai_tools: Option<Vec<Value>>,
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut request_body = json!({
+        "model": model,
+        "messages": openai_messages,
+        "stream": true,
+    });
+
+    if let Some(tools) = openai_tools {
+        request_body["tools"] = serde_json::Value::Array(tools);
+        // Step 4.2d-1: Explicit presence_penalty=0 on tool turns (mirrors the Ollama 4.2c-6 fix).
+        // Server-side presence-penalty defaults on OpenAI-compatible servers (e.g. Basalt) can
+        // strip repeated JSON keys like `path`/`query` from generated tool arguments; forcing 0.0
+        // here makes the intent explicit in the serialized payload regardless of caller defaults.
+        request_body["presence_penalty"] = json!(0.0);
+    }
+    if let Some(temp) = temperature {
+        request_body["temperature"] = json!(temp);
+    }
+    // Step 4.1b: Tool-call sampling hygiene — presence_penalty is clamped to 0.0 whenever a
+    // tools payload is active (non-zero values make models abandon or mangle native tool_calls).
+    // On prose turns (no tools) the caller's default is preserved by simply not setting it here;
+    // if the caller ever passes one through, clamp it deterministically for tool turns.
+    if request_body.get("tools").is_some() {
+        if let Some(penalty) = request_body.get("presence_penalty").and_then(Value::as_f64) {
+            let _ = penalty; // user default acknowledged; overwritten below for tool turns
+        }
+        request_body["presence_penalty"] = json!(0.0);
+    }
+    if let Some(limit) = max_tokens {
+        request_body["max_tokens"] = json!(limit);
+    }
+    if let Some(effort) = reasoning_effort {
+        request_body["reasoning_effort"] = json!(effort);
+    }
+    request_body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_presence_penalty_zero_when_tools_present() {
+        // Step 4.2d-1: tool turns must serialize presence_penalty: 0.0 explicitly.
+        let tools = vec![json!({"type": "function", "function": {"name": "project_files"}})];
+        let body = build_openai_request_body(
+            "qwen4",
+            vec![json!({"role": "user", "content": "hi"})],
+            Some(tools),
+            Some(0.2),
+            Some(1024),
+            None,
+        );
+        assert_eq!(body["presence_penalty"], json!(0.0), "tool turns must force presence_penalty=0.0");
+        assert!(body.get("tools").is_some(), "tools payload attached");
+    }
+
+    #[test]
+    fn test_presence_penalty_absent_on_prose_turns() {
+        // Prose turns (no tools) must NOT carry an explicit presence_penalty.
+        let body = build_openai_request_body(
+            "qwen4",
+            vec![json!({"role": "user", "content": "hi"})],
+            None,
+            Some(0.6),
+            None,
+            None,
+        );
+        assert!(body.get("presence_penalty").is_none(), "prose turns keep caller defaults");
+    }
 
     #[test]
     fn test_provider_kind_serialization() {

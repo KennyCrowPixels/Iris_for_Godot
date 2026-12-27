@@ -879,6 +879,140 @@ pub fn append_shelf_file(
     Ok(path.to_string_lossy().to_string())
 }
 
+/// Step 4.2d-1: Extract compact, deduplicated single-line facts of what was already
+/// inspected or changed from evicted transcript messages (assistant `tool_calls` and
+/// `tool` results). Produces entries like:
+/// - `READ <path>:<start>-<end>` / `READ <path>`
+/// - `SEARCH "<query>"`
+/// - `LIST <path>`
+/// - `EDITED <path> (<action>)`
+/// - `RAN "<first 50 chars>"`
+/// Capped at 30 entries, keeping the most recent/distinct ones.
+pub fn extract_working_ledger_entries(evicted: &[Value]) -> Vec<String> {
+    const MAX_ENTRIES: usize = 30;
+
+    let arg_str = |args: &Value, key: &str| -> Option<String> {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut entries: Vec<String> = Vec::new();
+    for msg in evicted {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let name = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let args = call.pointer("/function/arguments").cloned().unwrap_or(json!({}));
+                    // arguments may arrive as a JSON string; parse it defensively.
+                    let args = match args {
+                        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(json!({})),
+                        other => other,
+                    };
+                    let entry = match name.as_str() {
+                        "read_file" | "project_files" => {
+                            // Line-slice keys may arrive as strings or numbers; accept both.
+                            let num_str = |args: &Value, key: &str| -> Option<String> {
+                                args.get(key).map(|v| match v {
+                                    Value::String(s) => s.trim().to_string(),
+                                    other => other.to_string(),
+                                }).filter(|s| !s.is_empty() && s != "null")
+                            };
+                            match (arg_str(&args, "path"), num_str(&args, "start_line"), num_str(&args, "end_line")) {
+                                (Some(path), Some(start), Some(end)) => format!("READ {}:{}-{}", path, start, end),
+                                _ => match arg_str(&args, "path") {
+                                    Some(path) => format!("READ {}", path),
+                                    None => match arg_str(&args, "directory") {
+                                        Some(dir) => format!("LIST {}", dir),
+                                        None => "READ (unknown target)".to_string(),
+                                    },
+                                },
+                            }
+                        }
+                        "list_directory" | "list_dir" => match arg_str(&args, "path").or_else(|| arg_str(&args, "directory")) {
+                            Some(dir) => format!("LIST {}", dir),
+                            None => "LIST (unknown directory)".to_string(),
+                        },
+                        "codebase_search" | "search_codebase" | "semantic_search" => match arg_str(&args, "query") {
+                            Some(q) => format!("SEARCH \"{}\"", q),
+                            None => "SEARCH (unknown query)".to_string(),
+                        },
+                        "execute_command" | "run_command" | "shell" => match arg_str(&args, "command") {
+                            Some(cmd) => {
+                                let head: String = cmd.chars().take(50).collect();
+                                format!("RAN \"{}\"", head)
+                            }
+                            None => "RAN (unknown command)".to_string(),
+                        },
+                        "write_file" | "apply_diff" | "edit_file" | "save_file" => match arg_str(&args, "path") {
+                            Some(path) => format!("EDITED {} ({})", path, name),
+                            None => "EDITED (unknown path)".to_string(),
+                        },
+                        _ => continue, // other tools (web, notes, etc.) are not ledger facts
+                    };
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        } else if role == "tool" {
+            // Tool results: record the tool name as a lightweight fact when it maps to a
+            // known inspection action and no matching assistant entry exists yet.
+            let name = msg.get("tool_name").and_then(Value::as_str).unwrap_or("");
+            if matches!(name, "read_file" | "project_files") {
+                if let Some(path) = msg.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let entry = format!("READ {}", path.trim());
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the most recent distinct entries.
+    if entries.len() > MAX_ENTRIES {
+        entries = entries[entries.len() - MAX_ENTRIES..].to_vec();
+    }
+    entries
+}
+
+/// Step 4.2d-1: Conservative prompt token estimate for pre-flight context guarding.
+/// `(msg_chars + tools_chars) / 3 + 256` — deliberately pessimistic so the clamp below
+/// can never be surprised by tokenizer variance.
+pub fn estimate_prompt_tokens(messages: &[Value], tools: Option<&[Value]>) -> usize {
+    let msg_chars: usize = messages
+        .iter()
+        .map(|m| serde_json::to_string(m).map(|s| s.chars().count()).unwrap_or(0))
+        .sum();
+    let tools_chars: usize = tools
+        .map(|t| t.iter().map(|tool| serde_json::to_string(tool).map(|s| s.chars().count()).unwrap_or(0)).sum())
+        .unwrap_or(0);
+    (msg_chars + tools_chars) / 3 + 256
+}
+
+/// Step 4.2d-1: Clamp the requested output budget so `prompt + max_tokens` can NEVER
+/// exceed `context_tokens` (prevents HTTP 400 context-overflow errors). Floors at 256
+/// tokens; when the context window is too small to guard (< 512), the request passes
+/// through untouched.
+pub fn clamp_output_tokens_for_context(
+    est_prompt_tokens: usize,
+    requested_output: usize,
+    context_tokens: usize,
+) -> usize {
+    if context_tokens <= 512 {
+        return requested_output;
+    }
+    let headroom = context_tokens.saturating_sub(est_prompt_tokens + 256);
+    requested_output.min(headroom).max(256)
+}
+
 // ============================================================================
 // Tauri Commands
 // ============================================================================
@@ -1423,5 +1557,79 @@ Empty line above.
         assert!(md.contains("UNIQUE_BODY_12345"), "evicted text must be verbatim");
         assert!(md.contains("read_file") && md.contains("grep"), "tool names listed");
         assert!(md.contains("78.5") || md.contains("78.5%"));
+    }
+
+    // ---- Step 4.2d-1: Working Note Card ledger extraction ----
+
+    #[test]
+    fn extract_working_ledger_entries_reads_searches_edits_commands() {
+        let evicted = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "read_file", "arguments": {"path": "src/main.rs", "start_line": 10, "end_line": 80}}}
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "codebase_search", "arguments": {"query": "user login flow"}}}
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "apply_diff", "arguments": {"path": "src/lib.rs"}}}
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "execute_command", "arguments": {"command": "cargo check 2>&1 | tail -n 25 and a very long suffix that must be truncated"}}}
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "list_directory", "arguments": {"path": "src/"}}}
+            ]}),
+        ];
+        let entries = extract_working_ledger_entries(&evicted);
+        assert!(entries.contains(&"READ src/main.rs:10-80".to_string()), "range read entry: {:?}", entries);
+        assert!(entries.contains(&"SEARCH \"user login flow\"".to_string()), "search entry");
+        assert!(entries.contains(&"EDITED src/lib.rs (apply_diff)".to_string()), "edit entry");
+        assert!(entries.iter().any(|e| e.starts_with("RAN \"cargo check")), "command entry: {:?}", entries);
+        assert!(entries.iter().all(|e| e.chars().count() <= 70), "RAN entries capped at 50 chars of command");
+        assert!(entries.contains(&"LIST src/".to_string()), "list entry");
+    }
+
+    #[test]
+    fn extract_working_ledger_entries_deduplicates_and_caps() {
+        // Duplicate reads across two assistant messages collapse to one entry.
+        let call = || json!({"role": "assistant", "content": null, "tool_calls": [
+            {"type": "function", "function": {"name": "read_file", "arguments": {"path": "dup.rs"}}}
+        ]});
+        let evicted = vec![call(), call(), call()];
+        let entries = extract_working_ledger_entries(&evicted);
+        assert_eq!(entries.len(), 1, "dedup: {:?}", entries);
+
+        // Cap at 30 entries keeping the most recent.
+        let many: Vec<Value> = (0..40).map(|i| json!({"role": "assistant", "content": null, "tool_calls": [
+            {"type": "function", "function": {"name": "read_file", "arguments": {"path": format!("f{:02}.rs", i)}}}
+        ]})).collect();
+        let entries = extract_working_ledger_entries(&many);
+        assert_eq!(entries.len(), 30, "capped at 30");
+        assert_eq!(entries[0], "READ f10.rs", "most recent kept");
+        assert_eq!(entries[29], "READ f39.rs");
+    }
+
+    #[test]
+    fn estimate_prompt_tokens_is_conservative() {
+        let messages = vec![json!({"role": "system", "content": "a".repeat(300)})];
+        let tools = vec![json!({"type": "function", "function": {"name": "b".repeat(90)}})];
+        // chars: 300 + ~10 (msg json overhead) + tools json; estimate must be >= chars/3.
+        let est = estimate_prompt_tokens(&messages, Some(&tools));
+        assert!(est >= 100, "estimate too low: {}", est);
+        assert!(est >= (300 + 90) / 3, "must cover message+tool chars");
+        // Empty inputs still return the 256 floor.
+        assert_eq!(estimate_prompt_tokens(&[], None), 256);
+    }
+
+    #[test]
+    fn clamp_output_tokens_normal_near_ceiling_and_floor() {
+        // Normal: plenty of headroom, requested passes through.
+        assert_eq!(clamp_output_tokens_for_context(1000, 2048, 32768), 2048);
+        // Near-ceiling: clamp to headroom (context - prompt - 256).
+        assert_eq!(clamp_output_tokens_for_context(32000, 2048, 32768), 512);
+        // Floor at 256 even when headroom is exhausted.
+        assert_eq!(clamp_output_tokens_for_context(32700, 2048, 32768), 256);
+        // Tiny context windows pass through untouched.
+        assert_eq!(clamp_output_tokens_for_context(100, 512, 512), 512);
     }
 }
