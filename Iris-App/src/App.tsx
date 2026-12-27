@@ -3438,7 +3438,7 @@ function App() {
   const hwToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runtimePhaseTrackerRef = useRef<Record<string, string>>({});
   const [assistantName, setAssistantName] = useState("Iris");
-  const [appVersion, setAppVersion] = useState<string>(pkg.version ?? "0.3.6-alpha.0");
+  const [appVersion, setAppVersion] = useState<string>(pkg.version ?? "dev");
   useEffect(() => {
     let cancelled = false;
     getVersion()
