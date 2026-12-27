@@ -838,3 +838,38 @@ test("Companion elapsed timer formats seconds and minutes cleanly", async () => 
   assert.ok(companionSource.includes("elapsedSec?: number"), "CompanionPanelProps must include optional elapsedSec field");
   assert.ok(companionSource.includes("companion-elapsed"), "CompanionPanel must render a .companion-elapsed timer element");
 });
+
+test("autoRecoverLoopGuard defaults to false and wires into App.tsx persistence", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const popoverSource = await readFile(new URL("../src/components/AutoApprovePopover.tsx", import.meta.url), "utf8");
+
+  // Verify default value in App.tsx
+  assert.ok(
+    appSource.includes("autoRecoverLoopGuard: false"),
+    "App.tsx must define autoRecoverLoopGuard with default false"
+  );
+
+  // Verify hydration from flags
+  assert.ok(
+    appSource.includes('typeof flags?.autoRecoverLoopGuard === "boolean"'),
+    "App.tsx must hydrate autoRecoverLoopGuard from setup flags"
+  );
+
+  // Verify localStorage persistence
+  assert.ok(
+    appSource.includes("autoRecoverLoopGuard: !!parsed?.autoRecoverLoopGuard"),
+    "App.tsx must persist autoRecoverLoopGuard to localStorage"
+  );
+
+  // Verify set_setup_flags call
+  assert.ok(
+    appSource.includes("autoRecoverLoopGuard: next.autoRecoverLoopGuard"),
+    "App.tsx must include autoRecoverLoopGuard in set_setup_flags persistence"
+  );
+
+  // Verify AutoApprovePopover has the toggle
+  assert.ok(
+    popoverSource.includes("autoRecoverLoopGuard"),
+    "AutoApprovePopover must include autoRecoverLoopGuard type and default"
+  );
+});

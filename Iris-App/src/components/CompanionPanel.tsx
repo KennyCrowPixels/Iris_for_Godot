@@ -59,15 +59,7 @@ export function deriveCompanionState(args: {
   const status = args.lastStatus || (args.latestEntry ? classifyCompanionEntry(args.latestEntry.text) : "ok");
   if (status === "error") return "error";
   const text = String(args.latestEntry?.text || "").toLowerCase();
-  if (!args.isRunning) {
-    // Not actively working: keep a reading/editing hint only while a recent
-    // entry is present; otherwise idle.
-    if (!text) return "idle";
-    if (TOOL_PATTERN.test(text)) return "running_tool";
-    if (EDIT_PATTERN.test(text)) return "editing";
-    if (READ_PATTERN.test(text)) return "reading";
-    return "thinking";
-  }
+  if (!args.isRunning) return "idle";
   if (TOOL_PATTERN.test(text)) return "running_tool";
   if (EDIT_PATTERN.test(text)) return "editing";
   if (READ_PATTERN.test(text)) return "reading";

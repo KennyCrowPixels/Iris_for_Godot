@@ -341,7 +341,9 @@ pub async fn restart_ollama_server(app: tauri::AppHandle) -> Result<String, Stri
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("taskkill")
+            let mut kill_cmd = std::process::Command::new("taskkill");
+            crate::runtime_manager::apply_no_window(&mut kill_cmd);
+            let _ = kill_cmd
                 .args(["/IM", "ollama.exe", "/F"])
                 .status();
         }

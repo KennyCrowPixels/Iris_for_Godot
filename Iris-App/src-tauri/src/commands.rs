@@ -2625,7 +2625,9 @@ fn mcp_session_pids() -> &'static Mutex<HashMap<String, u32>> {
 fn kill_pid_by_os(pid: u32) {
   #[cfg(target_os = "windows")]
   {
-    let _ = Command::new("taskkill")
+    let mut cmd = Command::new("taskkill");
+    crate::runtime_manager::apply_no_window(&mut cmd);
+    let _ = cmd
       .args(["/PID", &pid.to_string(), "/F"])
       .stdin(Stdio::null())
       .stdout(Stdio::null())
@@ -3228,6 +3230,11 @@ pub struct SetupFlags {
   /// Master Autopilot toggle (permission mode "testing" when true).
   #[serde(default, rename = "autoApproveEnabled")]
   pub auto_approve_enabled: bool,
+  /// Step 4.2c-7: When a loop guard trips the breaker, auto-recover up to 3 times
+  /// per turn (reset streak, inject pivot note, continue) instead of pausing for
+  /// Resume. Backwards compatible via serde(default) — old configs stay OFF.
+  #[serde(default, rename = "autoRecoverLoopGuard")]
+  pub auto_recover_loop_guard: bool,
   /// Per-category auto-approve grants: read, write, mcp, execute, subtasks, network.
   #[serde(default, rename = "autoApproveCategories")]
   pub auto_approve_categories: std::collections::HashMap<String, bool>,
@@ -3295,6 +3302,7 @@ impl Default for SetupFlags {
       always_allow_low_risk: true,
       allow_iteration_without_prompt: false,
       auto_approve_enabled: false,
+      auto_recover_loop_guard: false,
       auto_approve_categories: default_auto_approve_categories(),
       testing_confidence_threshold: 90.0,
       agent_proficiencies_json: String::new(),
@@ -3363,6 +3371,8 @@ pub struct SetupFlagsArgs {
   pub allow_iteration_without_prompt: Option<bool>,
   #[serde(default, alias = "autoApproveEnabled")]
   pub auto_approve_enabled: Option<bool>,
+  #[serde(default, alias = "autoRecoverLoopGuard")]
+  pub auto_recover_loop_guard: Option<bool>,
   #[serde(default, alias = "autoApproveCategories")]
   pub auto_approve_categories: Option<std::collections::HashMap<String, bool>>,
   #[serde(default, alias = "testingConfidenceThreshold")]
@@ -4786,7 +4796,9 @@ pub fn save_user_persona_prompt(app: tauri::AppHandle, content: String) -> Resul
 }
 
 fn resolve_git_executable() -> Option<PathBuf> {
-  if let Ok(out) = Command::new("git").arg("--version").output() {
+  let mut probe = Command::new("git");
+  crate::runtime_manager::apply_no_window(&mut probe);
+  if let Ok(out) = probe.arg("--version").output() {
     if out.status.success() {
       return Some(PathBuf::from("git"));
     }
@@ -6418,7 +6430,9 @@ pub fn clone_repo_into_folder(repo_url: String, destination_root: String) -> Res
     return Err(format!("Target folder already exists: {}", target.display()));
   }
 
-  let output = Command::new(&git_exec)
+  let mut clone_cmd = Command::new(&git_exec);
+  crate::runtime_manager::apply_no_window(&mut clone_cmd);
+  let output = clone_cmd
     .arg("clone")
     .arg("--depth")
     .arg("1")
@@ -6455,7 +6469,9 @@ pub fn update_repo_from_remote(repo_path: String) -> Result<String, String> {
     return Err("Selected folder is not a git repository (.git missing)".to_string());
   }
 
-  let fetch = Command::new(&git_exec)
+  let mut fetch_cmd = Command::new(&git_exec);
+  crate::runtime_manager::apply_no_window(&mut fetch_cmd);
+  let fetch = fetch_cmd
     .arg("-C")
     .arg(&root)
     .arg("fetch")
@@ -6472,7 +6488,9 @@ pub fn update_repo_from_remote(repo_path: String) -> Result<String, String> {
     });
   }
 
-  let pull = Command::new(&git_exec)
+  let mut pull_cmd = Command::new(&git_exec);
+  crate::runtime_manager::apply_no_window(&mut pull_cmd);
+  let pull = pull_cmd
     .arg("-C")
     .arg(&root)
     .arg("pull")
@@ -6506,7 +6524,9 @@ pub fn install_repo_dependencies() -> Result<String, String> {
 
   if cfg!(target_os = "windows") {
     // Prefer winget for standard Windows installs.
-    if let Ok(out) = Command::new("winget")
+    let mut winget_cmd = Command::new("winget");
+    crate::runtime_manager::apply_no_window(&mut winget_cmd);
+    if let Ok(out) = winget_cmd
       .arg("install")
       .arg("--id")
       .arg("Git.Git")
@@ -6521,7 +6541,9 @@ pub fn install_repo_dependencies() -> Result<String, String> {
     }
 
     // Fallback for users with Chocolatey.
-    if let Ok(out) = Command::new("choco")
+    let mut choco_cmd = Command::new("choco");
+    crate::runtime_manager::apply_no_window(&mut choco_cmd);
+    if let Ok(out) = choco_cmd
       .arg("install")
       .arg("git")
       .arg("-y")
@@ -11128,7 +11150,9 @@ async fn pull_and_create_one(
         let mf_path = modelfile_path(Some(app), modelfile_file)?;
         let tmp_mf = make_temp_modelfile_with_from(&mf_path, &resolved_base)?;
         tauri::async_runtime::spawn_blocking(move || {
-            let out = Command::new(resolve_ollama_executable())
+            let mut ollama_cmd = Command::new(resolve_ollama_executable());
+            crate::runtime_manager::apply_no_window(&mut ollama_cmd);
+            let out = ollama_cmd
               .arg("create")
               .arg(&name)
               .arg("-f")
@@ -11364,7 +11388,9 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
   }
   if !cfg!(target_os = "windows") {return Err("Window inspection is not implemented for this platform".into());}
   let script = "Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object Id,ProcessName,MainWindowTitle | ConvertTo-Json -Compress";
-  let output = Command::new("powershell")
+  let mut ps_cmd = Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut ps_cmd);
+  let output = ps_cmd
     .args(["-NoProfile", "-NonInteractive", "-Command", script])
     .output()
     .map_err(|e| format!("PowerShell failed: {}", e))?;
@@ -11430,7 +11456,9 @@ try {
   Write-Error $_.Exception.Message
   exit 1
 }"#;
-  let output = Command::new("powershell")
+  let mut shot_cmd = Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut shot_cmd);
+  let output = shot_cmd
     .args(["-NoProfile", "-NonInteractive", "-Command", script])
     .output()
     .map_err(|e| format!("Screenshot failed: {}", e))?;
@@ -11495,7 +11523,9 @@ try {{
   Write-Error $_.Exception.Message
   exit 1
 }}"#);
-  let output = Command::new("powershell")
+  let mut wshot_cmd = Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut wshot_cmd);
+  let output = wshot_cmd
     .args(["-NoProfile", "-NonInteractive", "-Command", &script])
     .output()
     .map_err(|e| format!("Window screenshot failed: {}", e))?;
@@ -11555,7 +11585,9 @@ pub fn launch_desktop_item(target: String, args: Option<Vec<String>>) -> Result<
     )
   };
 
-  let output = Command::new("powershell")
+  let mut launch_cmd = Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut launch_cmd);
+  let output = launch_cmd
     .args(["-NoProfile", "-NonInteractive", "-Command", &script])
     .output()
     .map_err(|e| format!("Failed to launch desktop item: {}", e))?;
@@ -11589,7 +11621,9 @@ pub fn check_gpu_available() -> Result<GpuInfo, String> {
     return Ok(GpuInfo {available:true,name:Some("Apple Silicon Metal".into())});
   }
   // Try nvidia-smi first
-  let nvidia = std::process::Command::new("nvidia-smi")
+  let mut nvidia_cmd = std::process::Command::new("nvidia-smi");
+  crate::runtime_manager::apply_no_window(&mut nvidia_cmd);
+  let nvidia = nvidia_cmd
     .args(["--query-gpu=name", "--format=csv,noheader"])
     .output();
   if let Ok(out) = nvidia {
@@ -11601,7 +11635,9 @@ pub fn check_gpu_available() -> Result<GpuInfo, String> {
     }
   }
   // Fallback: PowerShell WMI check for non-virtual GPU
-  let ps = std::process::Command::new("powershell")
+  let mut wmi_cmd = std::process::Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut wmi_cmd);
+  let ps = wmi_cmd
     .args(["-Command", "Get-WmiObject Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Virtual|Remote|Microsoft' } | Select-Object -First 1 -ExpandProperty Name"])
     .output();
   if let Ok(out) = ps {
@@ -11651,7 +11687,9 @@ if (-not [Win32Focus]::SetForegroundWindow($picked.MainWindowHandle)) {{
 Write-Output ($picked.ProcessName + ' :: ' + $picked.MainWindowTitle)
 "#, query = ps_single_quote(trimmed));
 
-  let output = Command::new("powershell")
+  let mut focus_cmd = Command::new("powershell");
+  crate::runtime_manager::apply_no_window(&mut focus_cmd);
+  let output = focus_cmd
     .args(["-NoProfile", "-NonInteractive", "-Command", &script])
     .output()
     .map_err(|e| format!("Failed to focus window: {}", e))?;
@@ -11972,6 +12010,7 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
     // permission mode "testing"; turning it OFF falls back to "balanced".
     flags.permission_mode=if value {"testing".to_string()} else {"balanced".to_string()};
   }
+  if let Some(value)=args.auto_recover_loop_guard {flags.auto_recover_loop_guard=value;}
   if let Some(categories)=args.auto_approve_categories {
     for key in ["read","write","mcp","execute","subtasks","network"] {
       if let Some(value)=categories.get(key) {flags.auto_approve_categories.insert(key.to_string(),*value);}

@@ -256,7 +256,9 @@ fn total_ram_gb() -> f64 {
 }
 
 fn probe_nvidia() -> (String, f64) {
-    let out = std::process::Command::new("nvidia-smi")
+    let mut probe = std::process::Command::new("nvidia-smi");
+    crate::runtime_manager::apply_no_window(&mut probe);
+    let out = probe
         .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
         .output();
     match out {
@@ -310,7 +312,11 @@ pub fn probe_installed_runtimes_in(app_data_dir: Option<&std::path::Path>) -> Ve
 
 fn runtime_binary_present(name: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let mut probe = std::process::Command::new("where");
+    let mut probe = {
+        let mut cmd = std::process::Command::new("where");
+        crate::runtime_manager::apply_no_window(&mut cmd);
+        cmd
+    };
     #[cfg(not(target_os = "windows"))]
     let mut probe = std::process::Command::new("which");
     #[cfg(not(target_os = "windows"))]

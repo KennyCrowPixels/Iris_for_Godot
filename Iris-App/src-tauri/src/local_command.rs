@@ -247,6 +247,8 @@ pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResul
     // with UTF-8 output encoding, and set [Console]::OutputEncoding for cargo/git.
     let mut process = if cfg!(target_os = "windows") {
         let mut child = Command::new("powershell.exe");
+        // Step 4.2c-7: never flash a console window for the scoped shell.
+        crate::runtime_manager::apply_no_window(&mut child);
         // Step 4.2b: Wrap command to ensure UTF-8 output and accurate exit codes.
         let wrapped = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {} ; exit $LASTEXITCODE",
@@ -257,10 +259,14 @@ pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResul
     } else {
         let shell = if Path::new("/bin/zsh").exists() { "/bin/zsh" } else { "/bin/sh" };
         let mut child = Command::new(shell);
+        crate::runtime_manager::apply_no_window(&mut child);
         child.args(["-lc", command]);
         child
     };
-    process.current_dir(cwd);
+    // Step 4.2c-7: Windows canonicalize() yields verbatim `\\?\D:\...` paths that
+    // confuse PowerShell 5.1 and look ugly in the reported cwd; strip the prefix.
+    let run_dir = strip_windows_verbatim_prefix(cwd);
+    process.current_dir(&run_dir);
     process.envs(&env);
     process.stdout(Stdio::piped());
     process.stderr(Stdio::piped());
@@ -273,7 +279,7 @@ pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResul
             return CommandResult {
                 ok: false,
                 exit_code: None,
-                cwd: cwd.to_string_lossy().to_string(),
+                cwd: run_dir.to_string_lossy().to_string(),
                 timed_out: false,
                 truncated: false,
                 stdout: String::new(),
@@ -306,15 +312,54 @@ pub fn run_command(command: &str, cwd: &Path, timeout_secs: u64) -> CommandResul
         Err(err) => (String::new(), format!("Command execution failed: {err}"), None),
     };
     let (stdout, head_trunc) = cap_output(&stdout_raw);
-    let (stderr, tail_trunc) = cap_output(&stderr_raw);
+    let (mut stderr, tail_trunc) = cap_output(&stderr_raw);
+    // Step 4.2c-7: PowerShell 5.1 rejects `&&` / bare `&` chaining with opaque
+    // parser errors; append a one-line hint so the model self-corrects on retry.
+    if cfg!(target_os = "windows") && (stderr.contains("'&&' is not a valid statement separator")
+        || (stderr.contains("InvalidEndOfLine") && stderr.contains("&&"))
+        || stderr.contains("AmpersandNotAllowed"))
+    {
+        stderr.push_str("\nHINT: Windows PowerShell 5.1 does not support '&&' or bare '&'. Chain commands with ';' (or 'if ($?) { ... }'), and use PowerShell cmdlets (Select-String, Get-Content) instead of grep/sed.");
+    }
     CommandResult {
         ok: exit_code == Some(0) && !timed_out,
         exit_code,
-        cwd: cwd.to_string_lossy().to_string(),
+        cwd: run_dir.to_string_lossy().to_string(),
         timed_out,
         truncated: head_trunc || tail_trunc,
         stdout,
         stderr,
+    }
+}
+
+/// Step 4.2c-7: Convert Windows verbatim `\\?\D:\...` paths (produced by
+/// `fs::canonicalize`) back to plain `D:\...` so PowerShell and the reported cwd
+/// stay clean. `\\?\UNC\server\share` is preserved as-is, and non-Windows or
+/// non-verbatim paths are returned unchanged.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\?\UNC\") {
+            // UNC verbatim paths are already valid; keep them untouched.
+            return path.to_path_buf();
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            // Drive-verbatim `\\?\D:\...` -> plain `D:\...`.
+            let mut chars = rest.chars();
+            let first = chars.next().unwrap_or('\\');
+            let second = chars.next().unwrap_or('\\');
+            if second == ':' {
+                let drive = format!("{first}:\\");
+                let tail: String = chars.collect();
+                return PathBuf::from(format!("{drive}{tail}"));
+            }
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_path_buf()
     }
 }
 
@@ -386,6 +431,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_strips_drive_paths_and_leaves_regular_paths() {
+        // Step 4.2c-7: `\\?\D:\Iris_for_Godot` -> `D:\Iris_for_Godot` on Windows;
+        // regular paths and UNC verbatim paths are left intact everywhere.
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                strip_windows_verbatim_prefix(Path::new(r"\\?\D:\Iris_for_Godot")),
+                PathBuf::from(r"D:\Iris_for_Godot")
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\proj")),
+                PathBuf::from(r"\\?\UNC\server\share\proj")
+            );
+        }
+        // Regular paths are never modified on any platform.
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/Users/dev/Iris_for_Godot")),
+            PathBuf::from("/Users/dev/Iris_for_Godot")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("D:\\Iris_for_Godot")),
+            PathBuf::from("D:\\Iris_for_Godot")
+        );
     }
 
     #[test]

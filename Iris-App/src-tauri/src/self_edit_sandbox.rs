@@ -87,7 +87,9 @@ pub fn sanitize_sandbox_task_id(raw: &str) -> Result<String, String> {
 
 /// Run a git command with explicit args (never shell-interpolated) inside `cwd`.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::runtime_manager::apply_no_window(&mut cmd);
+    cmd
         .args(args)
         .current_dir(cwd)
         .output()
@@ -246,7 +248,9 @@ fn run_checks_with_cwd(
 
     let mut run_one = |name: &'static str, cwd: &Path, prog: &'static str, args: &[&str]| {
         let cmd_display = format!("{} {}", prog, args.join(" "));
-        let out = Command::new(prog)
+        let mut cmd = Command::new(prog);
+        crate::runtime_manager::apply_no_window(&mut cmd);
+        let out = cmd
             .args(args)
             .current_dir(cwd)
             .env("PATH", &path)
@@ -311,7 +315,9 @@ pub fn run_worktree_gates(
 
     for (check_name, program, args) in checks {
         let cmd_display = format!("{} {}", program, args.join(" "));
-        let out = Command::new(*program)
+        let mut cmd = Command::new(*program);
+        crate::runtime_manager::apply_no_window(&mut cmd);
+        let out = cmd
             .args(args.iter().copied())
             .current_dir(worktree_path)
             .env("PATH", &path)

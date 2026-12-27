@@ -9,6 +9,8 @@ export type AutoApproveState = {
   enabled: boolean;
   /** Per-category auto-approve toggles. */
   categories: Record<AutoApproveCategory, boolean>;
+  /** Step 4.2c-7: automatically recover from loop guards up to 3 times per turn. */
+  autoRecoverLoopGuard?: boolean;
 };
 
 export const AUTO_APPROVE_CATEGORIES: { key: AutoApproveCategory; label: string }[] = [
@@ -23,6 +25,7 @@ export const AUTO_APPROVE_CATEGORIES: { key: AutoApproveCategory; label: string 
 export const DEFAULT_AUTO_APPROVE_STATE: AutoApproveState = {
   enabled: false,
   categories: { read: true, write: false, mcp: false, execute: false, subtasks: false, network: false },
+  autoRecoverLoopGuard: false,
 };
 
 /** Number of individually granted categories (used for the "Auto-approve (N)" pill label). */
@@ -155,6 +158,16 @@ export function AutoApprovePopover({ state, onChange, onOpenSettings }: AutoAppr
                 }}
               />
               Enabled (Autopilot)
+            </label>
+            <label className="auto-approve-recover" title="Auto-recover from loop guards (max 3 pivots/turn): OFF pauses for Resume; ON resets the stuck streak, injects a pivot note, and continues autonomously up to 3 times per turn.">
+              <input
+                type="checkbox"
+                checked={!!state.autoRecoverLoopGuard}
+                onChange={(event) => {
+                  onChange({ ...state, autoRecoverLoopGuard: event.target.checked });
+                }}
+              />
+              Auto-recover loop guards
             </label>
           </div>
         </div>

@@ -569,6 +569,26 @@ impl AgentLoopGuard {
         GuardVerdict::Allow
     }
 
+    /// Step 4.2c-7: Decide whether a Loop-guard TripBreaker may be auto-recovered.
+    /// When `auto_recover` is enabled, at most `max` (3) recoveries are allowed per
+    /// turn; each call with `allowed == true` consumes one recovery. Returns false
+    /// when the toggle is off or the cap is exhausted (the caller then pauses for
+    /// Resume as before).
+    pub fn allow_loop_auto_recovery(auto_recover: bool, recoveries_used: usize, max: usize) -> bool {
+        auto_recover && recoveries_used < max
+    }
+
+    /// Step 4.2c-7: Clear the stuck streak/cycle state after an auto-recovery pivot so
+    /// the model gets a fresh guard slate WITHOUT dropping stored evidence. The
+    /// zero-progress ladder keeps its banned patterns and cumulative counters, which
+    /// persist for the turn by design.
+    pub fn reset_for_auto_recovery(&mut self) {
+        self.consecutive = ConsecutiveState::default();
+        self.cycle = CycleState::default();
+        self.stagnation = StagnationState::default();
+        self.zero_progress.reset_streak();
+    }
+
     /// Reset all stagnation counters (consecutive failure streaks) without erasing cycle history.
     /// Call this after a distinct successful mutating edit on a new signature.
     pub fn reset_stagnation(&mut self) {

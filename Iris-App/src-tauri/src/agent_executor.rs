@@ -616,6 +616,10 @@ fn network_action_schema(tools: &[Value]) -> Value {
 /// property names and advertised tool lists the model needs to correct itself in one step.
 const MCP_EVIDENCE_PRESERVE_CHARS: usize = 3200;
 
+/// Step 4.2c-7: Maximum loop-guard auto-recoveries per turn when the user enables
+/// "Auto-recover from loop guards". After this many pivots the run pauses normally.
+const MAX_LOOP_AUTO_RECOVERIES: usize = 3;
+
 /// True when a tool result/error must be preserved inline up to MCP_EVIDENCE_PRESERVE_CHARS
 /// instead of the tight per-tool feedback limit.
 fn is_mcp_schema_evidence(tool: &str, value: &Value) -> bool {
@@ -626,6 +630,42 @@ fn is_mcp_schema_evidence(tool: &str, value: &Value) -> bool {
 }
 
 fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
+    // Step 4.2c-7: run_command results reach the model as raw, unescaped text with
+    // exitCode/stdout/stderr intact. Oversized output keeps the head + tail so
+    // compiler errors and test summaries survive — never the generic
+    // "[truncated; read the stored evidence for more]" middle marker.
+    if tool == "run_command" {
+        let ceiling = limit.max(8_000);
+        let exit_code = value.get("exitCode").and_then(Value::as_i64);
+        let stdout = value.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr = value.get("stderr").and_then(Value::as_str).unwrap_or("");
+        let mut text = match exit_code {
+            Some(code) => format!("exitCode: {code}\n"),
+            None => "exitCode: null (command did not complete)\n".to_string(),
+        };
+        if !stdout.is_empty() {
+            text.push_str("stdout:\n");
+            text.push_str(stdout);
+            if !stdout.ends_with('\n') { text.push('\n'); }
+        }
+        if !stderr.is_empty() {
+            text.push_str("stderr:\n");
+            text.push_str(stderr);
+            if !stderr.ends_with('\n') { text.push('\n'); }
+        }
+        if exit_code != Some(0) && stdout.trim().is_empty() && stderr.trim().is_empty() {
+            text.push_str("(no output; tools like Select-String/findstr return exit code 1 when 0 matches are found)");
+        }
+        let total = text.chars().count();
+        if total > ceiling {
+            let head_chars = 2_000.min(ceiling / 4);
+            let tail_chars = ceiling.saturating_sub(head_chars + 60);
+            let head: String = text.chars().take(head_chars).collect();
+            let tail: String = text.chars().rev().take(tail_chars).collect::<Vec<_>>().into_iter().rev().collect();
+            text = format!("{head}\n[...middle output trimmed; narrow the command if needed...]\n{tail}");
+        }
+        return text;
+    }
     if let Some(hits) = value.get("hits").and_then(Value::as_array) {
         let mut text = format!("Search snippets, not verified page contents. Provider: {}. Retrieved: {}. Query: {}\n", value["provider"].as_str().unwrap_or("web"), value["retrievedAt"], value["query"].as_str().unwrap_or(""));
         let count = hits.len().min(4);
@@ -2508,6 +2548,11 @@ pub(super) async fn run(
     };
     
     let mut loop_guard = AgentLoopGuard::new();
+    // Step 4.2c-7: Loop-guard auto-recovery — when the user enabled the toggle, a
+    // tripped breaker resets the stuck streak and injects a pivot note instead of
+    // pausing for Resume, up to MAX_LOOP_AUTO_RECOVERIES (3) times per turn.
+    let auto_recover_loop_guard = setup_flags.auto_recover_loop_guard;
+    let mut loop_auto_recoveries: usize = 0;
     // Step 4.1b: Exit-on-Green state — set once all trudge exit gates pass with no new
     // mutation; allows at most ONE brief read-only confirmation before the deterministic
     // completion directive is injected. `strategy_reset_pending` forces a 2-hypothesis pivot
@@ -3033,6 +3078,14 @@ pub(super) async fn run(
                             continue;
                         }
                         GuardVerdict::TripBreaker(reason) => {
+                            if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                loop_auto_recoveries += 1;
+                                loop_guard.reset_for_auto_recovery();
+                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
+                                feedback = reason;
+                                continue;
+                            }
                             task.status = TaskStatus::Blocked;
                             task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
@@ -3139,6 +3192,14 @@ pub(super) async fn run(
                                 continue;
                             }
                             if let Some(GuardVerdict::TripBreaker(reason)) = guard_verdict {
+                                if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                    loop_auto_recoveries += 1;
+                                    loop_guard.reset_for_auto_recovery();
+                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                    native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
+                                    feedback = reason;
+                                    continue;
+                                }
                                 task.status = TaskStatus::Blocked;
                                 task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
@@ -3214,6 +3275,14 @@ pub(super) async fn run(
                                     continue;
                                 }
                                 if let Some(GuardVerdict::TripBreaker(reason)) = verdict {
+                                    if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                        loop_auto_recoveries += 1;
+                                        loop_guard.reset_for_auto_recovery();
+                                        record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
+                                        feedback = reason;
+                                        continue;
+                                    }
                                     task.status = TaskStatus::Blocked;
                                     task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
                                     native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}")));
@@ -3575,6 +3644,13 @@ pub(super) async fn run(
                             continue;
                         }
                         GuardVerdict::TripBreaker(reason) => {
+                            if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                loop_auto_recoveries += 1;
+                                loop_guard.reset_for_auto_recovery();
+                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
+                                continue;
+                            }
                             task.status = TaskStatus::Blocked;
                             task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
                             
@@ -3687,6 +3763,13 @@ pub(super) async fn run(
                                                 continue;
                                             }
                                             GuardVerdict::TripBreaker(reason) => {
+                                                if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
+                                                    loop_auto_recoveries += 1;
+                                                    loop_guard.reset_for_auto_recovery();
+                                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                                    feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
+                                                    continue;
+                                                }
                                                 task.status = TaskStatus::Blocked;
                                                 task.last_message = format!("Loop guard tripped: {reason}. Progress is saved; resume to continue.");
                                                 

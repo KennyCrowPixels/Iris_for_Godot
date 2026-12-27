@@ -604,6 +604,8 @@ type PermissionSettings = {
   autoApproveCategories: AutoApproveState["categories"];
   /** Step 1.3: auto-approve prefixes for the scoped local terminal tool (run_command). */
   terminalAutoApprovePrefixes: string[];
+  /** Step 4.2c-7: automatically recover from loop guards up to 3 times per turn. */
+  autoRecoverLoopGuard: boolean;
 };
 
 type InlinePermissionRequest = {
@@ -914,6 +916,7 @@ const DEFAULT_PERMISSION_SETTINGS: PermissionSettings = {
   autoApproveEnabled: false,
   autoApproveCategories: { ...DEFAULT_AUTO_APPROVE_STATE.categories },
   terminalAutoApprovePrefixes: [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
+  autoRecoverLoopGuard: false,
 };
 
 const DEFAULT_AGENT_PROFICIENCIES: AgentProficiency[] = [
@@ -3629,6 +3632,7 @@ function App() {
           autoApproveEnabled: next.autoApproveEnabled,
           autoApproveCategories: next.autoApproveCategories,
           terminalAutoApprovePrefixes: next.terminalAutoApprovePrefixes,
+          autoRecoverLoopGuard: next.autoRecoverLoopGuard,
         },
       });
     } catch (e) {
@@ -5135,6 +5139,9 @@ function App() {
               .filter((item: string) => item.length > 0);
             setPermissionSettings((prev) => ({ ...prev, terminalAutoApprovePrefixes: prefixes.length ? prefixes : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES] }));
           }
+          if (typeof flags?.autoRecoverLoopGuard === "boolean") {
+            setPermissionSettings((prev) => ({ ...prev, autoRecoverLoopGuard: !!flags.autoRecoverLoopGuard }));
+          }
           if (typeof flags?.agentProficienciesJson === "string" && flags.agentProficienciesJson.trim()) {
             try {
               const parsed = JSON.parse(flags.agentProficienciesJson);
@@ -5584,6 +5591,7 @@ function App() {
           terminalAutoApprovePrefixes: Array.isArray(parsed?.terminalAutoApprovePrefixes) && parsed.terminalAutoApprovePrefixes.length
             ? parsed.terminalAutoApprovePrefixes.map((item: any) => String(item ?? "").trim()).filter((item: string) => item.length > 0)
             : [...DEFAULT_TERMINAL_AUTO_APPROVE_PREFIXES],
+          autoRecoverLoopGuard: !!parsed?.autoRecoverLoopGuard,
         };
         setPermissionSettings(next);
       }

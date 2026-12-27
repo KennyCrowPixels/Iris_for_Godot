@@ -5,16 +5,25 @@ use sysinfo::System;
 use serde::{Serialize, Deserialize};
 use tauri::{Emitter, Manager};
 
+/// Step 4.2c-7: Apply CREATE_NO_WINDOW (0x08000000) to a Command on Windows so
+/// background CLI/probe/shell spawns never flash a console window. Deliberately
+/// does NOT touch stdio, so piped stdin/stdout keep working; call this on every
+/// Windows-reachable background `Command` before spawning. No-op elsewhere.
+pub(crate) fn apply_no_window(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
 /// Create a background command that runs without blocking the UI.
 /// On Windows, this hides the console window.
 pub(super) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
   let mut command = Command::new(program);
   command.stdin(Stdio::null());
-  #[cfg(target_os = "windows")]
-  {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-  }
+  apply_no_window(&mut command);
   command
 }
 
@@ -1214,7 +1223,9 @@ pub fn get_hardware_recommendations(_app: tauri::AppHandle) -> Result<serde_json
   // Detect NVIDIA GPU (simplified - would use nvidia-smi or similar)
   let has_nvidia_rtx = cfg!(target_os = "windows") && {
     // On Windows, check if nvidia-smi exists and reports an RTX card
-    std::process::Command::new("nvidia-smi")
+    let mut probe = std::process::Command::new("nvidia-smi");
+    apply_no_window(&mut probe);
+    probe
       .arg("--query-gpu=name")
       .arg("--format=csv,noheader,nounits")
       .output()

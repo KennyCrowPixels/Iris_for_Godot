@@ -174,7 +174,7 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     // Step 1.3: run_command is advertised when repos_enabled AND the active project has a
     // manipulation_root_path or a linked enabled repository (gated further in available_tools).
     if flags.repos_enabled {
-        tools.push(schema("run_command", "Run a shell command inside the active project folder (or worktree sandbox). Scoped: cwd must be inside the project root. Safe read/verify prefixes (cargo check/test, git status/diff/log, ls, pwd, which, npm run check, node --test) auto-run; destructive commands are always rejected.", serde_json::json!({
+        tools.push(schema("run_command", "Run a shell command inside the active project folder (or worktree sandbox). Scoped: cwd must be inside the project root. Safe read/verify prefixes (cargo check/test, git status/diff/log, ls, pwd, which, npm run check, node --test) auto-run; destructive commands are always rejected. On Windows the shell is PowerShell 5.1: chain commands with ';' (never '&&' or bare '&') and use cmdlets (Select-String, Get-Content) instead of grep/sed.", serde_json::json!({
             "command":{"type":"string"},
             "cwd":{"type":"string"},
             "timeout_secs":{"type":"integer","minimum":1,"maximum":300}
@@ -717,8 +717,16 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     match action {
         "list" | "search" => {
             let extension = args.get("extension").and_then(Value::as_str).unwrap_or("").trim_start_matches('.');
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            if action=="search" && query.is_empty() { return Err("search requires a nonempty literal query".into()); }
+            // Step 4.2c-7: accept `pattern` as an alias for `query`; blank queries get
+            // explicit guidance instead of an opaque error.
+            let raw_query = args.get("query")
+                .or_else(|| args.get("pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if action == "search" && raw_query.trim().is_empty() {
+                return Err("search requires a nonempty literal 'query' string (e.g. {\"action\":\"search\",\"query\":\"ProjectDef\"}). Use action=\"list\" to browse files without a query.".into());
+            }
+            let query = raw_query.to_lowercase();
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let mut matches: Vec<Value> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
@@ -757,8 +765,15 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
                 "nextOffset":if offset.saturating_add(80)<total {Some(offset+80)} else {None}}))
         }
         "read" => {
-            if fs::metadata(&path).map_err(|err| err.to_string())?.len()>4_000_000 { return Err("File exceeds 4 MB text-read limit".into()); }
-            let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+            // Step 4.2c-7: directories fail opaquely on Windows ("Access is denied
+            // (os error 5)"); name the fix instead. Wrap every fs error with the
+            // attempted action + relative path so failures are never opaque.
+            if path.is_dir() {
+                return Err(format!("Path '{relative}' is a directory; use action=\"list\" instead of action=\"read\"."));
+            }
+            let meta = fs::metadata(&path).map_err(|err| format!("read '{relative}': metadata failed: {err}"))?;
+            if meta.len()>4_000_000 { return Err("File exceeds 4 MB text-read limit".into()); }
+            let text = fs::read_to_string(&path).map_err(|err| format!("read '{relative}': {err}"))?;
             let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
             let end = args.get("end_line").and_then(Value::as_u64).unwrap_or((start+159) as u64) as usize;
             if end < start { return Err("end_line must be >= start_line".into()); }
@@ -784,11 +799,14 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
         }
         "replace" => {
-            let original = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+            let original = fs::read_to_string(&path).map_err(|err| format!("replace '{relative}': {err}"))?;
             let old = string_arg(args,"old_text")?;
             let replacement = args.get("new_text").and_then(Value::as_str).ok_or("new_text is required")?;
-            if original.matches(old).count()!=1 { return Err("old_text must occur exactly once; read the file and use exact surrounding context".into()); }
-            atomic_write_text(&path,&original.replacen(old,replacement,1))?;
+            // Step 4.2c-7: CRLF-tolerant exact replacement — LF-authored old_text
+            // matches CRLF files and the original line endings are preserved.
+            let updated = replace_preserving_line_endings(&original, old, replacement)
+                .map_err(|err| format!("replace '{relative}': {err}"))?;
+            atomic_write_text(&path,&updated)?;
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
         }
         "apply_diff" => {
@@ -1929,7 +1947,43 @@ mod tests {
 /// Apply one or more SEARCH/REPLACE hunks to a file's content.
 /// Validates ALL hunks match uniquely before writing atomically (all-or-nothing).
 /// Returns the modified content or a crisp diagnostic on failure.
+/// Step 4.2c-7: CRLF-tolerant exact replacement. Tries the exact match first; if
+/// `old_text` has 0 matches but the file uses `\r\n` while the snippet uses `\n`
+/// (or vice versa), normalizes to `\n`, requires exactly one match, replaces, and
+/// restores the original line endings. Errors on missing or ambiguous matches.
+pub fn replace_preserving_line_endings(original: &str, old_text: &str, new_text: &str) -> Result<String, String> {
+    let exact = original.matches(old_text).count();
+    if exact == 1 {
+        return Ok(original.replacen(old_text, new_text, 1));
+    }
+    if exact > 1 {
+        return Err("old_text must occur exactly once; read the file and use exact surrounding context".into());
+    }
+    // Zero exact matches: retry with line-ending normalization when endings differ.
+    let uses_crlf = original.contains("\r\n");
+    let normalized = if uses_crlf { original.replace("\r\n", "\n") } else { original.to_string() };
+    let normalized_old = old_text.replace("\r\n", "\n");
+    let count = normalized.matches(&normalized_old).count();
+    if count != 1 {
+        return Err("old_text must occur exactly once; read the file and use exact surrounding context".into());
+    }
+    let replaced = normalized.replacen(&normalized_old, new_text, 1);
+    if uses_crlf {
+        Ok(replaced.replace('\n', "\r\n"))
+    } else {
+        Ok(replaced)
+    }
+}
+
 fn apply_multi_hunk_diff(original: &str, diff: &str) -> Result<String, String> {
+    // Step 4.2c-7: CRLF-tolerant editing — normalize to LF for hunk matching and
+    // restore the original line endings on success so Windows files keep CRLF.
+    let uses_crlf = original.contains("\r\n");
+    let original = if uses_crlf {
+        std::borrow::Cow::Owned(original.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(original)
+    };
     let mut modified = original.to_string();
     let mut hunks_applied = 0;
 
@@ -2001,6 +2055,9 @@ fn apply_multi_hunk_diff(original: &str, diff: &str) -> Result<String, String> {
         return Err("No valid SEARCH/REPLACE hunks found in diff".into());
     }
 
+    if uses_crlf {
+        modified = modified.replace('\n', "\r\n");
+    }
     Ok(modified)
 }#[cfg(test)]
 mod dice_and_diff_tests {
@@ -2044,6 +2101,54 @@ mod dice_and_diff_tests {
         assert!(result.is_err());
         // Original should be unchanged (all-or-nothing).
         assert!(result.unwrap_err().contains("Hunk 2"));
+    }
+
+    #[test]
+    fn replace_preserving_line_endings_matches_lf_against_crlf_and_restores_crlf() {
+        // Step 4.2c-7: an LF-authored snippet matches a CRLF file and the result
+        // keeps the original CRLF endings.
+        let crlf_file = "line1\r\nold_text\r\nline3\r\n";
+        let updated = replace_preserving_line_endings(crlf_file, "old_text", "new_text").unwrap();
+        assert_eq!(updated, "line1\r\nnew_text\r\nline3\r\n");
+        // LF files stay LF.
+        let lf_file = "line1\nold_text\nline3\n";
+        let updated_lf = replace_preserving_line_endings(lf_file, "old_text", "new_text").unwrap();
+        assert_eq!(updated_lf, "line1\nnew_text\nline3\n");
+        // Missing match is rejected.
+        assert!(replace_preserving_line_endings(crlf_file, "absent", "x").is_err());
+        // Ambiguous (2x) match is rejected on both exact and normalized paths.
+        let dup = "old_text\r\nmid\r\nold_text\r\n";
+        assert!(replace_preserving_line_endings(dup, "old_text", "x").is_err());
+    }
+
+    #[test]
+    fn apply_diff_is_crlf_tolerant_and_preserves_crlf() {
+        // Step 4.2c-7: an LF-authored SEARCH block matches a CRLF file and the
+        // modified output is written back with CRLF endings.
+        let original = "line1\r\nline2\r\nline3\r\n";
+        let diff = "<<<<<<< SEARCH\nline2\n=======\nline2 modified\n>>>>>>> REPLACE";
+        let modified = apply_multi_hunk_diff(original, diff).unwrap();
+        assert_eq!(modified, "line1\r\nline2 modified\r\nline3\r\n");
+    }
+
+    #[test]
+    fn read_on_directory_names_the_list_action_and_search_guides_blank_queries() {
+        // Step 4.2c-7: reading a directory returns a clear message naming `list`
+        // instead of an opaque OS error (Windows: "Access is denied (os error 5)").
+        let root = std::env::temp_dir().join(format!("iris_dir_read_{}", std::process::id()));
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let err = local_files(root.to_str().unwrap(), &serde_json::json!({"action":"read","path":"subdir"})).unwrap_err();
+        assert!(err.contains("is a directory"), "directory read error must name the problem: {err}");
+        assert!(err.contains("list"), "directory read error must point at action=list: {err}");
+        // Search accepts the `pattern` alias for `query`.
+        fs::write(root.join("note.txt"), "ProjectDef line\n").unwrap();
+        let hits = local_files(root.to_str().unwrap(), &serde_json::json!({"action":"search","pattern":"ProjectDef"})).unwrap();
+        assert_eq!(hits["totalMatches"].as_u64().unwrap(), 1);
+        // Blank/missing query is rejected with actionable guidance.
+        let err = local_files(root.to_str().unwrap(), &serde_json::json!({"action":"search","query":"   "})).unwrap_err();
+        assert!(err.contains("nonempty literal 'query'"), "blank query error must include guidance: {err}");
+        assert!(err.contains("list"), "blank query error must suggest action=list: {err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     // =========================================================================
