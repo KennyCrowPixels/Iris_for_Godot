@@ -794,3 +794,18 @@ test("work-log retention cap keeps more than 24 entries (60 preserved intact)", 
   assert.equal(log[0].text, "step 0");
   assert.equal(log[59].text, "step 59");
 });
+
+test("CompanionPanel defaults to assistantName 'Iris' when prop is omitted", async () => {
+  // Step 4.2c-3b: Verify the CompanionPanel component accepts an optional assistantName prop
+  const companionSource = await readFile(new URL("../src/components/CompanionPanel.tsx", import.meta.url), "utf8");
+  assert.ok(companionSource.includes("assistantName?: string"), "CompanionPanelProps must include optional assistantName field");
+  assert.ok(companionSource.includes('assistantName = "Iris"'), "CompanionPanel must default assistantName to 'Iris'");
+  assert.ok(companionSource.includes("<strong>{assistantName}</strong>"), "CompanionPanel must render assistantName in strong tag");
+  assert.ok(companionSource.includes("aria-label={`${assistantName} activity panel`}"), "CompanionPanel aria-label must use assistantName");
+});
+
+test("readCompanionPanelPrefs defaults to enabled=true on first launch only", async () => {
+  // Step 4.2c-3b: When no localStorage entry exists, companion panel should default ON
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(appSource.includes("if (!raw) return { enabled: true, collapsed: false };"), "readCompanionPanelPrefs must default to enabled=true when no saved prefs exist");
+});

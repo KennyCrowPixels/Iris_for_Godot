@@ -98,9 +98,10 @@ type CompanionPanelProps = {
   /** Duration in ms for each entry (usually derived from consecutive timestamps). */
   durations?: Array<number | undefined>;
   isRunning?: boolean;
+  assistantName?: string;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris" }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-scroll to the newest step whenever the log grows.
@@ -110,7 +111,7 @@ export function CompanionPanel({ state, entries, durations, isRunning }: Compani
   }, [entries.length]);
 
   return (
-    <aside className="companion-panel" aria-label="Companion activity panel">
+    <aside className="companion-panel" aria-label={`${assistantName} activity panel`}>
       <div className="companion-header">
         <div className={`companion-avatar companion-avatar-${state}`} data-state={state} title={companionStateLabel(state)}>
           {/* Minimal vector face/orb placeholder — swap for animated sprites later. */}
@@ -122,7 +123,7 @@ export function CompanionPanel({ state, entries, durations, isRunning }: Compani
           </svg>
         </div>
         <div className="companion-header-text">
-          <strong>Companion</strong>
+          <strong>{assistantName}</strong>
           <span className="companion-state-label">{companionStateLabel(state)}{isRunning ? "…" : ""}</span>
         </div>
       </div>

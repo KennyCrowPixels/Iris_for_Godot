@@ -2698,8 +2698,14 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 }
 
 .thinking-dots-bubble {
+  width: fit-content;
+  min-width: 0;
+  max-width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   align-self: flex-start;
-  padding: 10px 14px;
+  padding: 10px 16px;
   margin: 6px 0;
   opacity: 0.85;
 }

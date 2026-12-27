@@ -270,14 +270,14 @@ function readAutonomousPanelPrefs(): { enabled: boolean; collapsed: boolean } {
 function readCompanionPanelPrefs(): { enabled: boolean; collapsed: boolean } {
   try {
     const raw = localStorage.getItem(COMPANION_PANEL_PREFS_KEY);
-    if (!raw) return { enabled: false, collapsed: false };
+    if (!raw) return { enabled: true, collapsed: false }; // Default ON first launch only
     const parsed = JSON.parse(raw);
     return {
       enabled: !!parsed?.enabled,
       collapsed: !!parsed?.collapsed,
     };
   } catch {
-    return { enabled: false, collapsed: false };
+    return { enabled: true, collapsed: false };
   }
 }
 
@@ -13054,6 +13054,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 return next && Number.isFinite(next.ts) && Number.isFinite(entry.ts) ? Math.max(0, next.ts - entry.ts) : undefined;
               })}
               isRunning={isGenerating && respondingTab === activeTab}
+              assistantName={assistantLabel}
             />
           )}
 
