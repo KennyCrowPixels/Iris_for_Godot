@@ -1617,6 +1617,11 @@ pub(super) fn should_expose_agent_notes_tool(resume_task: bool, goal: &str) -> b
 /// save_observation, so nothing is lost — read_agent_evidence(id) retrieves it verbatim).
 pub(super) const OBSERVATION_INLINE_KEEP: usize = 8;
 
+/// Step 4.2c-3a: Minimum NEW observations since the last compaction required before a
+/// high-token-usage (>60%) compaction may fire. Prevents re-triggering every step once
+/// the transcript is large.
+pub(super) const BATCH_COMPACTION_NEW_OBS_MIN: usize = 4;
+
 /// Step 4.2c-1: Batch compaction thresholds for KV-cache-safe observation masking.
 pub(super) const BATCH_COMPACTION_TOKEN_THRESHOLD: f32 = 0.60; // 60% of context_tokens
 pub(super) const BATCH_COMPACTION_OBSERVATION_COUNT: usize = 16; // discrete batch size
@@ -1696,6 +1701,34 @@ pub(super) fn estimate_token_usage(native_messages: &[Value], context_tokens: us
     // Rough estimate: ~4 chars per token for English text.
     let estimated_tokens = total_chars / 4;
     (estimated_tokens as f32) / (context_tokens as f32)
+}
+
+/// Step 4.2c-3a: Decide whether batch compaction should run this step.
+///
+/// Compaction mutates the native transcript, which invalidates the Ollama/Basalt-Ada KV
+/// prefix cache, so it must NOT re-fire on every step once the raw observation count is
+/// already past a threshold (the old check used the TOTAL tool-message count and therefore
+/// re-triggered on every subsequent step). Instead:
+/// - Fire when at least `BATCH_COMPACTION_OBSERVATION_COUNT` (16) NEW unmasked tool
+///   observations have accumulated since the last compaction, OR
+/// - Fire when token usage >= 60% of `context_tokens` AND at least 4 new observations
+///   exist since the last compaction.
+///
+/// `last_compacted_tool_count` is the total tool-message count recorded after the previous
+/// compaction (0 before the first one). Returns `(should_compact, new_obs_count)`.
+pub(super) fn should_run_batch_compaction(
+    native_messages: &[Value],
+    context_tokens: usize,
+    last_compacted_tool_count: usize,
+) -> (bool, usize) {
+    let tool_obs_count = native_messages.iter()
+        .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+        .count();
+    let new_obs_count = tool_obs_count.saturating_sub(last_compacted_tool_count);
+    let token_usage = estimate_token_usage(native_messages, context_tokens);
+    let should = new_obs_count >= BATCH_COMPACTION_OBSERVATION_COUNT
+        || (token_usage >= BATCH_COMPACTION_TOKEN_THRESHOLD && new_obs_count >= BATCH_COMPACTION_NEW_OBS_MIN);
+    (should, new_obs_count)
 }
 
 /// Step 4.1b: Deterministic completion directive injected when Exit-on-Green is satisfied and
@@ -2425,6 +2458,10 @@ pub(super) async fn run(
     let mut completion_directive_injected = false;
     let mut strategy_reset_pending = false;
     let mut banned_patterns: Vec<String> = Vec::new();
+    // Step 4.2c-3a: Total tool-message count recorded after the last batch compaction.
+    // Compaction only re-fires once enough NEW observations accumulate past this baseline,
+    // so steps after a compaction stay strictly append-only (KV prefix cache preserved).
+    let mut last_compacted_tool_count: usize = 0;
     // Sprint 4B-1d: Append-only native tool transcript for KV-cache efficiency.
     // Initialized once at the start of the action loop from stable system prompt + context + history.
     // Remains byte-identical across iterations so Ollama reuses its KV cache instead of re-prefilling.
@@ -2704,10 +2741,13 @@ pub(super) async fn run(
         let current_step_count = task.total_actions;
         
         // Sprint 4B-1c: Wire MilestoneState::is_review_due into Tier 3 action loop.
-        // Trigger dynamic milestone review checkpoints on the adaptive cadence (5-10 steps).
+        // Step 4.2c-3a: Throttled — milestone reviews fire at most every 10 steps
+        // (was every step once the adaptive interval was reached) to keep the turn
+        // append-only and avoid burning context on repetitive review prompts.
         if let Some(ref mut run_state) = trudge_run {
             if matches!(run_state.tier, trudge_runner::PromptTier::Tier3) {
-                if run_state.milestone_state.is_review_due(current_step_count) {
+                const TIER3_MILESTONE_REVIEW_INTERVAL: usize = 10;
+                if current_step_count % TIER3_MILESTONE_REVIEW_INTERVAL == 0 && run_state.milestone_state.is_review_due(current_step_count) {
                     let review_hint = "Milestone review due: assess goal coverage, gaps, and next adjustment before proceeding.".to_string();
                     feedback = format!("{feedback}\n{review_hint}");
                     record_reasoning(window, event_name, &mut task, &format!("Tier 3 milestone review triggered at step {}.", current_step_count));
@@ -2769,13 +2809,11 @@ pub(super) async fn run(
                 // budget.context_tokens (or a discrete batch of 16 new unmasked observations
                 // has accumulated since the last compaction). Keep native_messages strictly
                 // append-only during normal execution to preserve Ollama/Basalt-Ada KV prefix cache.
-                let token_usage = estimate_token_usage(&native_messages, budget.context_tokens);
-                let tool_obs_count = native_messages.iter()
-                    .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
-                    .count();
+                // Step 4.2c-3a: Gate on NEW observations since the last compaction so the
+                // compaction cannot re-fire on every step once the raw count is past threshold.
+                let (should_compact, _new_obs_count) = should_run_batch_compaction(&native_messages, budget.context_tokens, last_compacted_tool_count);
                 
-                // Batch compaction threshold: 60% token usage OR 16 new observations.
-                if token_usage >= BATCH_COMPACTION_TOKEN_THRESHOLD || tool_obs_count >= BATCH_COMPACTION_OBSERVATION_COUNT {
+                if should_compact {
                     // Collect active file paths from recent project_files reads in this turn.
                     let mut active_file_paths = HashSet::new();
                     for msg in native_messages.iter().rev().take(32) {
@@ -2801,6 +2839,11 @@ pub(super) async fn run(
                     }
                     
                     batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_file_paths);
+                    // Re-baseline so subsequent steps stay append-only until 16 more
+                    // (or 4 more at high token usage) accumulate.
+                    last_compacted_tool_count = native_messages.iter()
+                        .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+                        .count();
                 }
                 
                 next_action(&client, &task.model, native_messages.clone(), &budget, &control, repair_schema.take(), |delta| {
@@ -6798,6 +6841,68 @@ mod step_4_1b_tests {
         let usage = estimate_token_usage(&messages, 1000);
         // Total: 1200 chars / 4 = 300 tokens. 300 / 1000 = 0.30
         assert!((usage - 0.30).abs() < 0.01, "Token usage estimate must be accurate");
+    }
+
+    /// Step 4.2c-3a: Compaction must NOT re-fire on steps 17-19 immediately after compacting
+    /// at step 16. The gate is based on NEW observations since the last compaction, not the
+    /// raw total, so a fresh baseline keeps the transcript append-only until 16 more
+    /// (or 4 more at high token usage) accumulate.
+    #[test]
+    fn test_compaction_does_not_refire_steps_17_to_19_after_step_16() {
+        // Build a transcript with 16 tool observations (step-16 compaction point).
+        let mut native_messages = vec![json!({"role": "system", "content": "sys"})];
+        for i in 1..=16u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{i}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("body {i}")}));
+        }
+        let active_paths = HashSet::new();
+
+        // Step 16: gate fires on 16 new observations, compaction runs and re-baselines.
+        let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, 0);
+        assert!(should, "Compaction must fire at step 16 (16 new observations)");
+        assert_eq!(new_obs, 16);
+        batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
+        // Re-baseline exactly as the executor does: total tool-message count AFTER compaction.
+        let last_compacted_tool_count = native_messages.iter()
+            .filter(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"))
+            .count();
+        assert_eq!(last_compacted_tool_count, 16);
+
+        // Steps 17-19: one new observation each — gate must stay closed (append-only).
+        let mut running_total = last_compacted_tool_count;
+        for step in 17..=19u64 {
+            native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{step}: tool ok.")}));
+            native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": format!("body {step}")}));
+            running_total += 1;
+            let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
+            assert!(!should, "Compaction must NOT re-fire at step {step} right after step-16 compaction");
+            assert_eq!(new_obs, running_total - last_compacted_tool_count);
+        }
+
+        // Even at high token usage (>60%), fewer than 4 new observations must not fire.
+        // Baseline is 19; add one huge observation (new_obs = 1) — under the 4-new minimum.
+        let last_compacted_tool_count = running_total;
+        let huge = "x".repeat(32_000 * 4); // ~128k chars ≈ 32k tokens vs a 32k context budget
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": huge}));
+        running_total += 1;
+        let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
+        assert_eq!(new_obs, running_total - last_compacted_tool_count);
+        assert!(!should, "High token usage alone must not fire with only 1 NEW observation past the baseline");
+
+        // Two more small observations bring new_obs to 3 — still under the minimum.
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "body extra"}));
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "body extra2"}));
+        running_total += 2;
+        let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
+        assert_eq!(new_obs, running_total - last_compacted_tool_count);
+        assert!(!should, "High token usage must not fire with only 3 NEW observations past the baseline");
+
+        // Once the 4th new observation exists at high usage, the gate re-opens.
+        native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "body fourth"}));
+        running_total += 1;
+        let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
+        assert_eq!(new_obs, running_total - last_compacted_tool_count);
+        assert!(should, "High token usage + >=4 new observations must re-open the gate");
     }
 }
 

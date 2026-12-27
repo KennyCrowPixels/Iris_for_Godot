@@ -443,6 +443,10 @@ struct ZeroProgressState {
     recent_obs_hashes: Vec<String>,
     /// Step 4.2b: Total Strategy-Resets fired this turn (capped at MAX_STRATEGY_RESETS).
     strategy_reset_count: usize,
+    /// Step 4.2c-3a: Cumulative zero-progress warnings emitted this turn. NOT reset when an
+    /// unrelated tool call interleaves and clears the consecutive streak — once it reaches
+    /// MAX_CUMULATIVE_4D_WARNINGS the ladder trips the breaker to stop the agent spinning.
+    total_4d_warnings: usize,
 }
 
 impl ZeroProgressState {
@@ -451,14 +455,16 @@ impl ZeroProgressState {
         self.repeat_count = 0;
         self.banned_patterns.clear();
         self.recent_obs_hashes.clear();
-        // Note: strategy_reset_count is NOT cleared here — it persists for the turn.
+        // Note: strategy_reset_count and total_4d_warnings are NOT cleared here —
+        // they persist for the turn.
     }
 
     /// Step 4.2b: Reset only the repeat streak (called after a Strategy-Reset pivot).
     fn reset_streak(&mut self) {
         self.recent.clear();
         self.repeat_count = 0;
-        // Keep banned_patterns and strategy_reset_count — they persist for the turn.
+        // Keep banned_patterns, strategy_reset_count and total_4d_warnings —
+        // they persist for the turn.
     }
 }
 
@@ -469,6 +475,9 @@ const WARN_AT_REPEATS: usize = 3;
 const RESET_AT_REPEATS: usize = 5;
 /// Step 4.2b: Maximum Strategy-Resets per turn before cleanly halting.
 const MAX_STRATEGY_RESETS: usize = 2;
+/// Step 4.2c-3a: Cumulative zero-progress warnings per turn before the breaker trips,
+/// even when unrelated tool calls keep resetting the consecutive streak.
+const MAX_CUMULATIVE_4D_WARNINGS: usize = 4;
 
 /// Internal state for the consecutive identical-call breaker.
 #[derive(Clone, Debug, Default)]
@@ -613,12 +622,81 @@ impl AgentLoopGuard {
         let obs_matches_prior = self.zero_progress.recent_obs_hashes.contains(&obs_hash);
 
         // Only count as repeat if BOTH canonical match AND obs_hash match (same call, same result).
+        // Step 4.2c-3a: when the streak is broken by an interleaved unrelated call whose
+        // canonical was already BANNED this turn, the banned entry AND its prior obs hash
+        // are RESTORED into the fresh windows so a returning repeat of the same stuck
+        // pattern re-escalates immediately — otherwise the streak could never climb past 1
+        // after an interleave and the cumulative warning cap would be unreachable.
+        // Genuinely new content (unbanned canonical or unseen hash) still clears the windows.
+        let returning_banned = !is_repeat
+            && self.zero_progress.banned_patterns.iter().any(|p| p == &canonical);
         if !is_repeat || !obs_matches_prior {
-            // New file content or different call = progress, reset streak.
             self.zero_progress.reset_streak();
             self.push_zero_progress_entry(action_class, &canonical);
             self.zero_progress.recent_obs_hashes.push(obs_hash);
+            if returning_banned {
+                self.zero_progress.repeat_count = WARN_AT_REPEATS;
+                self.zero_progress.total_4d_warnings += 1;
+                let count = self.zero_progress.repeat_count;
+                if self.zero_progress.total_4d_warnings >= MAX_CUMULATIVE_4D_WARNINGS {
+                    return Some((
+                        GuardVerdict::TripBreaker(
+                            "4D loop guard: 4 cumulative zero-progress warnings this turn — halting to avoid spinning.".into()
+                        ),
+                        StuckSignal {
+                            repeat_count: count,
+                            reason: "cumulative_cap".to_string(),
+                            banned_patterns: self.zero_progress.banned_patterns.clone(),
+                        },
+                    ));
+                }
+                return Some((
+                    GuardVerdict::WarnAndRedirect(format!(
+                        "You are repeating a near-identical {} call ({} zero-progress repeats). \
+                         This pattern has been banned: do NOT retry it. Change the approach or target.",
+                        tool, count
+                    )),
+                    StuckSignal {
+                        repeat_count: count,
+                        reason: "pattern_banned".to_string(),
+                        banned_patterns: self.zero_progress.banned_patterns.clone(),
+                    },
+                ));
+            }
             self.zero_progress.repeat_count = 1;
+            return None;
+        }
+
+        // Step 4.2c-3a: A returning BANNED pattern that matches BOTH canonical AND obs hash
+        // is a repeat — increment the streak and check the cumulative warning cap ONLY when
+        // the streak was previously broken by an interleave (repeat_count was reset below
+        // WARN_AT_REPEATS). Otherwise fall through to the normal ladder so the existing
+        // warn-at-3 / reset-at-5 semantics are preserved exactly.
+        if returning_banned && obs_matches_prior && self.zero_progress.repeat_count < WARN_AT_REPEATS {
+            self.zero_progress.repeat_count += 1;
+            self.zero_progress.recent_obs_hashes.push(obs_hash);
+            if self.zero_progress.recent_obs_hashes.len() > RECENT_WINDOW {
+                let excess = self.zero_progress.recent_obs_hashes.len() - RECENT_WINDOW;
+                self.zero_progress.recent_obs_hashes.drain(0..excess);
+            }
+            let count = self.zero_progress.repeat_count;
+            if count >= WARN_AT_REPEATS {
+                self.zero_progress.total_4d_warnings += 1;
+                if self.zero_progress.total_4d_warnings >= MAX_CUMULATIVE_4D_WARNINGS {
+                    return Some((
+                        GuardVerdict::TripBreaker("4D loop guard: 4 cumulative zero-progress warnings this turn — halting to avoid spinning.".into()),
+                        StuckSignal { repeat_count: count, reason: "cumulative_cap".to_string(), banned_patterns: self.zero_progress.banned_patterns.clone() }
+                    ));
+                }
+                return Some((
+                    GuardVerdict::WarnAndRedirect(format!(
+                        "You are repeating a near-identical {} call ({} zero-progress repeats). \
+                         This pattern has been banned: do NOT retry it. Change the approach or target.",
+                        tool, count
+                    )),
+                    StuckSignal { repeat_count: count, reason: "pattern_banned".to_string(), banned_patterns: self.zero_progress.banned_patterns.clone() }
+                ));
+            }
             return None;
         }
 
@@ -655,11 +733,19 @@ impl AgentLoopGuard {
                 ))
             }
         } else if count >= WARN_AT_REPEATS {
-            GuardVerdict::WarnAndRedirect(format!(
-                "You are repeating a near-identical {} call ({} zero-progress repeats). \
-                 This pattern has been banned: do NOT retry it. Change the approach or target.",
-                tool, count
-            ))
+            // Step 4.2c-3a: Track cumulative warnings for this turn. The counter is NOT
+            // reset by reset_streak()/reset() (only a fresh turn clears it), so an agent
+            // that keeps interleaving unrelated calls cannot spin forever below the ladder.
+            self.zero_progress.total_4d_warnings += 1;
+            if self.zero_progress.total_4d_warnings >= MAX_CUMULATIVE_4D_WARNINGS {
+                GuardVerdict::TripBreaker("4D loop guard: 4 cumulative zero-progress warnings this turn — halting to avoid spinning.".into())
+            } else {
+                GuardVerdict::WarnAndRedirect(format!(
+                    "You are repeating a near-identical {} call ({} zero-progress repeats). \
+                     This pattern has been banned: do NOT retry it. Change the approach or target.",
+                    tool, count
+                ))
+            }
         } else {
             return None;
         };
@@ -688,6 +774,14 @@ impl AgentLoopGuard {
     #[allow(dead_code)]
     pub fn strategy_reset_limit_reached(&self) -> bool {
         self.zero_progress.strategy_reset_count > MAX_STRATEGY_RESETS
+    }
+
+    /// Step 4.2c-3a: Cumulative zero-progress warnings emitted this turn. Persists even
+    /// when unrelated tool calls reset the consecutive streak; exposed for tests and the
+    /// executor's dead-end ledger.
+    #[allow(dead_code)]
+    pub fn total_4d_warnings(&self) -> usize {
+        self.zero_progress.total_4d_warnings
     }
 
     /// Step 4.2c-1: Check whether a canonicalized call is a zero-progress repeat of a recent
@@ -1496,5 +1590,56 @@ mod tests {
         // Should contain content_hash, not the full content.
         assert!(canon.contains("content_hash"), "Canonical form must include content_hash");
         assert!(!canon.contains("println!"), "Canonical form must NOT include full content");
+    }
+
+    /// Step 4.2c-3a: Cumulative 4D warning cap — halts at 4 warnings even when unrelated
+    /// tool calls keep resetting the consecutive streak.
+    #[test]
+    fn test_4d_cumulative_warning_cap_halts_despite_streak_resets() {
+        let mut guard = AgentLoopGuard::new();
+        let stuck_args = json!({"action": "read", "path": "stuck.rs"});
+        let obs = "same content every time";
+
+        // Repeats 1-2 seed and escalate silently; repeat 3 emits the first cumulative warning.
+        assert!(guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None).is_none(), "Repeat 1 seeds the window");
+        assert!(guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None).is_none(), "Repeat 2 does not warn yet");
+        let r3 = guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None)
+            .expect("Repeat 3 must warn");
+        match r3.0 { GuardVerdict::WarnAndRedirect(_) => {}, _ => panic!("Expected warn at repeat 3") }
+        assert_eq!(guard.total_4d_warnings(), 1);
+
+        // An unrelated call with NEW observation content resets the consecutive streak,
+        // but the cumulative counter must survive.
+        let other_args = json!({"action": "read", "path": "other.rs"});
+        guard.evaluate_4d("project_files", &other_args, Some("other.rs"), Some("fresh content"), None);
+        assert_eq!(guard.zero_progress_count(), 1, "Streak must be reset by the unrelated call");
+        assert_eq!(guard.total_4d_warnings(), 1, "Cumulative warnings must NOT reset on interleave");
+
+        // Back to the stuck pattern after ONE interleave: the banned canonical AND its obs
+        // hash are restored, so the streak resumes at repeat 3. The returning-banned branch
+        // fires immediately on this call (repeat_count < WARN_AT_REPEATS guard passes), so
+        // the second cumulative warning is emitted right here — no extra round-trip needed.
+        let r5 = guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None)
+            .expect("Second cumulative warning after one interleave");
+        match r5.0 { GuardVerdict::WarnAndRedirect(_) => {}, _ => panic!("Expected warn after interleave") }
+        assert_eq!(guard.total_4d_warnings(), 2);
+
+        // Two more unrelated resets interleaved, then warnings 3 and 4 -> cap trips.
+        guard.evaluate_4d("project_files", &other_args, Some("other.rs"), Some("fresh content 2"), None);
+        let r6 = guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None)
+            .expect("Third cumulative warning");
+        match r6.0 { GuardVerdict::WarnAndRedirect(_) => {}, _ => panic!("Expected warn") }
+        assert_eq!(guard.total_4d_warnings(), 3);
+
+        guard.evaluate_4d("project_files", &other_args, Some("other.rs"), Some("fresh content 3"), None);
+        let r7 = guard.evaluate_4d("project_files", &stuck_args, Some("stuck.rs"), Some(obs), None)
+            .expect("Fourth cumulative warning must trip the breaker");
+        match r7.0 {
+            GuardVerdict::TripBreaker(msg) => {
+                assert!(msg.contains("4 cumulative zero-progress warnings"), "Trip message must name the cap: {msg}");
+            }
+            _ => panic!("Expected TripBreaker at the 4th cumulative warning"),
+        }
+        assert_eq!(guard.total_4d_warnings(), 4);
     }
 }
