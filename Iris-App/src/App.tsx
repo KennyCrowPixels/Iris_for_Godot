@@ -11829,11 +11829,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <OllamaSetupModal onComplete={setSetupResult} />
       )}
       {centerDialog.open && (
-        <div className="setup-overlay" role="dialog" aria-modal="true">
-          <div className="setup-modal" style={{ maxWidth: 560 }}>
-            <h2>{centerDialog.title}</h2>
-            <p style={{ whiteSpace: "pre-wrap" }}>{centerDialog.message}</p>
-            <div className="setup-buttons">
+        <div className="setup-overlay" role="dialog" aria-modal="true" onClick={(e) => { if (e.target === e.currentTarget) resolveCenteredConfirm(false); }}>
+          <div className="setup-modal" style={{ maxWidth: 640, maxHeight: "82vh", display: "flex", flexDirection: "column" }}>
+            <h2 style={{ flexShrink: 0 }}>{centerDialog.title}</h2>
+            <p style={{ whiteSpace: "pre-wrap", overflowY: "auto", flex: 1, minHeight: 0, textAlign: "left", paddingRight: 6, margin: "12px 0" }}>{centerDialog.message}</p>
+            <div className="setup-buttons" style={{ flexShrink: 0 }}>
               <button className="setup-btn" onClick={() => resolveCenteredConfirm(false)}>
                 {centerDialog.cancelLabel}
               </button>

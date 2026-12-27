@@ -715,17 +715,19 @@ fn roll_dice_tool(expression: &str, _count: usize, label: Option<String>) -> Res
 
 fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     let action = string_arg(args, "action")?;
-    let relative = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let explicit_path = ["path", "file_path", "filepath", "file"].iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(str::trim).filter(|v| !v.is_empty());
+    if action == "read" && explicit_path.is_none() {
+        let keys: Vec<String> = args.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        return Err(format!("action=\"read\" requires a non-empty 'path' file path (received keys: [{}]).", keys.join(", ")));
+    }
+    let relative = explicit_path.unwrap_or(".");
     let path = resolve_within_root(root, relative)?;
     match action {
         "list" | "search" => {
             let extension = args.get("extension").and_then(Value::as_str).unwrap_or("").trim_start_matches('.');
             // Step 4.2c-7: accept `pattern` as an alias for `query`; blank queries get
             // explicit guidance instead of an opaque error.
-            let raw_query = args.get("query")
-                .or_else(|| args.get("pattern"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let raw_query = ["query", "pattern", "text", "term", "regex"].iter().find_map(|k| args.get(*k).and_then(Value::as_str)).unwrap_or("");
             if action == "search" && raw_query.trim().is_empty() {
                 return Err("search requires a nonempty literal 'query' string (e.g. {\"action\":\"search\",\"query\":\"ProjectDef\"}). Use action=\"list\" to browse files without a query.".into());
             }
