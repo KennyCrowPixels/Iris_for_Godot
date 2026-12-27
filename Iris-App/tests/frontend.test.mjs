@@ -809,3 +809,17 @@ test("readCompanionPanelPrefs defaults to enabled=true on first launch only", as
   const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(appSource.includes("if (!raw) return { enabled: true, collapsed: false };"), "readCompanionPanelPrefs must default to enabled=true when no saved prefs exist");
 });
+
+test("Companion elapsed timer formats seconds and minutes cleanly", async () => {
+  // Step 4.2c-5: formatElapsedSeconds renders "15s" under a minute and "1m 12s" at/above 60.
+  const { formatElapsedSeconds } = await loadTypescript("../src/components/CompanionPanel.tsx");
+  assert.equal(formatElapsedSeconds(15), "15s");
+  assert.equal(formatElapsedSeconds(72), "1m 12s");
+  assert.equal(formatElapsedSeconds(60), "1m 00s");
+  assert.equal(formatElapsedSeconds(0), "");
+  assert.equal(formatElapsedSeconds(undefined), "");
+  // The panel accepts the elapsedSec prop and renders it top-right while running.
+  const companionSource = await readFile(new URL("../src/components/CompanionPanel.tsx", import.meta.url), "utf8");
+  assert.ok(companionSource.includes("elapsedSec?: number"), "CompanionPanelProps must include optional elapsedSec field");
+  assert.ok(companionSource.includes("companion-elapsed"), "CompanionPanel must render a .companion-elapsed timer element");
+});

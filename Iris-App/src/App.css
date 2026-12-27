@@ -2680,12 +2680,14 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .thinking-dot:nth-child(5) { animation-delay: 0.48s; }
 
 @keyframes thinking-dot-wave {
+  /* Step 4.2c-5: symmetric em-based motion keeps the wave visually dead-center
+     inside .thinking-dots-bubble and scales with user text-size choices. */
   0%, 60%, 100% {
-    transform: translateY(0);
+    transform: translateY(0.18em);
     opacity: 0.55;
   }
   30% {
-    transform: translateY(-5px);
+    transform: translateY(-0.22em);
     opacity: 1;
   }
 }
@@ -2809,6 +2811,18 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Step 4.2c-5: elapsed request timer pinned to the top-right of the header row. */
+.companion-elapsed {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-muted, #9aa7b8);
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: rgba(var(--app-accent-rgb, 100 214 179), 0.08);
 }
 
 .companion-list {

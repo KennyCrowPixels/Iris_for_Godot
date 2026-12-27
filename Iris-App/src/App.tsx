@@ -13055,6 +13055,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               })}
               isRunning={isGenerating && respondingTab === activeTab}
               assistantName={assistantLabel}
+              elapsedSec={(() => {
+                if (!(isGenerating && respondingTab === activeTab)) return 0;
+                const started = agentStartedAtByTab[activeTab];
+                return started ? Math.max(0, Math.floor((runtimeNow - started) / 1000)) : 0;
+              })()}
             />
           )}
 

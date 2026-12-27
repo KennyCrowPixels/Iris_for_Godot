@@ -648,6 +648,36 @@ fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
         let continuation = if next < value["page"]["totalChars"].as_u64().unwrap_or(0) { format!("Read more with read_web_page offset={next}.") } else { "End of page.".into() };
         return format!("{header}{content}\n{continuation}");
     }
+    // Step 4.2c-5: project_files results reach the model as raw, unescaped content instead of
+    // JSON-escaped blobs. Bounded reads (160-300 lines) get a generous inline ceiling so they
+    // survive intact; overlong reads truncate cleanly from the END with a continuation hint.
+    if tool == "project_files" && value.get("error").is_none() {
+        if let Some(content) = value.get("content").and_then(Value::as_str) {
+            let ceiling = limit.max(16_000);
+            let mut text = format!("File: {}\n", value["path"].as_str().unwrap_or(""));
+            if let Some(total) = value.get("totalLines").and_then(Value::as_u64) {
+                text.push_str(&format!("Total lines: {total}\n"));
+            }
+            text.push_str("Content:\n");
+            let content_chars = content.chars().count();
+            if content_chars <= ceiling.saturating_sub(text.chars().count() + 120) {
+                text.push_str(content);
+            } else {
+                let keep = ceiling.saturating_sub(text.chars().count() + 140);
+                text.extend(content.chars().take(keep));
+                text.push_str("\n[Read truncated at char limit; call project_files read with a higher start_line for the rest.]");
+            }
+            if let Some(notice) = value.get("partialReadNotice").and_then(Value::as_str) {
+                text.push('\n');
+                text.push_str(notice);
+            }
+            return text;
+        }
+        // Non-read results (list / search / replace / write): keep a generous slice so
+        // search/write feedback isn't chopped prematurely, still bounded.
+        let ceiling = limit.max(8_000);
+        return excerpt(&value.to_string(), ceiling);
+    }
     // MCP schemas/tool lists and validation errors are preserved up to the higher inline
     // ceiling so compact_signatures, inputSchema properties, and advertised tool lists
     // reach the model intact instead of being middle-truncated.
@@ -3585,7 +3615,9 @@ pub(super) async fn run(
                                     arguments.get("tool_name").and_then(Value::as_str).map(|inner| format!("call_project_tool({inner})")).unwrap_or_else(|| tool.clone())
                                 } else { tool_display_label(&tool, &arguments) };
                                 record_reasoning(window,event_name,&mut task,&format!("Evidence #{evidence}: {trace_tool} {}.{error_detail}",if result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
-                                let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
+                                // Step 4.2c-5: emit the sub-action label (e.g. "project_files: read") so the
+                                // live Companion log flips between Reading.../Editing... immediately.
+                                let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: trace_tool.clone(), status: if result.ok { "ok" } else { "error" }.into() });
                                 // Record the executed call's outcome on the SAME record that was
                                 // evaluated before execution. Never call evaluate() a second time
                                 // for this call: that double-counted the identical signature and
@@ -4606,6 +4638,40 @@ mod tests {
         let plain = json!({"error": "something else", "blob": "x".repeat(5000)});
         let plain_feedback = tool_feedback("roll_dice", &plain, 300);
         assert!(plain_feedback.chars().count() <= 400);
+    }
+
+    #[test]
+    fn project_files_read_feedback_survives_intact_without_middle_truncation() {
+        // Step 4.2c-5: a 160-line (~10k char) bounded read must reach the model raw and intact,
+        // with no "[truncated; read the stored evidence for more]" middle-truncation.
+        let lines: Vec<String> = (1..=160).map(|n| format!("line {n:03}: const VALUE_{n:03} = {n}; // padding for a realistic bounded read")).collect();
+        let content = lines.join("\n");
+        assert!(content.chars().count() >= 9_000 && content.chars().count() <= 12_000, "test content must be ~10k chars, got {}", content.chars().count());
+        let value = json!({"path": "src/main.rs", "startLine": 1, "endLine": 160, "totalLines": 160, "complete": true, "content": content});
+        let feedback = tool_feedback("project_files", &value, 2400);
+        assert!(!feedback.contains("[truncated; read the stored evidence for more]"), "bounded read must not be middle-truncated");
+        assert!(feedback.contains("File: src/main.rs"), "path header must be present");
+        assert!(feedback.contains("Total lines: 160"), "totalLines must be surfaced");
+        // Middle lines (25-35) must survive intact — no JSON escaping, no ellipsis.
+        for n in 25..=35 {
+            assert!(feedback.contains(&format!("line {n:03}: const VALUE_{n:03} = {n};")), "middle line {n} must survive intact");
+        }
+        // The final line must also be present (end-truncation only applies past the ceiling).
+        assert!(feedback.contains("line 160:"), "tail of the read must be preserved when under the ceiling");
+
+        // Overlong reads truncate cleanly from the END with a continuation hint, never mid-content.
+        let huge_content = "x".repeat(40_000);
+        let huge = json!({"path": "big.rs", "totalLines": 5000, "content": huge_content});
+        let huge_feedback = tool_feedback("project_files", &huge, 2400);
+        assert!(huge_feedback.contains("[Read truncated at char limit; call project_files read with a higher start_line for the rest.]"), "overlong reads get an end-truncation hint");
+        assert!(!huge_feedback.contains("[truncated; read the stored evidence for more]"));
+        assert!(huge_feedback.chars().count() <= 16_200, "end-truncation stays under the generous ceiling, got {}", huge_feedback.chars().count());
+
+        // Non-read results (list/search) keep a generous 8k slice instead of the tight limit.
+        let matches: Vec<String> = (0..400).map(|i| format!("match {i}: some longer search hit line with padding to grow the payload")).collect();
+        let search = json!({"matches": matches});
+        let search_feedback = tool_feedback("project_files", &search, 300);
+        assert!(search_feedback.chars().count() > 1_000, "non-read project_files results keep up to limit.max(8000) chars, got {}", search_feedback.chars().count());
     }
 
     #[test]

@@ -92,6 +92,15 @@ function formatStepDuration(ms?: number): string {
   return `${minutes}m ${String(Math.round(seconds % 60)).padStart(2, "0")}s`;
 }
 
+/** Step 4.2c-5: Compact whole-second elapsed timer for the header ("15s", "1m 12s"). */
+export function formatElapsedSeconds(sec?: number): string {
+  if (sec === undefined || !Number.isFinite(sec) || sec <= 0) return "";
+  const seconds = Math.floor(sec);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
 type CompanionPanelProps = {
   state: CompanionState;
   entries: CompanionWorkLogEntry[];
@@ -99,9 +108,11 @@ type CompanionPanelProps = {
   durations?: Array<number | undefined>;
   isRunning?: boolean;
   assistantName?: string;
+  /** Step 4.2c-5: Whole seconds elapsed on the current request; shown top-right while running. */
+  elapsedSec?: number;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris" }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-scroll to the newest step whenever the log grows.
@@ -126,6 +137,9 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
           <strong>{assistantName}</strong>
           <span className="companion-state-label">{companionStateLabel(state)}{isRunning ? "…" : ""}</span>
         </div>
+        {(isRunning || (elapsedSec ?? 0) > 0) && formatElapsedSeconds(elapsedSec) && (
+          <span className="companion-elapsed" title="Elapsed time on this request">{formatElapsedSeconds(elapsedSec)}</span>
+        )}
       </div>
       <div className="companion-list" ref={listRef}>
         {entries.length === 0 && (
