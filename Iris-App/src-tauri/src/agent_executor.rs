@@ -620,6 +620,42 @@ const MCP_EVIDENCE_PRESERVE_CHARS: usize = 3200;
 /// "Auto-recover from loop guards". After this many pivots the run pauses normally.
 const MAX_LOOP_AUTO_RECOVERIES: usize = 3;
 
+/// Step 4.2c-12: Maximum unique native tool calls allowed per single LLM generation turn.
+/// Prevents runaway batches from consuming excessive context or hitting rate limits.
+pub(super) const MAX_NATIVE_TOOL_CALLS_PER_TURN: usize = 8;
+
+/// Step 4.2c-12: Classification of a batch tool call against dedup and cap rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BatchCallAction {
+    /// Execute this call normally.
+    Execute,
+    /// Skip — identical signature already seen in this batch.
+    SkipDuplicate,
+    /// Skip — batch has reached MAX_NATIVE_TOOL_CALLS_PER_TURN unique calls.
+    SkipBatchCap,
+}
+
+/// Step 4.2c-12: Pure batch guard helper. Classifies a tool call against the
+/// set of already-seen signatures and the current execution count.
+///
+/// - If `sig` is already in `seen_sigs` → [`BatchCallAction::SkipDuplicate`].
+/// - Else if `executed_in_batch >= MAX_NATIVE_TOOL_CALLS_PER_TURN` → [`BatchCallAction::SkipBatchCap`].
+/// - Otherwise inserts `sig` into `seen_sigs` and returns [`BatchCallAction::Execute`].
+pub(super) fn classify_batch_tool_call(
+    seen_sigs: &mut std::collections::HashSet<String>,
+    executed_in_batch: usize,
+    sig: &str,
+) -> BatchCallAction {
+    if seen_sigs.contains(sig) {
+        return BatchCallAction::SkipDuplicate;
+    }
+    if executed_in_batch >= MAX_NATIVE_TOOL_CALLS_PER_TURN {
+        return BatchCallAction::SkipBatchCap;
+    }
+    seen_sigs.insert(sig.to_string());
+    BatchCallAction::Execute
+}
+
 /// True when a tool result/error must be preserved inline up to MCP_EVIDENCE_PRESERVE_CHARS
 /// instead of the tight per-tool feedback limit.
 fn is_mcp_schema_evidence(tool: &str, value: &Value) -> bool {
@@ -3261,6 +3297,11 @@ pub(super) async fn run(
                     record_reasoning(window,event_name,&mut task,&format!("Native tool call reasoning: {}", excerpt(content, 200)));
                 }
                 
+                // Step 4.2c-12: Batch dedup, cap, and single-pivot-per-turn state.
+                let mut batch_seen_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut batch_executed: usize = 0;
+                let mut batch_pivoted: bool = false;
+
                 // Execute ALL tool calls in this turn (not just the first one).
                 for call in &tool_calls {
                     // Check for cancellation or hard loop-guard trip before each call.
@@ -3269,9 +3310,46 @@ pub(super) async fn run(
                         task.last_message = "Stopped. Task notes and evidence are saved.".into();
                         break;
                     }
-                    
+
                     let tool = call.name.clone();
                     let arguments = call.arguments.clone();
+
+                    // Step 4.2c-12: After the first auto-recovery pivot in this batch,
+                    // skip all remaining calls so at most 1 pivot is consumed per turn.
+                    if batch_pivoted {
+                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(), "Skipped remaining call in this batch so you can pivot on the next turn.".into()));
+                        continue;
+                    }
+
+                    // Step 4.2c-12: Compute batch signature for dedup and cap.
+                    // Include query/pattern for project_files search so distinct searches never collide.
+                    let batch_sig = {
+                        let mut sig = format!("{tool}:{}", crate::agent_guards::canonicalize_tool_args(&tool, &arguments));
+                        if tool == "project_files"
+                            && arguments.get("action").and_then(Value::as_str) == Some("search")
+                        {
+                            let q = arguments.get("query")
+                                .or_else(|| arguments.get("pattern"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            sig.push_str(&format!(":q={q}"));
+                        }
+                        sig
+                    };
+
+                    match classify_batch_tool_call(&mut batch_seen_sigs, batch_executed, &batch_sig) {
+                        BatchCallAction::SkipDuplicate => {
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), "Skipped duplicate tool call emitted in the same turn; see the earlier result in this batch.".into()));
+                            continue;
+                        }
+                        BatchCallAction::SkipBatchCap => {
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Skipped: single-turn tool batch capped at {MAX_NATIVE_TOOL_CALLS_PER_TURN} unique calls. Continue on the next turn.")));
+                            continue;
+                        }
+                        BatchCallAction::Execute => {
+                            batch_executed += 1;
+                        }
+                    }
                     
                     // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
                     // Step 4.2c-4: Use canonicalize_tool_args so distinct project_files reads/searches/edits
@@ -3302,6 +3380,7 @@ pub(super) async fn run(
                                 record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                 feedback = reason;
+                                batch_pivoted = true;
                                 continue;
                             }
                             task.status = TaskStatus::Blocked;
@@ -3384,6 +3463,7 @@ pub(super) async fn run(
                                 loop_guard.reset_for_auto_recovery();
                                 auto_recovery_temp_boost_steps = 2;
                                 record_reasoning(window, event_name, &mut task, &format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): repeated soft-blocked call '{rich_label}' — pivoting strategy."));
+                                batch_pivoted = true;
                                 continue;
                             }
                             task.status = TaskStatus::Blocked;
@@ -3455,6 +3535,7 @@ pub(super) async fn run(
                                     record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                     native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                     feedback = reason;
+                                    batch_pivoted = true;
                                     continue;
                                 }
                                 task.status = TaskStatus::Blocked;
@@ -3543,6 +3624,7 @@ pub(super) async fn run(
                                         record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
                                         native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                         feedback = reason;
+                                        batch_pivoted = true;
                                         continue;
                                     }
                                     task.status = TaskStatus::Blocked;
@@ -7494,6 +7576,78 @@ mod step_4_1b_tests {
         assert_eq!(expanded_retry_output_budget(16384, 65536), 16384);
         // 4096/6000 -> 4096 (never shrinks below current)
         assert_eq!(expanded_retry_output_budget(4096, 6000), 4096);
+    }
+}
+
+/// Step 4.2c-12: Unit tests for batch dedup, cap, and single-pivot-per-turn helper.
+#[cfg(test)]
+mod step_4_2c12_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classify_first_call_returns_execute() {
+        let mut seen = std::collections::HashSet::new();
+        let action = classify_batch_tool_call(&mut seen, 0, "project_files:read:foo.rs");
+        assert_eq!(action, BatchCallAction::Execute);
+        assert!(seen.contains("project_files:read:foo.rs"));
+    }
+
+    #[test]
+    fn classify_duplicate_returns_skip_duplicate() {
+        let mut seen = std::collections::HashSet::new();
+        let sig = "project_files:read:foo.rs";
+        // First call executes.
+        assert_eq!(classify_batch_tool_call(&mut seen, 0, sig), BatchCallAction::Execute);
+        // Repeated identical signature (even 10x burst) returns SkipDuplicate.
+        for i in 0..10 {
+            assert_eq!(
+                classify_batch_tool_call(&mut seen, i + 1, sig),
+                BatchCallAction::SkipDuplicate,
+                "Burst iteration {i} should be SkipDuplicate"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_cap_returns_skip_batch_cap() {
+        let mut seen = std::collections::HashSet::new();
+        // Schedule exactly MAX_NATIVE_TOOL_CALLS_PER_TURN unique calls.
+        for i in 0..MAX_NATIVE_TOOL_CALLS_PER_TURN {
+            let sig = format!("tool_{i}:args");
+            assert_eq!(
+                classify_batch_tool_call(&mut seen, i, &sig),
+                BatchCallAction::Execute,
+                "Unique call {i} should execute"
+            );
+        }
+        // The next unique call (index == cap) must be capped.
+        assert_eq!(
+            classify_batch_tool_call(&mut seen, MAX_NATIVE_TOOL_CALLS_PER_TURN, "tool_overflow:args"),
+            BatchCallAction::SkipBatchCap
+        );
+    }
+
+    #[test]
+    fn classify_duplicate_does_not_increment_executed_count() {
+        let mut seen = std::collections::HashSet::new();
+        // Execute one unique call.
+        assert_eq!(classify_batch_tool_call(&mut seen, 0, "a:sig"), BatchCallAction::Execute);
+        // Duplicate at executed=1 should still be SkipDuplicate (not cap).
+        assert_eq!(classify_batch_tool_call(&mut seen, 1, "a:sig"), BatchCallAction::SkipDuplicate);
+        // Only 1 unique call was inserted.
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn classify_distinct_project_files_searches_do_not_collide() {
+        let mut seen = std::collections::HashSet::new();
+        // Two project_files search calls with different queries must both execute.
+        let sig1 = "project_files:search:q=hello";
+        let sig2 = "project_files:search:q=world";
+        assert_eq!(classify_batch_tool_call(&mut seen, 0, sig1), BatchCallAction::Execute);
+        assert_eq!(classify_batch_tool_call(&mut seen, 1, sig2), BatchCallAction::Execute);
+        assert_eq!(seen.len(), 2);
     }
 }
 
