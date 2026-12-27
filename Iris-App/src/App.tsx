@@ -3646,6 +3646,10 @@ function App() {
       ...permissionSettings,
       autoApproveEnabled: next.enabled,
       autoApproveCategories: next.categories,
+      autoRecoverLoopGuard:
+        typeof next.autoRecoverLoopGuard === "boolean"
+          ? next.autoRecoverLoopGuard
+          : permissionSettings.autoRecoverLoopGuard,
       // The master toggle and the "testing" permission mode are two views of Autopilot.
       mode: next.enabled ? "testing" : permissionSettings.mode === "testing" ? "balanced" : permissionSettings.mode,
     });
@@ -13558,6 +13562,18 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     />
                     Allow iterative action chains without repeated prompts
                   </label>
+                  <label
+                    style={{ color: "var(--app-text)", fontSize: 12 }}
+                    title="OFF pauses for Resume when a loop guard trips. ON resets the stuck streak, injects a pivot note, and continues autonomously up to 3 times per turn."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={permissionSettings.autoRecoverLoopGuard}
+                      onChange={(e) => void persistPermissionSettings({ ...permissionSettings, autoRecoverLoopGuard: e.target.checked })}
+                      style={{ marginRight: 6 }}
+                    />
+                    Auto-recover from loop guards (max 3 pivots/turn)
+                  </label>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
@@ -16171,7 +16187,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
             <span className="agent-network-state">{networkEnabled && (!task || task.networkAllowed) ? "Network on" : "Offline"}</span>
             <AutoApprovePopover
-              state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories }}
+              state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories, autoRecoverLoopGuard: permissionSettings.autoRecoverLoopGuard }}
               onChange={updateAutoApproveState}
               onOpenSettings={() => { openSettingsTab("Permissions"); }}
             />

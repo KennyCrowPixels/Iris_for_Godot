@@ -2060,10 +2060,11 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .auto-approve-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-bottom: 8px; }
 .auto-approve-grid label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--app-text); cursor: pointer; }
 .auto-approve-grid label.disabled { opacity: 0.45; cursor: default; }
-.auto-approve-foot { display: flex; align-items: center; gap: 6px; border-top: 1px solid var(--app-border); padding-top: 8px; }
+.auto-approve-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--app-border); padding-top: 8px; }
 .auto-approve-foot .mini-btn { padding: 3px 9px; border: 1px solid var(--app-border); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 11px; font-weight: 650; }
 .auto-approve-foot .mini-btn:hover { border-color: var(--app-accent); }
 .auto-approve-master { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
+.auto-approve-recover { flex: 0 0 100%; display: flex; align-items: center; gap: 6px; padding-top: 6px; border-top: 1px solid rgba(128, 148, 176, 0.16); font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
 .agent-activity { border-top: 1px solid rgba(128, 148, 176, 0.18); padding: 3px 20px; font-size: 11px; color: var(--app-muted); }
 .agent-activity summary { cursor: pointer; }
 .agent-activity ol { max-height: 120px; overflow: auto; margin: 8px 0; padding-left: 18px; }

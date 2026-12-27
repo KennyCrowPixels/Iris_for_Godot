@@ -872,4 +872,24 @@ test("autoRecoverLoopGuard defaults to false and wires into App.tsx persistence"
     popoverSource.includes("autoRecoverLoopGuard"),
     "AutoApprovePopover must include autoRecoverLoopGuard type and default"
   );
+
+  // Verify popover prop forwarding and updateAutoApproveState sync
+  assert.ok(
+    appSource.includes("autoRecoverLoopGuard: permissionSettings.autoRecoverLoopGuard"),
+    "App.tsx must pass autoRecoverLoopGuard into <AutoApprovePopover>"
+  );
+  assert.ok(
+    appSource.includes("next.autoRecoverLoopGuard"),
+    "App.tsx updateAutoApproveState must forward autoRecoverLoopGuard"
+  );
+
+  // Verify Settings -> Permissions renders the matching checkbox
+  assert.ok(
+    appSource.includes("checked={permissionSettings.autoRecoverLoopGuard}"),
+    "Settings -> Permissions must render the autoRecoverLoopGuard checkbox"
+  );
+
+  // Verify popover CSS wraps cleanly and styles the row
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(cssSource.includes(".auto-approve-recover"), "App.css must style .auto-approve-recover");
 });
