@@ -484,6 +484,11 @@ async fn model_budget(
             budget.context_tokens = server_ctx.clamp(2048, 262_144);
         }
     }
+    // Wave 1 PC Part B: on >= 64K contexts, raise the output cap so large
+    // write_file / reasoning turns are never truncated at 4096 tokens.
+    if budget.context_tokens >= 65_536 {
+        budget.output_tokens = budget.output_tokens.max(8192).min(budget.context_tokens / 2);
+    }
     if system.available_memory()<3*1_073_741_824 {
         budget.context_tokens=budget.context_tokens.min(4096);
         budget.output_tokens=budget.output_tokens.min(1024);
@@ -2087,11 +2092,30 @@ pub(super) fn compact_tool_error_detail(value: &Value, limit: usize) -> String {
     let raw = if let Some(err) = value.get("error").and_then(Value::as_str) {
         err.to_string()
     } else if let Some(exit_code) = value.get("exitCode").and_then(Value::as_i64) {
-        let stderr_line = value.get("stderr").and_then(Value::as_str)
-            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()));
-        let stdout_line = value.get("stdout").and_then(Value::as_str)
-            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()));
-        let line = stderr_line.or(stdout_line).unwrap_or("(no output)");
+        // Wave 1 PC Part B: prefer real compiler/test error lines over cargo
+        // progress chatter ("cargo : Checking iris-app...") so Reasoning Log
+        // previews surface the actual failure.
+        let error_line = |s: &str| -> Option<String> {
+            s.lines()
+                .map(str::trim)
+                .find(|l| l.contains("error[") || l.starts_with("error:") || l.contains("FAIL"))
+                .map(String::from)
+        };
+        let stderr_line = value.get("stderr").and_then(Value::as_str).and_then(error_line);
+        let stdout_line = value.get("stdout").and_then(Value::as_str).and_then(error_line);
+        let line = stderr_line
+            .or(stdout_line)
+            .or_else(|| {
+                value.get("stderr").and_then(Value::as_str)
+                    .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(String::from)
+            })
+            .or_else(|| {
+                value.get("stdout").and_then(Value::as_str)
+                    .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(String::from)
+            })
+            .unwrap_or("(no output)".into());
         format!("exitCode={exit_code}: {line}")
     } else {
         String::new()
@@ -3454,6 +3478,24 @@ pub(super) async fn run(
 
                     let tool = call.name.clone();
                     let arguments = call.arguments.clone();
+
+                    // Wave 1 PC Part B: intercept malformed/truncated tool-call JSON
+                    // BEFORE execution so it never trips missing-path or fake
+                    // "File exists" errors from silently-empty arguments.
+                    if crate::openai_provider::is_malformed_tool_arguments(&arguments) {
+                        native_messages.push(tool_result_msg(
+                            &tool,
+                            call.id.as_deref(),
+                            "Tool call JSON arguments were truncated or malformed — do not retry blindly; split large file writes or shorten reasoning before emitting the tool call.".into(),
+                        ));
+                        record_reasoning(
+                            window,
+                            event_name,
+                            &mut task,
+                            &format!("Malformed tool-call JSON for {tool}; returned guidance to model instead of executing."),
+                        );
+                        continue;
+                    }
 
                     // Step 4.2c-12: After the first auto-recovery pivot in this batch,
                     // skip all remaining calls so at most 1 pivot is consumed per turn.
@@ -5514,6 +5556,62 @@ mod tests {
         let bounded = compact_tool_error_detail(&huge, 40);
         assert_eq!(bounded.chars().count(), 40);
         assert!(bounded.ends_with("..."));
+    }
+
+    // Wave 1 PC Part B: cargo progress chatter must never win over real errors.
+    #[test]
+    fn compact_tool_error_detail_prefers_compiler_error_over_cargo_chatter() {
+        let cargo_err = json!({
+            "exitCode": 101,
+            "stdout": "cargo : Checking iris-app v0.1.0\nCompiling iris-app v0.1.0",
+            "stderr": "error[E0277]: `T` doesn't implement `Debug`\n  --> src/lib.rs:10:5"
+        });
+        assert_eq!(
+            compact_tool_error_detail(&cargo_err, 220),
+            "exitCode=101: error[E0277]: `T` doesn't implement `Debug`"
+        );
+
+        // Chatter in stderr, real error only in stdout.
+        let stdout_err = json!({
+            "exitCode": 1,
+            "stdout": "Compiling iris-app\nFAIL src/main.rs",
+            "stderr": "cargo : Compiling iris-app"
+        });
+        assert_eq!(
+            compact_tool_error_detail(&stdout_err, 220),
+            "exitCode=1: FAIL src/main.rs"
+        );
+
+        // Plain "error:" prefix line wins over progress lines.
+        let plain_err = json!({
+            "exitCode": 101,
+            "stderr": "cargo : Checking iris-app\nerror: linker not found"
+        });
+        assert_eq!(
+            compact_tool_error_detail(&plain_err, 220),
+            "exitCode=101: error: linker not found"
+        );
+
+        // No error-like line: fall back to first non-empty line.
+        let no_err = json!({"exitCode": 1, "stderr": "  \nsome warning\nother"});
+        assert_eq!(compact_tool_error_detail(&no_err, 220), "exitCode=1: some warning");
+    }
+
+    // Wave 1 PC Part B: malformed tool-call JSON marker detection.
+    #[test]
+    fn malformed_tool_call_json_marker_is_detected() {
+        let malformed = json!({
+            "__malformed_tool_args": true,
+            "__raw_excerpt": "{\"path\":\"a.rs\",\"content\":\"cut off"
+        });
+        assert!(crate::openai_provider::is_malformed_tool_arguments(&malformed));
+
+        let valid = json!({"path": "a.rs", "content": "fn main() {}"});
+        assert!(!crate::openai_provider::is_malformed_tool_arguments(&valid));
+
+        // Non-bool marker value must not trigger the guard.
+        let odd = json!({"__malformed_tool_args": "yes"});
+        assert!(!crate::openai_provider::is_malformed_tool_arguments(&odd));
     }
 
     #[test]

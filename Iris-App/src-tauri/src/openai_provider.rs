@@ -407,9 +407,19 @@ impl ToolCallAccumulator {
     fn to_value(&self) -> Option<Value> {
         let name = self.name.as_ref()?;
         let id = self.id.as_ref()?;
-        
-        let arguments: Value = serde_json::from_str(&self.arguments)
-            .unwrap_or_else(|_| json!({}));
+
+        let arguments: Value = match serde_json::from_str::<Value>(&self.arguments) {
+            Ok(value) => value,
+            // Wave 1 PC Part B: never silently swallow truncated/malformed streamed
+            // tool-call arguments into `{}`. Emit an explicit marker so the executor
+            // can return a clear tool error instead of tripping missing-path or
+            // fake "File exists" errors from empty arguments.
+            Err(_) if self.arguments.trim().is_empty() => json!({}),
+            Err(_) => json!({
+                "__malformed_tool_args": true,
+                "__raw_excerpt": self.arguments.chars().take(200).collect::<String>(),
+            }),
+        };
 
         Some(json!({
             "id": id,
@@ -420,6 +430,15 @@ impl ToolCallAccumulator {
             }
         }))
     }
+}
+
+/// Wave 1 PC Part B: true when accumulated tool-call arguments carry the
+/// malformed-JSON marker emitted by `ToolCallAccumulator::to_value`.
+pub fn is_malformed_tool_arguments(arguments: &Value) -> bool {
+    arguments
+        .get("__malformed_tool_args")
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 /// Convert Iris message format to OpenAI chat message format.
@@ -947,17 +966,62 @@ mod tests {
         acc.name = Some("test_tool".to_string());
         acc.arguments = "{\"key\": ".to_string();
         
-        // Incomplete JSON falls back to empty object {} (graceful degradation)
+        // Wave 1 PC Part B: incomplete JSON now emits an explicit malformed marker
+        // (with a raw excerpt) instead of silently degrading to {}.
         let value = acc.to_value().unwrap();
         assert_eq!(value["id"], "call_123");
         assert_eq!(value["function"]["name"], "test_tool");
-        assert_eq!(value["function"]["arguments"], json!({})); // Incomplete JSON -> {}
+        assert_eq!(value["function"]["arguments"]["__malformed_tool_args"], json!(true));
+        assert_eq!(value["function"]["arguments"]["__raw_excerpt"], json!("{\"key\": "));
         
         acc.arguments.push_str("\"value\"}");
         let value = acc.to_value().unwrap();
         assert_eq!(value["id"], "call_123");
         assert_eq!(value["function"]["name"], "test_tool");
         assert_eq!(value["function"]["arguments"]["key"], "value");
+        assert!(value["function"]["arguments"].get("__malformed_tool_args").is_none());
+    }
+
+    // Wave 1 PC Part B: truncated streamed tool-call JSON must be flagged, not swallowed.
+    #[test]
+    fn test_tool_call_accumulator_truncated_json_emits_marker() {
+        let mut acc = ToolCallAccumulator::new();
+        acc.id = Some("call_999".to_string());
+        acc.name = Some("write_file".to_string());
+        acc.arguments = "{\"path\":\"a.rs\",\"content\":\"cut off".to_string();
+
+        let value = acc.to_value().unwrap();
+        let args = &value["function"]["arguments"];
+        assert_eq!(args["__malformed_tool_args"], json!(true));
+        assert_eq!(args["__raw_excerpt"], json!("{\"path\":\"a.rs\",\"content\":\"cut off"));
+        assert!(is_malformed_tool_arguments(args));
+    }
+
+    // Wave 1 PC Part B: valid JSON parses normally and is never flagged.
+    #[test]
+    fn test_tool_call_accumulator_valid_json_parses_normally() {
+        let mut acc = ToolCallAccumulator::new();
+        acc.id = Some("call_1000".to_string());
+        acc.name = Some("project_files".to_string());
+        acc.arguments = "{\"action\":\"read\",\"path\":\"src/main.rs\"}".to_string();
+
+        let value = acc.to_value().unwrap();
+        let args = &value["function"]["arguments"];
+        assert_eq!(args["action"], json!("read"));
+        assert_eq!(args["path"], json!("src/main.rs"));
+        assert!(!is_malformed_tool_arguments(args));
+    }
+
+    // Wave 1 PC Part B: truly empty arguments (no JSON emitted at all) stay {}.
+    #[test]
+    fn test_tool_call_accumulator_empty_arguments_stays_empty_object() {
+        let mut acc = ToolCallAccumulator::new();
+        acc.id = Some("call_1001".to_string());
+        acc.name = Some("list_dir".to_string());
+        acc.arguments = String::new();
+
+        let value = acc.to_value().unwrap();
+        assert_eq!(value["function"]["arguments"], json!({}));
     }
 
     #[test]
