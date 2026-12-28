@@ -494,6 +494,38 @@ pub(super) fn normalize_call_project_tool_args(args: &mut Value) {
     }
 }
 
+/// Wave1-pc Part A: a single command output stream larger than this many characters is
+/// archived to disk and replaced inline with a head+tail window.
+const MAX_INLINE_COMMAND_OUTPUT_CHARS: usize = 6_000;
+/// Head/tail window kept inline once a stream is archived.
+const INLINE_COMMAND_HEAD_CHARS: usize = 2_500;
+const INLINE_COMMAND_TAIL_CHARS: usize = 2_500;
+
+/// Wave1-pc Part A: best-effort archive of the full raw stdout+stderr for one `run_command`
+/// call to `<app_data_dir>/cmd_logs/cmd_<unix_ts>_<pid>.log`. Returns the written path, or
+/// `None` when the archive could not be created (logging must never fail the tool call).
+fn archive_command_output(
+    app: &tauri::AppHandle,
+    command: &str,
+    cwd: &std::path::Path,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let dir = app.path().app_data_dir().ok()?.join("cmd_logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("cmd_{secs}_{}.log", std::process::id()));
+    let body = format!(
+        "command: {command}\ncwd: {}\nexit: see transcript\n\n===== STDOUT =====\n{stdout}\n\n===== STDERR =====\n{stderr}\n",
+        cwd.display()
+    );
+    std::fs::write(&path, body).ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
 fn project_for_task(app: &tauri::AppHandle, task: &AgentTask) -> Result<(ProjectDef, RepoProjectStore), String> {
     let store = read_repo_project_store(app);
     let project = store.projects.iter().find(|project| project.enabled && Some(&project.id) == task.project_id.as_ref())
@@ -753,9 +785,16 @@ fn roll_dice_tool(expression: &str, _count: usize, label: Option<String>) -> Res
 fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     let action = string_arg(args, "action")?;
     let explicit_path = ["path", "file_path", "filepath", "file"].iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(str::trim).filter(|v| !v.is_empty());
-    if action == "read" && explicit_path.is_none() {
+    // Wave1-pc Part A: every file-targeting action needs an explicit path. `read` used
+    // to be the only guarded action, so a malformed `write`/`replace`/`apply_diff`/
+    // `delete`/`move` call silently fell through to `relative = "."` and mutated the
+    // project root instead of failing loudly.
+    if matches!(action, "read" | "write" | "replace" | "apply_diff" | "delete" | "move") && explicit_path.is_none() {
         let keys: Vec<String> = args.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-        return Err(format!("action=\"read\" requires a non-empty 'path' file path (received keys: [{}]).", keys.join(", ")));
+        return Err(format!(
+            "action=\"{action}\" requires a non-empty 'path' file path (accepted aliases: path, file_path, filepath, file); received keys: [{}]. Refusing to default to the project root.",
+            keys.join(", ")
+        ));
     }
     let relative = explicit_path.unwrap_or(".");
     let path = resolve_within_root(root, relative)?;
@@ -1482,7 +1521,26 @@ pub(super) async fn execute(
             let result = blocking_call(move|| {
                 Ok(crate::local_command::run_command(&command_clone, &cwd_clone, timeout_secs))
             }).await?;
-            serde_json::to_value(result).map_err(|e| e.to_string())?
+            // Wave1-pc Part A: bound noisy `cargo test` / `git diff` dumps inline and
+            // archive the full raw output to <app_data_dir>/cmd_logs/cmd_<ts>.log so the
+            // transcript stays readable without losing the evidence.
+            let stdout_chars = result.stdout.chars().count();
+            let stderr_chars = result.stderr.chars().count();
+            let needs_archive = stdout_chars > MAX_INLINE_COMMAND_OUTPUT_CHARS || stderr_chars > MAX_INLINE_COMMAND_OUTPUT_CHARS;
+            let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+            if needs_archive {
+                let log_path = archive_command_output(app, &command, &cwd, &result.stdout, &result.stderr);
+                if let Some(ref path) = log_path {
+                    let (stdout, stdout_truncated) = crate::local_command::compact_command_output(&result.stdout, INLINE_COMMAND_HEAD_CHARS, INLINE_COMMAND_TAIL_CHARS);
+                    let (stderr, stderr_truncated) = crate::local_command::compact_command_output(&result.stderr, INLINE_COMMAND_HEAD_CHARS, INLINE_COMMAND_TAIL_CHARS);
+                    value["stdout"] = Value::String(stdout);
+                    value["stderr"] = Value::String(stderr);
+                    value["stdoutTruncatedInline"] = Value::Bool(stdout_truncated);
+                    value["stderrTruncatedInline"] = Value::Bool(stderr_truncated);
+                    value["fullOutputPath"] = Value::String(path.clone());
+                }
+            }
+            value
         }
         _ => return Err("Unsupported project tool".into()),
     }) }.await;
@@ -2194,6 +2252,26 @@ mod dice_and_diff_tests {
         let diff = "<<<<<<< SEARCH\nline2\n=======\nline2 modified\n>>>>>>> REPLACE";
         let modified = apply_multi_hunk_diff(original, diff).unwrap();
         assert_eq!(modified, "line1\r\nline2 modified\r\nline3\r\n");
+    }
+
+    #[test]
+    fn missing_path_is_rejected_for_every_file_targeting_action() {
+        // Wave1-pc Part A: previously only `read` was guarded, so a malformed
+        // write/replace/apply_diff/delete/move call silently targeted the project root.
+        let root = std::env::temp_dir().join(format!("iris_missing_path_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for action in ["read", "write", "replace", "apply_diff", "delete", "move"] {
+            let err = local_files(root.to_str().unwrap(), &serde_json::json!({"action": action, "content": "x"})).unwrap_err();
+            assert!(err.contains(&format!("action=\"{action}\"")), "error must name the action: {err}");
+            assert!(err.contains("requires a non-empty 'path'"), "error must demand a path: {err}");
+            assert!(err.contains("content"), "error must list the received keys: {err}");
+        }
+        // An empty-string path is treated as missing, not defaulted to ".".
+        let err = local_files(root.to_str().unwrap(), &serde_json::json!({"action": "write", "path": "  ", "content": "x"})).unwrap_err();
+        assert!(err.contains("action=\"write\""), "blank path must be rejected: {err}");
+        // Nothing was written to the project root.
+        assert!(!root.join("x").exists(), "guarded action must not touch the project root");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

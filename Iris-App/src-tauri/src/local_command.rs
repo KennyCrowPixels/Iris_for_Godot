@@ -201,6 +201,20 @@ pub fn cap_output(text: &str) -> (String, bool) {
     (capped, true)
 }
 
+/// Wave1-pc Part A: bound a single command output stream to a head + tail window.
+///
+/// Returns `(text, truncated)`. Text that already fits inside the window plus a 120-char
+/// slack (enough for the marker line itself) is passed through untouched, so short
+/// `cargo check` output is never decorated with a truncation banner.
+pub fn compact_command_output(text: &str, head_chars: usize, tail_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= head_chars + tail_chars + 120 { return (text.to_string(), false); }
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_chars)).collect();
+    (format!("{head}\n... [truncated {omitted} chars] ...\n{tail}"), true)
+}
+
 /// Build the environment for the child process, prepending Homebrew and Cargo
 /// paths so non-interactive shells find `cargo`, `node`, etc.
 /// Step 4.2b: Windows-aware — uses USERPROFILE/HOMEPATH and semicolon PATH separator.
@@ -484,6 +498,34 @@ mod tests {
         let (capped, truncated) = cap_output(&huge);
         assert!(truncated);
         assert_eq!(capped.chars().count(), MAX_OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn compact_command_output_passes_short_text_through_untouched() {
+        let short = "cargo : Checking iris-app\nfinished in 0.4s\n";
+        let (out, truncated) = compact_command_output(short, 2500, 2500);
+        assert_eq!(out, short, "short output must not be decorated");
+        assert!(!truncated);
+        // Boundary: exactly head + tail + 120 slack still passes through.
+        let exact = "a".repeat(2500 + 2500 + 120);
+        let (out, truncated) = compact_command_output(&exact, 2500, 2500);
+        assert!(!truncated);
+        assert_eq!(out.chars().count(), exact.chars().count());
+    }
+
+    #[test]
+    fn compact_command_output_keeps_head_and_tail_and_reports_omitted_count() {
+        // 20,000 chars: head 2500 + tail 2500 kept, 15,000 omitted.
+        let long: String = (0..20_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let (out, truncated) = compact_command_output(&long, 2500, 2500);
+        assert!(truncated);
+        assert!(out.starts_with(&long[..2500]), "head must be preserved verbatim");
+        assert!(out.ends_with(&long[long.chars().count() - 2500..]), "tail must be preserved verbatim");
+        assert!(out.contains("... [truncated 15000 chars] ..."), "marker must report the omitted count: {out}");
+        // Empty text never truncates.
+        let (out, truncated) = compact_command_output("", 2500, 2500);
+        assert_eq!(out, "");
+        assert!(!truncated);
     }
 
     #[test]
