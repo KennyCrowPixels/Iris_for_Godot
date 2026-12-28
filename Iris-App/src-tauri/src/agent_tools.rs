@@ -142,20 +142,47 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
         tools.push(schema("ssh_action", "Use linked SSH within its root. Mutation/exec needs approval.", serde_json::json!({"connection_id":{"type":"string"},"action":{"enum":["list","read","write","mkdir","move","delete","exec"]},"arguments":{"type":"object"}}), &["connection_id","action","arguments"]));
     }
     if flags.repos_enabled {
-        tools.push(schema("project_files", "List/search all scoped files with pagination; read line ranges; write, exact replace, or multi-hunk apply_diff with approval. read requires a file path (use list for directories); search requires non-empty query; apply_diff applies SEARCH/REPLACE diffs.", serde_json::json!({
-            "repo_id":{"type":"string"},
-            "action":{"enum":["list","search","read","write","replace","apply_diff","mkdir","move","delete"]},
-            "path":{"type":"string","description":"Relative file path for read/write/replace/apply_diff; directory path for list (never use read on a directory)."},
-            "query":{"type":"string","description":"Required non-empty literal substring for action=\"search\"."},
-            "extension":{"type":"string"},"offset":{"type":"integer","minimum":0},
-            "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"content":{"type":"string"},
-            "old_text":{"type":"string"},"new_text":{"type":"string"},"to":{"type":"string"},"overwrite":{"type":"boolean"},
+        tools.push(schema("read_file", "Read a UTF-8 file slice from the project folder (or a linked repo). Requires a relative file path; never pass a directory.", serde_json::json!({
+            "path":{"type":"string","description":"Relative file path to read (required)."},
+            "start_line":{"type":"integer","minimum":1},
+            "end_line":{"type":"integer","minimum":1},
+            "repo_id":{"type":"string","description":"Optional. Defaults to the active project folder."},
             "worktree_path":{"type":"string"}
-        }), &["repo_id","action"]));
+        }), &["path"]));
+        tools.push(schema("search_files", "Literal substring search across scoped files with pagination. Requires non-empty query.", serde_json::json!({
+            "query":{"type":"string","description":"Required non-empty literal substring to search for."},
+            "path":{"type":"string","description":"Optional subdirectory to scope search."},
+            "extension":{"type":"string"},
+            "offset":{"type":"integer","minimum":0},
+            "repo_id":{"type":"string"},
+            "worktree_path":{"type":"string"}
+        }), &["query"]));
+        tools.push(schema("list_files", "List files and directories inside the project folder (or a linked repo) with pagination.", serde_json::json!({
+            "path":{"type":"string","description":"Optional directory path (defaults to \".\")."},
+            "extension":{"type":"string"},
+            "offset":{"type":"integer","minimum":0},
+            "repo_id":{"type":"string"},
+            "worktree_path":{"type":"string"}
+        }), &[]));
+        tools.push(schema("write_file", "Create or overwrite a file in the project folder (with approval). Requires path and content.", serde_json::json!({
+            "path":{"type":"string","description":"Relative file path to write (required)."},
+            "content":{"type":"string","description":"Full file content (required)."},
+            "overwrite":{"type":"boolean","description":"Set true to replace an existing file."},
+            "repo_id":{"type":"string"},
+            "worktree_path":{"type":"string"}
+        }), &["path","content"]));
+        tools.push(schema("edit_file", "Edit an existing file in the project folder (with approval) using old_text+new_text exact replace, or content containing SEARCH/REPLACE diff blocks.", serde_json::json!({
+            "path":{"type":"string","description":"Relative file path to edit (required)."},
+            "old_text":{"type":"string","description":"Exact text to replace (single replacement)."},
+            "new_text":{"type":"string","description":"Replacement text."},
+            "content":{"type":"string","description":"Optional multi-hunk <<<<<<< SEARCH / ======= / >>>>>>> REPLACE diff block."},
+            "repo_id":{"type":"string"},
+            "worktree_path":{"type":"string"}
+        }), &["path"]));
         if flags.network_enabled {
             tools.push(schema("clone_repository", "Clone HTTPS repo into a linked root after approval; never runs repo code.", serde_json::json!({"repo_id":{"type":"string"},"url":{"type":"string"}}), &["repo_id","url"]));
         }
-        tools.push(schema("codebase_search", "Semantic search over indexed repo code (bge-m3 + Qdrant). Read-only; no approval needed. Returns path:start-end snippets. If empty or offline, fall back to project_files search/read.", serde_json::json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20},"repo_id":{"type":"string"}}), &["query"]));
+        tools.push(schema("codebase_search", "Semantic search over indexed repo code (bge-m3 + Qdrant). Read-only; no approval needed. Returns path:start-end snippets. If empty or offline, fall back to search_files/read_file.", serde_json::json!({"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20},"repo_id":{"type":"string"}}), &["query"]));
     }
     if flags.network_enabled {
         tools.push(schema("read_web_page", "Fetch HTTP(S) page text with source URL; offset reads long documents.", serde_json::json!({"url":{"type":"string"},"offset":{"type":"integer","minimum":0}}), &["url"]));
@@ -192,7 +219,7 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice"|"model_catalog")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"read_file"|"search_files"|"list_files"|"write_file"|"edit_file"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice"|"model_catalog")
 }
 
 /// One entry of the live Rust tool catalog surfaced by the Tools Center.
@@ -216,6 +243,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "project_connections",
     "list_project_tools",
     "project_files",
+    "read_file",
+    "search_files",
+    "list_files",
     "codebase_search",
     "read_web_page",
     "roll_dice",
@@ -228,6 +258,8 @@ const APPROVAL_TOOLS: &[&str] = &[
     "call_project_tool",
     "ssh_action",
     "project_files",
+    "write_file",
+    "edit_file",
     "clone_repository",
     "desktop_action",
     "git_worktree_sandbox",
@@ -254,6 +286,11 @@ pub fn catalog_entries(flags: &SetupFlags) -> Vec<ToolCatalogEntry> {
         ("call_project_tool", "mcp_enabled"),
         ("ssh_action", "mcp_enabled"),
         ("project_files", "repos_enabled"),
+        ("read_file", "repos_enabled"),
+        ("search_files", "repos_enabled"),
+        ("list_files", "repos_enabled"),
+        ("write_file", "repos_enabled"),
+        ("edit_file", "repos_enabled"),
         ("clone_repository", "repos_enabled"),
         ("codebase_search", "repos_enabled"),
         ("read_web_page", "network_enabled"),
@@ -893,7 +930,7 @@ fn extract_web_content(body: &str, content_type: &str, url: &str, offset: usize)
 /// check before any retry of the same path. This pure helper classifies which tools
 /// satisfy that preflight so the retry guard can enforce it deterministically.
 pub(super) fn is_discovery_tool(tool: &str, args: &Value) -> bool {
-    matches!(tool, "project_connections" | "list_project_tools" | "codebase_search")
+    matches!(tool, "project_connections" | "list_project_tools" | "codebase_search" | "list_files" | "search_files")
         || (tool == "project_files" && matches!(
             args.get("action").and_then(Value::as_str),
             Some("list" | "search")
@@ -907,6 +944,8 @@ pub(super) fn requires_plan(tool: &str, args: &Value, tier1_fast_path: bool) -> 
     match tool {
         // An exact-text replace or multi-hunk diff is approved by the user and read back automatically,
         // so it does not also need a multi-step plan; creating, moving or deleting files still does.
+        "read_file" | "search_files" | "list_files" | "edit_file" => false,
+        "write_file" => true,
         "project_files" => !matches!(args["action"].as_str(), Some("list" | "search" | "read" | "replace" | "apply_diff")),
         "ssh_action" => !matches!(args["action"].as_str(), Some("list" | "read")),
         "desktop_action" => args["action"].as_str() != Some("list"),
@@ -1171,31 +1210,52 @@ pub(super) async fn execute(
                 response?
             }
         }
-        "project_files" => {
-            // Sprint 4B-3: When worktree_path is provided, validate it against <app_data_dir>/worktrees/
-            // and scope all file operations relative to that validated worktree instead of the live root.
-            // repo_id "project" (or omitted/empty when a manipulation root is set) targets the
-            // project's own folder directly, without requiring repos_enabled or a linked repo.
-            let repo_id = args.get("repo_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let root: String = if let Some(worktree_path_str) = args.get("worktree_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        "project_files" | "read_file" | "search_files" | "list_files" | "write_file" | "edit_file" => {
+            // Step 4.2d-2: Focused file tools share the same root/approval/local_files path.
+            let mut arguments = args.clone();
+            if tool != "project_files" {
+                let mapped_action = match tool {
+                    "read_file" => "read",
+                    "search_files" => "search",
+                    "list_files" => "list",
+                    "write_file" => "write",
+                    "edit_file" => {
+                        let has_diff = arguments
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains("<<<<<<< SEARCH"));
+                        if has_diff { "apply_diff" } else { "replace" }
+                    }
+                    _ => unreachable!(),
+                };
+                if let Value::Object(ref mut map) = arguments {
+                    map.insert("action".to_string(), serde_json::json!(mapped_action));
+                }
+            }
+            let repo_id = arguments.get("repo_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let root: String = if let Some(worktree_path_str) = arguments.get("worktree_path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let worktrees_base = app.path().app_data_dir().map_err(|e| e.to_string())?.join("worktrees");
                 let candidate = std::path::Path::new(worktree_path_str);
                 validate_sandbox_worktree_path(&worktrees_base, candidate)?.to_string_lossy().to_string()
             } else {
-                linked_root(app,task,&repo_id)?
+                linked_root(app, task, &repo_id)?
             };
-            let action = string_arg(args,"action")?;
-            verifies_state = matches!(action,"list"|"search"|"read");
+            let action = string_arg(&arguments, "action")?.to_string();
+            verifies_state = matches!(action.as_str(), "list" | "search" | "read");
             if !verifies_state {
-                if repo_id != "project" && args.get("worktree_path").is_none() {
+                let targets_project_root = repo_id == "project"
+                    || (repo_id.is_empty()
+                        && effective_project_for_task(app, task)
+                            .ok()
+                            .is_some_and(|(_, eff, _)| !eff.additional_roots.is_empty()));
+                if !targets_project_root && arguments.get("worktree_path").is_none() {
                     return Err("Reference repositories are read-only. Set a project manipulation root to enable approved edits.".into());
                 }
-                if policy_read_only {return Err("This turn is read-only; repository changes are disabled".into());}
-                approve(window,event_name,control,&format!("Local repository {action}"),&args.to_string()).await?;
+                if policy_read_only { return Err("This turn is read-only; repository changes are disabled".into()); }
+                approve(window, event_name, control, &format!("Local repository {action}"), &arguments.to_string()).await?;
                 attempted_mutation = true;
             }
-            let arguments = args.clone();
-            blocking_call(move||local_files(&root,&arguments)).await?
+            blocking_call(move || local_files(&root, &arguments)).await?
         }
         "roll_dice" => {
             // Always-available read-only tool: no approval, no plan, no gating.
@@ -2494,5 +2554,35 @@ mod dice_and_diff_tests {
 
         // Clean up.
         let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
+    fn split_file_tools_dispatch_classification_and_roundtrip() {
+        for name in ["read_file", "search_files", "list_files", "write_file", "edit_file", "project_files"] {
+            assert!(handles(name), "expected handles({name}) == true");
+        }
+        assert!(is_discovery_tool("list_files", &json!({})));
+        assert!(is_discovery_tool("search_files", &json!({"query": "hello"})));
+        assert!(!is_discovery_tool("read_file", &json!({"path": "a.txt"})));
+        assert!(!is_discovery_tool("write_file", &json!({"path": "a.txt", "content": "x"})));
+        assert!(!is_discovery_tool("edit_file", &json!({"path": "a.txt", "old_text": "a", "new_text": "b"})));
+        assert!(!requires_plan("read_file", &json!({"path": "a.txt"}), false));
+        assert!(!requires_plan("edit_file", &json!({"path": "a.txt"}), false));
+        assert!(requires_plan("write_file", &json!({"path": "a.txt", "content": "x"}), false));
+
+        let dir = std::env::temp_dir().join(format!("iris_split_tools_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+
+        assert!(local_files(&root, &json!({"action": "read"})).is_err(), "missing read path must error");
+        assert!(local_files(&root, &json!({"action": "write", "path": "note.txt", "content": "alpha line\nbeta line\n"})).is_ok());
+        let search = local_files(&root, &json!({"action": "search", "query": "beta"})).unwrap();
+        assert_eq!(search["totalMatches"], 1);
+        assert!(local_files(&root, &json!({"action": "replace", "path": "note.txt", "old_text": "beta line", "new_text": "gamma line"})).is_ok());
+        let read = local_files(&root, &json!({"action": "read", "path": "note.txt"})).unwrap();
+        assert!(read["content"].as_str().unwrap().contains("gamma line"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

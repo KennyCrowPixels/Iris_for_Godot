@@ -413,6 +413,7 @@ async fn model_budget(
     // For OpenAI-compatible providers, try to get context from catalog first
     let is_openai_provider = should_use_openai_provider(provider_config);
     let mut catalog_context: Option<usize> = None;
+    let mut server_reported_context: Option<usize> = None;
     
     if is_openai_provider {
         // 1. Ask the OpenAI-compatible server's /models endpoint for this alias's real context window.
@@ -433,6 +434,7 @@ async fn model_budget(
                                 .map(|n| n as usize);
                             if let Some(n) = ctx.filter(|&n| n >= 2048) {
                                 catalog_context = Some(n);
+                                server_reported_context = Some(n);
                             }
                         }
                     }
@@ -475,6 +477,13 @@ async fn model_budget(
     }
     
     let mut budget=ModelBudget::for_capacity(gib, billions, context);
+    // Trust live /models context_length from OpenAI-compatible servers (e.g. Basalt-Ada 98304)
+    // instead of clamping to Ollama's local RAM-tier ceiling.
+    if is_openai_provider {
+        if let Some(server_ctx) = server_reported_context {
+            budget.context_tokens = server_ctx.clamp(2048, 262_144);
+        }
+    }
     if system.available_memory()<3*1_073_741_824 {
         budget.context_tokens=budget.context_tokens.min(4096);
         budget.output_tokens=budget.output_tokens.min(1024);
@@ -727,7 +736,7 @@ fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
     // Step 4.2c-5: project_files results reach the model as raw, unescaped content instead of
     // JSON-escaped blobs. Bounded reads (160-300 lines) get a generous inline ceiling so they
     // survive intact; overlong reads truncate cleanly from the END with a continuation hint.
-    if tool == "project_files" && value.get("error").is_none() {
+    if matches!(tool, "project_files" | "read_file") && value.get("error").is_none() {
         if let Some(content) = value.get("content").and_then(Value::as_str) {
             let ceiling = limit.max(16_000);
             let mut text = format!("File: {}\n", value["path"].as_str().unwrap_or(""));
@@ -1792,7 +1801,7 @@ pub(super) fn batch_compact_observations(native_messages: &mut Vec<Value>, keep:
     for path in active_file_paths {
         if let Some(idx) = native_messages.iter().enumerate().rev()
             .filter(|(_, msg)| msg.get("role").and_then(Value::as_str) == Some("tool"))
-            .filter(|(_, msg)| msg.get("tool_name").and_then(Value::as_str) == Some("project_files"))
+            .filter(|(_, msg)| matches!(msg.get("tool_name").and_then(Value::as_str), Some("project_files" | "read_file")))
             .find(|(_, msg)| {
                 // Check if this is a read action for the target path.
                 msg.get("content").and_then(Value::as_str)
@@ -2018,6 +2027,37 @@ pub(super) fn format_tool_trace_label(tool: &str, args: &Value) -> String {
                     }
                 }
             }
+        }
+        "read_file" => {
+            let path = ["path", "file_path", "filepath", "file"]
+                .iter().find_map(|k| args.get(*k).and_then(Value::as_str)).unwrap_or("?").trim();
+            let range = match (
+                args.get("start_line").and_then(Value::as_u64),
+                args.get("end_line").and_then(Value::as_u64),
+            ) {
+                (Some(s), Some(e)) => format!(":{s}-{e}"),
+                (Some(s), None) => format!(":{s}-"),
+                (None, Some(e)) => format!(":1-{e}"),
+                (None, None) => String::new(),
+            };
+            format!("read_file({path}{range})")
+        }
+        "search_files" => {
+            let query = ["query", "pattern", "text", "term", "regex"]
+                .iter().find_map(|k| args.get(*k).and_then(Value::as_str)).unwrap_or("").trim();
+            format!("search_files(\"{query}\")")
+        }
+        "list_files" => {
+            let path = args.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
+            format!("list_files({path})")
+        }
+        "write_file" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("?").trim();
+            format!("write_file({path})")
+        }
+        "edit_file" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("?").trim();
+            format!("edit_file({path})")
         }
         "run_command" => {
             let cmd = args.get("command")
@@ -2359,7 +2399,7 @@ pub(super) async fn run(
         // add_node, add_resource, update_property, get_scene_tree, etc. directly with flat arguments.
         let built_in_names: Vec<&str> = vec![
             "project_connections", "list_project_tools", "call_project_tool", "ssh_action",
-            "project_files", "clone_repository", "codebase_search", "read_web_page",
+            "project_files", "read_file", "search_files", "list_files", "write_file", "edit_file", "clone_repository", "codebase_search", "read_web_page",
             "desktop_action", "roll_dice", "universal_web_search", "get_current_weather",
             "capture_desktop_screenshot", "bridge_project_action", "read_agent_notes",
             "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model",
@@ -2649,7 +2689,7 @@ pub(super) async fn run(
                 "web" if tools.iter().any(|tool|tool.pointer("/function/name").and_then(Value::as_str)==Some("universal_web_search")) => {
                     // A web-research turn uses only web/utility tools; dropping the project and bridge
                     // tools stops a weak model from thrashing on call_project_tool during research.
-                    tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("project_connections")|Some("list_project_tools")|Some("call_project_tool")|Some("project_files")|Some("ssh_action")|Some("clone_repository")));
+                    tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("project_connections")|Some("list_project_tools")|Some("call_project_tool")|Some("project_files")|Some("read_file")|Some("search_files")|Some("list_files")|Some("write_file")|Some("edit_file")|Some("ssh_action")|Some("clone_repository")));
                     research.set_subject(&need.input);
                     research_next=need.lookup.filter(|action|matches!(action,AgentAction::Tool{tool,..} if agent_research::handles(tool)));
                     // Route every web question through universal parallel research (no specialized weather bypass).
@@ -3187,7 +3227,7 @@ pub(super) async fn run(
                     let mut active_file_paths = HashSet::new();
                     for msg in native_messages.iter().rev().take(32) {
                         if msg.get("role").and_then(Value::as_str) == Some("tool")
-                            && msg.get("tool_name").and_then(Value::as_str) == Some("project_files") {
+                            && matches!(msg.get("tool_name").and_then(Value::as_str), Some("project_files" | "read_file")) {
                             // Extract path from tool arguments if present in content.
                             if let Some(content) = msg.get("content").and_then(Value::as_str) {
                                 // Simple heuristic: look for file paths in the content.
@@ -3426,8 +3466,7 @@ pub(super) async fn run(
                     // Include query/pattern for project_files search so distinct searches never collide.
                     let batch_sig = {
                         let mut sig = format!("{tool}:{}", crate::agent_guards::canonicalize_tool_args(&tool, &arguments));
-                        if tool == "project_files"
-                            && arguments.get("action").and_then(Value::as_str) == Some("search")
+                        if tool == "search_files" || (tool == "project_files" && arguments.get("action").and_then(Value::as_str) == Some("search"))
                         {
                             let q = arguments.get("query")
                                 .or_else(|| arguments.get("pattern"))
@@ -3536,8 +3575,7 @@ pub(super) async fn run(
                     }
 
                     // Step 4.2c-10: Persistent ok:false soft-block (keeps search query distinct even when path is ".").
-                    let search_query_key = if dispatch_tool == "project_files"
-                        && dispatch_args.get("action").and_then(Value::as_str) == Some("search")
+                    let search_query_key = if dispatch_tool == "search_files" || (dispatch_tool == "project_files" && dispatch_args.get("action").and_then(Value::as_str) == Some("search"))
                     {
                         let q = dispatch_args.get("query")
                             .or_else(|| dispatch_args.get("pattern"))
@@ -3597,8 +3635,7 @@ pub(super) async fn run(
                             // Step 2.5: Single bounded truncation fallback — when a file read
                             // returns partial output, allow at most ONE scoped range read before
                             // surfacing the partial-read notice instead of cascading retries.
-                            if tool_result.ok && dispatch_tool == "project_files"
-                                && dispatch_args.get("action").and_then(Value::as_str) == Some("read")
+                            if tool_result.ok && (dispatch_tool == "read_file" || (dispatch_tool == "project_files" && dispatch_args.get("action").and_then(Value::as_str) == Some("read")))
                                 && tool_result.value.get("complete").and_then(Value::as_bool) == Some(false)
                             {
                                 let has_start = dispatch_args.get("start_line").is_some();
@@ -3752,8 +3789,7 @@ pub(super) async fn run(
                             // the model must run ONE lightweight inventory/connection check
                             // (project_connections or project_files list/search) before retrying
                             // the same failed path — no blind repeated reads on a missing path.
-                            let is_path_read_failure = tool == "project_files"
-                                && matches!(dispatch_args.get("action").and_then(Value::as_str), Some("read"))
+                            let is_path_read_failure = (tool == "read_file" || (tool == "project_files" && matches!(dispatch_args.get("action").and_then(Value::as_str), Some("read"))))
                                 && dispatch_args.get("path").and_then(Value::as_str).is_some();
                             if is_path_read_failure && !discovery_done {
                                 let preflight_msg = format!("Read of '{}' failed. Do NOT retry the identical read blindly: first run ONE lightweight discovery check (project_connections, or project_files with action \"list\" or \"search\") to confirm the real path, then retry at most once with a corrected path.", dispatch_args.get("path").and_then(Value::as_str).unwrap_or("?"));
@@ -3920,8 +3956,8 @@ pub(super) async fn run(
                 } else if research.active() && !research.ready() {
                     research_pending=true;
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
-                } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "ssh_action")) {
-                    Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. If an MCP bridge is linked, its tools are listed in the project_connections result: call call_project_tool with that exact connection_id, a listed tool_name, arguments, and effect:read. If no MCP bridge is linked (folder-only project), call project_files with repo_id \"project\" and action list or read and report ONLY what it returns.".into())
+                } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "read_file" | "search_files" | "list_files" | "write_file" | "edit_file" | "ssh_action")) {
+                    Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. If an MCP bridge is linked, its tools are listed in the project_connections result: call call_project_tool with that exact connection_id, a listed tool_name, arguments, and effect:read. If no MCP bridge is linked (folder-only project), call list_files or read_file (repo_id defaults to \"project\") and report ONLY what it returns.".into())
                 } else if !tools.is_empty() && narration_nudges < 3
                     // Sprint 4C-3: Fold the nudge decision into the branch condition so the
                     // non-nudge case falls through to the checklist/completion checks below
@@ -4156,7 +4192,7 @@ pub(super) async fn run(
                                 }
                                 if let Some(observation)=task.observations.last_mut() {
                                     observation.scope=match tool.as_str() {
-                                        "project_files"|"clone_repository"=>format!("repo:{}",arguments.get("repo_id").and_then(Value::as_str).unwrap_or("")),
+                                        "project_files"|"read_file"|"search_files"|"list_files"|"write_file"|"edit_file"|"clone_repository"=>format!("repo:{}",arguments.get("repo_id").and_then(Value::as_str).unwrap_or("")),
                                         "call_project_tool"=>format!("mcp:{}",arguments.get("connection_id").and_then(Value::as_str).unwrap_or("")),
                                         "ssh_action"=>format!("ssh:{}",arguments.get("connection_id").and_then(Value::as_str).unwrap_or("")),
                                         "desktop_action"|"capture_desktop_screenshot"=>"desktop".into(),
@@ -4509,7 +4545,7 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
         // remove it only when neither is available, so it is NEVER advertised when it
         // would immediately fail with "Repository is not enabled and linked to this project".
         if !has_repos && !has_project_folder {
-            tools.retain(|tool| tool.pointer("/function/name").and_then(Value::as_str) != Some("project_files"));
+            tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("project_files"|"read_file"|"search_files"|"list_files"|"write_file"|"edit_file")));
         }
         // Remove clone_repository unless repos are enabled and network is available AND user explicitly requested cloning.
         if !flags.repos_enabled || !flags.network_enabled {

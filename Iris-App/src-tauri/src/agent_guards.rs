@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 /// - All other tools: not a mutation.
 pub fn is_mutation_tool_call(tool: &str, args: &Value) -> bool {
     match tool {
+        "write_file" | "edit_file" => true,
+        "read_file" | "search_files" | "list_files" => false,
         "project_files" => matches!(
             args.get("action").and_then(Value::as_str),
             Some("write" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create")
@@ -172,11 +174,11 @@ impl ToolClass {
 #[allow(dead_code)]
 pub fn canonicalize_tool_args(tool: &str, args: &Value) -> String {
     // Step 4.2c-1: project_files reads with distinct line ranges must not collide.
-    if tool == "project_files" {
+    if matches!(tool, "project_files" | "read_file" | "search_files" | "list_files" | "write_file" | "edit_file") {
         if let Value::Object(map) = args {
             let mut semantic = serde_json::Map::new();
             // Preserve all semantic slice coordinates verbatim.
-            for key in ["action", "path", "repo_id", "start_line", "end_line", "query", "pattern", "page", "offset", "limit", "destination"] {
+            for key in ["action", "path", "file_path", "filepath", "file", "repo_id", "start_line", "end_line", "query", "pattern", "text", "term", "regex", "extension", "page", "offset", "limit", "destination"] {
                 if let Some(value) = map.get(key) {
                     semantic.insert(key.to_string(), value.clone());
                 }
@@ -192,7 +194,7 @@ pub fn canonicalize_tool_args(tool: &str, args: &Value) -> String {
             }
             // If we captured at least the action+path, use the semantic subset;
             // otherwise fall through to full canonicalization.
-            if semantic.contains_key("action") && semantic.contains_key("path") {
+            if tool != "project_files" || (semantic.contains_key("action") && semantic.contains_key("path")) {
                 let raw = serde_json::Value::Object(semantic).to_string();
                 return canonicalize_text(&raw);
             }
@@ -1704,5 +1706,21 @@ mod tests {
             _ => panic!("Expected TripBreaker at the 4th cumulative warning"),
         }
         assert_eq!(guard.total_4d_warnings(), 4);
+    }
+
+    #[test]
+    fn split_file_tools_mutation_and_canonicalization() {
+        assert!(!is_mutation_tool_call("read_file", &json!({"path": "a.rs"})));
+        assert!(!is_mutation_tool_call("search_files", &json!({"query": "foo"})));
+        assert!(!is_mutation_tool_call("list_files", &json!({})));
+        assert!(is_mutation_tool_call("write_file", &json!({"path": "a.rs", "content": "x"})));
+        assert!(is_mutation_tool_call("edit_file", &json!({"path": "a.rs", "old_text": "x", "new_text": "y"})));
+
+        let r1 = canonicalize_tool_args("read_file", &json!({"path": "a.rs", "start_line": 1, "end_line": 80}));
+        let r2 = canonicalize_tool_args("read_file", &json!({"path": "a.rs", "start_line": 81, "end_line": 160}));
+        assert_ne!(r1, r2);
+        let s1 = canonicalize_tool_args("search_files", &json!({"query": "ProjectDef"}));
+        let s2 = canonicalize_tool_args("search_files", &json!({"query": "UserTurnPayload"}));
+        assert_ne!(s1, s2);
     }
 }

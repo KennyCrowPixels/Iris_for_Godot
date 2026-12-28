@@ -935,11 +935,11 @@ pub fn extract_working_ledger_entries(evicted: &[Value]) -> Vec<String> {
                                 },
                             }
                         }
-                        "list_directory" | "list_dir" => match arg_str(&args, "path").or_else(|| arg_str(&args, "directory")) {
+                        "list_directory" | "list_dir" | "list_files" => match arg_str(&args, "path").or_else(|| arg_str(&args, "directory")) {
                             Some(dir) => format!("LIST {}", dir),
                             None => "LIST (unknown directory)".to_string(),
                         },
-                        "codebase_search" | "search_codebase" | "semantic_search" => match arg_str(&args, "query") {
+                        "codebase_search" | "search_codebase" | "semantic_search" | "search_files" => match arg_str(&args, "query") {
                             Some(q) => format!("SEARCH \"{}\"", q),
                             None => "SEARCH (unknown query)".to_string(),
                         },
