@@ -893,3 +893,107 @@ test("autoRecoverLoopGuard defaults to false and wires into App.tsx persistence"
   const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
   assert.ok(cssSource.includes(".auto-approve-recover"), "App.css must style .auto-approve-recover");
 });
+
+test("formatRolePillLabel formats role labels correctly", async () => {
+  const { formatRolePillLabel } = await loadTypescript("../src/components/RoleSelectorPopover.tsx");
+  
+  const roles = [
+    { id: "auto", name: "Auto", badge: "🤖", isBuiltin: true, systemPrompt: "", toolPolicy: "standard", handoffContract: "" },
+    { id: "builder", name: "Builder", badge: "🔨", isBuiltin: true, systemPrompt: "", toolPolicy: "full_build", handoffContract: "" },
+    { id: "reviewer", name: "Reviewer", badge: "👁", isBuiltin: true, systemPrompt: "", toolPolicy: "read_only", handoffContract: "" },
+  ];
+  
+  assert.equal(formatRolePillLabel(roles, "auto", []), "Auto");
+  assert.equal(formatRolePillLabel(roles, "builder", []), "Builder");
+  assert.equal(formatRolePillLabel(roles, "builder", ["reviewer"]), "Builder +1");
+  assert.equal(formatRolePillLabel(roles, "builder", ["reviewer", "auto"]), "Builder +1");
+});
+
+test("toggleSecondaryRole toggles roles correctly and prevents invalid selections", async () => {
+  const { toggleSecondaryRole } = await loadTypescript("../src/components/RoleSelectorPopover.tsx");
+  
+  // Toggle on
+  let result = toggleSecondaryRole("builder", [], "reviewer");
+  assert.deepEqual(result, ["reviewer"]);
+  
+  // Toggle off
+  result = toggleSecondaryRole("builder", ["reviewer"], "reviewer");
+  assert.deepEqual(result, []);
+  
+  // Prevent selecting primary as secondary
+  result = toggleSecondaryRole("builder", [], "builder");
+  assert.deepEqual(result, []);
+  
+  // Prevent selecting "auto" as secondary
+  result = toggleSecondaryRole("builder", [], "auto");
+  assert.deepEqual(result, []);
+  
+  // Deduplicate
+  result = toggleSecondaryRole("builder", ["reviewer"], "researcher");
+  assert.deepEqual(result, ["reviewer", "researcher"]);
+});
+
+test("validateCustomRoleDraft validates role drafts correctly", async () => {
+  const { validateCustomRoleDraft } = await loadTypescript("../src/components/RoleSelectorPopover.tsx");
+  
+  const existingRoles = [
+    { id: "builder", name: "Builder", badge: "🔨", isBuiltin: true, systemPrompt: "", toolPolicy: "full_build", handoffContract: "" },
+  ];
+  
+  // Valid draft
+  const validDraft = { id: "custom_role", name: "Custom Role", systemPrompt: "You are a custom role." };
+  assert.equal(validateCustomRoleDraft(validDraft, existingRoles), null);
+  
+  // Missing ID
+  const missingId = { name: "Test", systemPrompt: "Test" };
+  assert.ok(validateCustomRoleDraft(missingId, existingRoles)?.includes("ID"));
+  
+  // Missing name
+  const missingName = { id: "test", systemPrompt: "Test" };
+  assert.ok(validateCustomRoleDraft(missingName, existingRoles)?.includes("name"));
+  
+  // Missing system prompt
+  const missingPrompt = { id: "test", name: "Test" };
+  assert.ok(validateCustomRoleDraft(missingPrompt, existingRoles)?.includes("prompt"));
+  
+  // Prevent overwriting built-in role
+  const builtinOverwrite = { id: "builder", name: "Hijacked", systemPrompt: "Evil" };
+  assert.ok(validateCustomRoleDraft(builtinOverwrite, existingRoles)?.includes("built-in"));
+});
+
+test("RoleSelectorPopover is wired into App.tsx with role state and payload", async () => {
+  const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  
+  // Verify import exists
+  assert.ok(appSource.includes('import { RoleSelectorPopover'), "App.tsx must import RoleSelectorPopover");
+  
+  // Verify state variables exist
+  assert.ok(appSource.includes("const [roles, setRoles]"), "App.tsx must have roles state");
+  assert.ok(appSource.includes("const [tabRoleOverrides, setTabRoleOverrides]"), "App.tsx must have tabRoleOverrides state");
+  
+  // Verify RoleSelectorPopover is mounted
+  assert.ok(appSource.includes("<RoleSelectorPopover"), "App.tsx must render RoleSelectorPopover");
+  
+  // Verify payload includes role fields
+  assert.ok(appSource.includes("primary_role_id:"), "App.tsx payload must include primary_role_id");
+  assert.ok(appSource.includes("secondary_role_ids:"), "App.tsx payload must include secondary_role_ids");
+  
+  // Verify ProjectDef type includes role fields
+  assert.ok(appSource.includes("primaryRoleId?:"), "ProjectDef type must include primaryRoleId");
+  assert.ok(appSource.includes("secondaryRoleIds?:"), "ProjectDef type must include secondaryRoleIds");
+});
+
+test("App.css styles RoleSelectorPopover and fixes Reasoning Log modal overflow", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  
+  // Verify RoleSelectorPopover styles exist
+  assert.ok(cssSource.includes(".role-selector-wrap"), "App.css must style .role-selector-wrap");
+  assert.ok(cssSource.includes(".role-selector-pill"), "App.css must style .role-selector-pill");
+  assert.ok(cssSource.includes(".role-selector-popover"), "App.css must style .role-selector-popover");
+  
+  // Verify Reasoning Log modal overflow fix
+  assert.ok(cssSource.includes("max-height: 85vh"), "autonomous-modal must have max-height: 85vh");
+  assert.ok(cssSource.includes("display: flex"), "autonomous-modal must use flex display");
+  assert.ok(cssSource.includes("flex-direction: column"), "autonomous-modal must use column direction");
+  assert.ok(cssSource.includes("overflow-y: auto"), "autonomous-modal-body must have overflow-y: auto");
+});

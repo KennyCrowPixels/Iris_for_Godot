@@ -515,8 +515,9 @@ button {
 
 .autonomous-modal {
   width: min(760px, 94vw);
-  max-height: 82vh;
-  overflow: auto;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--app-border, #4f5c6e);
   border-radius: 12px;
   background: var(--app-panel-bg, #151d28);
@@ -536,8 +537,9 @@ button {
   font-family: Consolas, monospace;
   font-size: 12px;
   line-height: 1.45;
-  max-height: 240px;
-  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .autonomous-telemetry-table {
@@ -2065,6 +2067,25 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .auto-approve-foot .mini-btn:hover { border-color: var(--app-accent); }
 .auto-approve-master { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
 .auto-approve-recover { flex: 0 0 100%; display: flex; align-items: center; gap: 6px; padding-top: 6px; border-top: 1px solid rgba(128, 148, 176, 0.16); font-size: 11px; font-weight: 650; color: var(--app-text); cursor: pointer; }
+/* Step 4.3b: Role selector popover styles */
+.role-selector-wrap { position: relative; flex-shrink: 0; }
+.role-selector-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.role-selector-pill.on { border-color: var(--app-accent); color: var(--app-accent); background: rgba(var(--app-accent-rgb), 0.1); }
+.role-selector-pill:hover { border-color: var(--app-accent); }
+.role-selector-popover { position: absolute; bottom: calc(100% + 8px); right: 0; left: auto; z-index: 200; width: 320px; max-width: calc(100vw - 24px); padding: 10px 12px; border: 1px solid var(--app-border); border-radius: 8px; background: var(--app-panel-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
+.role-selector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 700; color: var(--app-text); }
+.role-selector-gear { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--app-border); border-radius: 5px; background: transparent; color: var(--app-text); padding: 0; }
+.role-selector-gear:hover { background: rgba(var(--app-accent-rgb), 0.1); border-color: var(--app-accent); }
+.role-selector-section { margin-bottom: 10px; }
+.role-selector-label { display: block; font-size: 11px; font-weight: 650; color: var(--app-text); margin-bottom: 4px; }
+.role-selector-select { width: 100%; padding: 6px 8px; border: 1px solid var(--app-border); border-radius: 6px; background: var(--app-input-bg); color: var(--app-text); font-size: 12px; }
+.role-selector-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.role-selector-chip { padding: 4px 8px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-muted); font-size: 11px; cursor: pointer; }
+.role-selector-chip.active { border-color: var(--app-accent); color: var(--app-accent); background: rgba(var(--app-accent-rgb), 0.1); }
+.role-selector-chip:hover { border-color: var(--app-accent); }
+.role-selector-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--app-border); padding-top: 8px; }
+.role-selector-foot .mini-btn { padding: 3px 9px; border: 1px solid var(--app-border); border-radius: 5px; background: var(--app-surface); color: var(--app-text); font-size: 11px; font-weight: 650; }
+.role-selector-foot .mini-btn:hover { border-color: var(--app-accent); }
 .agent-activity { border-top: 1px solid rgba(128, 148, 176, 0.18); padding: 3px 20px; font-size: 11px; color: var(--app-muted); }
 .agent-activity summary { cursor: pointer; }
 .agent-activity ol { max-height: 120px; overflow: auto; margin: 8px 0; padding-left: 18px; }

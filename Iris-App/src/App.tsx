@@ -57,6 +57,7 @@ import { RuntimesManagerPanel } from "./components/RuntimesManagerPanel";
 import { ModelRecommendationsPanel } from "./components/ModelRecommendationsPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AutoApprovePopover, DEFAULT_AUTO_APPROVE_STATE, autoApproveGrantedCount, permissionModeIsActive, type AutoApproveState } from "./components/AutoApprovePopover";
+import { RoleSelectorPopover, toggleSecondaryRole, validateCustomRoleDraft, type RoleDefinition } from "./components/RoleSelectorPopover";
 import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { ThinkingDots } from "./components/ThinkingDots";
@@ -630,6 +631,8 @@ type UserTurnPayload = {
   associated_project_id?: string | null;
   network_allowed?: boolean;
   resume_task?: boolean;
+  primary_role_id?: string;
+  secondary_role_ids?: string[];
 };
 
 type AgentTaskProgress = {
@@ -2467,6 +2470,10 @@ type ProjectDef = {
   modelOverride?: string;
   /** Step 4.2: ids of other projects appended flatly into this one (cycle-safe union). */
   appendedProjectIds?: string[];
+  /** Step 4.3b: default primary role for turns in this project. */
+  primaryRoleId?: string;
+  /** Step 4.3b: default secondary roles (lenses) stacked on top of primary. */
+  secondaryRoleIds?: string[];
 };
 
 type RepoProjectStore = {
@@ -3517,6 +3524,8 @@ function App() {
   const completionSoundRef = useRef<boolean>(true);
   const chatFontScaleRef = useRef<number>(100);
   const [repoStore, setRepoStore] = useState<RepoProjectStore>({ repos: [], mcps: [], sshs: [], projects: [], tools: [] });
+  const [roles, setRoles] = useState<RoleDefinition[]>([]);
+  const [tabRoleOverrides, setTabRoleOverrides] = useState<Record<number, { primaryRoleId?: string; secondaryRoleIds?: string[] }>>({});
   const [projectDescriptionDrafts, setProjectDescriptionDrafts] = useState<Record<string, string>>({});
   const [projectManipulationRootDrafts, setProjectManipulationRootDrafts] = useState<Record<string, string>>({});
   const [projectDescriptionDirty, setProjectDescriptionDirty] = useState<Record<string, boolean>>({});
@@ -5278,6 +5287,8 @@ function App() {
                       p?.appendedProjectIds ?? p?.appended_project_ids,
                       String(p?.id ?? ""),
                     ),
+                    primaryRoleId: String(p?.primaryRoleId ?? p?.primary_role_id ?? "auto"),
+                    secondaryRoleIds: Array.isArray(p?.secondaryRoleIds ?? p?.secondary_role_ids) ? (p?.secondaryRoleIds ?? p?.secondary_role_ids).map(String) : [],
                   }))
                 : [],
               tools: Array.isArray((store as any).tools)
@@ -5286,6 +5297,26 @@ function App() {
             });
           }
         } catch {}
+
+        // Step 4.3b: Load roles on startup (safe fallback to minimal auto role if offline/mocked)
+        try {
+          const rolesList = await invoke<RoleDefinition[]>("list_roles");
+          setRoles(Array.isArray(rolesList) ? rolesList : []);
+        } catch {
+          // Safe fallback: minimal auto role for offline/mocked environments
+          setRoles([
+            {
+              id: "auto",
+              name: "Auto",
+              badge: "🤖",
+              isBuiltin: true,
+              systemPrompt: "",
+              toolPolicy: "standard",
+              handoffContract: "",
+              optionalModelOverride: null,
+            },
+          ]);
+        }
 
         try {
           const cfg = await invoke<any>("get_model_config");
@@ -6482,9 +6513,17 @@ function App() {
       unlisten = await subscribeRustTurn(requestTabId);
       updateTabMessages(requestTabId, (messages) => updateMessagesAppendUser(messages, inputText || "Attached image", images));
       if (inputText) updateTabPromptHistory(requestTabId, inputText);
+      // Step 4.3b: Resolve role override for this tab (fall back to project default)
+      const tabOverride = tabRoleOverrides[requestTabId];
+      const project = repoStore.projects.find((p) => p.id === projectId);
+      const primaryRoleId = tabOverride?.primaryRoleId ?? project?.primaryRoleId ?? "auto";
+      const secondaryRoleIds = tabOverride?.secondaryRoleIds ?? project?.secondaryRoleIds ?? [];
+      
       const payload: UserTurnPayload = {
         tab_id: requestTabId, input_text: inputText, images,
         associated_project_id: projectId, network_allowed: networkAllowed, resume_task: resumeTask,
+        primary_role_id: primaryRoleId,
+        secondary_role_ids: secondaryRoleIds,
       };
       await invoke("submit_turn", { payload });
       const pending = rustDeltaQueueByTabRef.current[requestTabId] || "";
@@ -13623,6 +13662,128 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </button>
                 </div>
               </div>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <h3 style={{ marginTop: 0 }}>Roles Manager</h3>
+              <p>Manage built-in and custom roles for specialized agent behavior. Built-in roles cannot be deleted.</p>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Available Roles</label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {roles.map(role => (
+                    <div key={role.id} style={{ border: "1px solid var(--app-border)", borderRadius: 6, padding: 8, background: isLightMode ? "rgba(255,255,255,0.08)" : "transparent" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                        <strong style={{ fontSize: 13, color: "var(--app-text)" }}>{role.name} {role.isBuiltin && "(built-in)"}</strong>
+                        {!role.isBuiltin && (
+                          <button
+                            className="setup-btn"
+                            onClick={async () => {
+                              try {
+                                await invoke("delete_custom_role", { roleId: role.id });
+                                const updated = await invoke<RoleDefinition[]>("list_roles");
+                                setRoles(updated);
+                                showRuntimeToast(`Deleted role "${role.name}"`, 2500);
+                              } catch (error) { showRuntimeToast(String(error)); }
+                            }}
+                            style={{ padding: "3px 8px", fontSize: 11 }}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: isLightMode ? "#526272" : "#9da8b8", marginBottom: 4 }}>
+                        ID: {role.id} | Policy: {role.toolPolicy}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--app-text)", whiteSpace: "pre-wrap", maxHeight: 60, overflowY: "auto" }}>
+                        {role.systemPrompt.substring(0, 200)}{role.systemPrompt.length > 200 ? "..." : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>New / Edit Custom Role</label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <input
+                    type="text"
+                    placeholder="Role ID (slug, e.g. my_custom_role)"
+                    id="custom-role-id"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Role Name (e.g. My Custom Role)"
+                    id="custom-role-name"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Badge (emoji or short text)"
+                    id="custom-role-badge"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <select
+                    id="custom-role-policy"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="read_only">Read Only</option>
+                    <option value="full_build">Full Build</option>
+                  </select>
+                  <textarea
+                    id="custom-role-prompt"
+                    placeholder="System Prompt (instructions for the agent)"
+                    rows={4}
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12, resize: "vertical" }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Handoff Contract (optional)"
+                    id="custom-role-handoff"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Optional Model Override (e.g. gpt-4, claude-3-opus)"
+                    id="custom-role-model"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <button
+                    className="setup-btn primary"
+                    onClick={async () => {
+                      const id = (document.getElementById("custom-role-id") as HTMLInputElement)?.value?.trim() || "";
+                      const name = (document.getElementById("custom-role-name") as HTMLInputElement)?.value?.trim() || "";
+                      const badge = (document.getElementById("custom-role-badge") as HTMLInputElement)?.value?.trim() || "🤖";
+                      const toolPolicy = ((document.getElementById("custom-role-policy") as HTMLSelectElement)?.value || "standard") as RoleDefinition["toolPolicy"];
+                      const systemPrompt = (document.getElementById("custom-role-prompt") as HTMLTextAreaElement)?.value?.trim() || "";
+                      const handoffContract = (document.getElementById("custom-role-handoff") as HTMLInputElement)?.value?.trim() || "";
+                      const optionalModelOverride = (document.getElementById("custom-role-model") as HTMLInputElement)?.value?.trim() || null;
+
+                      const draft: Partial<RoleDefinition> = { id, name, badge, isBuiltin: false, systemPrompt, toolPolicy, handoffContract, optionalModelOverride };
+                      const error = validateCustomRoleDraft(draft, roles);
+                      if (error) { showRuntimeToast(error, 3000); return; }
+
+                      try {
+                        await invoke("save_custom_role", { role: draft });
+                        const updated = await invoke<RoleDefinition[]>("list_roles");
+                        setRoles(updated);
+                        showRuntimeToast(`Saved role "${name}"`, 2500);
+                        // Clear form
+                        (document.getElementById("custom-role-id") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-name") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-badge") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-prompt") as HTMLTextAreaElement).value = "";
+                        (document.getElementById("custom-role-handoff") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-model") as HTMLInputElement).value = "";
+                      } catch (error) { showRuntimeToast(String(error)); }
+                    }}
+                  >
+                    Save Custom Role
+                  </button>
+                </div>
+              </div>
+            </div>
             </div>
           )}
           {currentTab?.type === "settings" && settingsTab === "Memory" && (
@@ -14216,6 +14377,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       sshIds: [],
                       connectionPriority: [],
                       appendedProjectIds: [],
+                      primaryRoleId: "auto",
+                      secondaryRoleIds: [],
                     };
                     // Newest-first: prepend so the new card is visible without scrolling.
                     await persistRepoStore(prependProject(repoStore, p));
@@ -14579,6 +14742,63 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                           {repoStore.projects.length <= 1 && (
                             <div style={{ fontSize: 12, color: "#9d9d9d" }}>Create another project to append it flatly here.</div>
                           )}
+                        </div>
+                      </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                          Default Primary Role
+                          <span style={{ color: isLightMode ? "#4b627a" : "#9fb2c9", fontWeight: 400 }}> — role used for turns in this project by default.</span>
+                        </div>
+                        <select
+                          value={project.primaryRoleId || "auto"}
+                          onChange={async (e) => {
+                            await persistRepoStore({
+                              ...repoStore,
+                              projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, primaryRoleId: e.target.value } : p),
+                            });
+                          }}
+                          style={{ width: "100%", padding: "6px 8px", border: "1px solid var(--app-border)", borderRadius: 6, background: "var(--app-surface)", color: "var(--app-text)", fontSize: 12 }}
+                        >
+                          <option value="auto">Auto (no specialization)</option>
+                          {roles.filter(role => role.id !== "auto").map(role => (
+                            <option key={role.id} value={role.id}>
+                              {role.name} ({role.toolPolicy})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                          Default Secondary Roles
+                          <span style={{ color: isLightMode ? "#4b627a" : "#9fb2c9", fontWeight: 400 }}> — lenses stacked on top of the primary role.</span>
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          {roles.filter(r => r.id !== (project.primaryRoleId || "auto") && r.id !== "auto").map(role => {
+                            const secondaryIds = project.secondaryRoleIds || [];
+                            const isChecked = secondaryIds.includes(role.id);
+                            return (
+                              <label key={role.id} style={{ fontSize: 12, color: "var(--app-text)", border: "1px solid var(--app-border)", borderRadius: 6, padding: "4px 8px", background: isLightMode ? "rgba(255,255,255,0.12)" : "transparent" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={async (e) => {
+                                    const checked = e.target.checked;
+                                    const nextSecondary = checked
+                                      ? Array.from(new Set([...secondaryIds, role.id]))
+                                      : secondaryIds.filter((id: string) => id !== role.id);
+                                    await persistRepoStore({
+                                      ...repoStore,
+                                      projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, secondaryRoleIds: nextSecondary } : p),
+                                    });
+                                  }}
+                                  style={{ marginRight: 6 }}
+                                />
+                                {role.name}
+                              </label>
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -16186,6 +16406,37 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!!progress?.totalSteps && <span className="agent-progress-count">{progress.completedSteps || 0}/{progress.totalSteps} steps</span>}
             {!!progress?.actions && <span className="agent-progress-count">{progress.actions} actions</span>}
             <span className="agent-network-state">{networkEnabled && (!task || task.networkAllowed) ? "Network on" : "Offline"}</span>
+            <RoleSelectorPopover
+              roles={roles}
+              primaryRoleId={tabRoleOverrides[activeTab]?.primaryRoleId ?? activeProject?.primaryRoleId ?? "auto"}
+              secondaryRoleIds={tabRoleOverrides[activeTab]?.secondaryRoleIds ?? activeProject?.secondaryRoleIds ?? []}
+              onPrimaryChange={(roleId) => {
+                setTabRoleOverrides((prev) => ({
+                  ...prev,
+                  [activeTab]: { ...prev[activeTab], primaryRoleId: roleId },
+                }));
+              }}
+              onSecondaryToggle={(roleId) => {
+                const current = tabRoleOverrides[activeTab]?.secondaryRoleIds ?? activeProject?.secondaryRoleIds ?? [];
+                const next = toggleSecondaryRole(
+                  tabRoleOverrides[activeTab]?.primaryRoleId ?? activeProject?.primaryRoleId ?? "auto",
+                  current,
+                  roleId,
+                );
+                setTabRoleOverrides((prev) => ({
+                  ...prev,
+                  [activeTab]: { ...prev[activeTab], secondaryRoleIds: next },
+                }));
+              }}
+              onReset={() => {
+                setTabRoleOverrides((prev) => {
+                  const next = { ...prev };
+                  delete next[activeTab];
+                  return next;
+                });
+              }}
+              onOpenSettings={() => { openSettingsTab("Permissions"); }}
+            />
             <AutoApprovePopover
               state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories, autoRecoverLoopGuard: permissionSettings.autoRecoverLoopGuard }}
               onChange={updateAutoApproveState}
