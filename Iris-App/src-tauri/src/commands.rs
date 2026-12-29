@@ -52,6 +52,12 @@ pub struct UserTurnPayload {
   pub network_allowed: Option<bool>,
   #[serde(default)]
   pub resume_task: bool,
+  /// Step 4.3a-2a: primary role for this turn; defaults to "auto".
+  #[serde(default = "default_primary_role_id")]
+  pub primary_role_id: String,
+  /// Step 4.3a-2a: secondary roles for this turn; defaults to empty.
+  #[serde(default)]
+  pub secondary_role_ids: Vec<String>,
 }
 
 fn deserialize_project_association<'de, Deserializer: serde::Deserializer<'de>>(
@@ -4949,6 +4955,12 @@ pub struct ProjectDef {
   /// JSON without this field deserializes to an empty vec.
   #[serde(default)]
   pub appended_project_ids: Vec<String>,
+  /// Step 4.3a-2a: primary role id for this project; defaults to "auto".
+  #[serde(default = "default_primary_role_id")]
+  pub primary_role_id: String,
+  /// Step 4.3a-2a: secondary role ids for this project; defaults to empty.
+  #[serde(default)]
+  pub secondary_role_ids: Vec<String>,
 }
 
 /// Step 4.2 (v0.5.2-alpha.0): the flat, equal-level union of a host project and every
@@ -4974,6 +4986,10 @@ pub instructions: String,
 pub dataweb_project_ids: Vec<String>,
 /// Manipulation roots contributed by the chain (host root first).
 pub additional_roots: Vec<String>,
+/// Step 4.3a-2a: primary role id from the host project (first in BFS chain).
+pub primary_role_id: String,
+/// Step 4.3a-2a: deduplicated union of secondary role ids across the whole chain (host-first order).
+pub secondary_role_ids: Vec<String>,
 }
 
 /// Cycle-safe BFS over `appended_project_ids`. A visited set guarantees `A -> B -> A`
@@ -4992,10 +5008,12 @@ while let Some(current_id) = if queue.is_empty() { None } else { Some(queue.remo
   if effective.project_id.is_empty() {
     effective.project_id = project.id.clone();
     effective.project_name = project.name.clone();
+    effective.primary_role_id = project.primary_role_id.clone();
   }
   push_unique(&mut effective.repo_ids, &project.repo_ids);
   push_unique(&mut effective.bridge_ids, &project.mcp_ids);
   push_unique(&mut effective.ssh_ids, &project.ssh_ids);
+  push_unique(&mut effective.secondary_role_ids, &project.secondary_role_ids);
   if project.dataweb_enabled {
     for repo_id in project.repo_ids.iter() {
       push_unique(&mut effective.dataweb_project_ids, std::slice::from_ref(repo_id));
@@ -5033,6 +5051,9 @@ for value in values {
 }
 
 fn default_true_flag() -> bool { true }
+
+/// Step 4.3a-2a: default primary role id when omitted from JSON.
+fn default_primary_role_id() -> String { "auto".to_string() }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -12221,6 +12242,8 @@ mod project_model_override_tests {
             ssh_ids: vec![],
             connection_priority: vec![],
             model_override: Some("qwen4-planner-256k:latest".to_string()),
+            primary_role_id: "auto".to_string(),
+            secondary_role_ids: Vec::new(),
             ..Default::default()
         });
         // Simulate a global config with a different organizer_model.
@@ -12441,5 +12464,59 @@ mod appended_project_tests {
         let effective = resolve_effective_project("missing", &projects);
         assert!(effective.project_id.is_empty());
         assert!(effective.repo_ids.is_empty());
+    }
+
+    #[test]
+    fn serde_defaults_for_role_fields_when_omitted() {
+        // ProjectDef with omitted role fields must default to "auto" and empty vec.
+        let legacy_json = r#"{
+            "id": "proj_legacy_roles",
+            "name": "Legacy Roles Project",
+            "enabled": true,
+            "description": "Old project before role fields existed",
+            "manipulationRootPath": "/tmp/legacy_roles",
+            "datawebEnabled": true,
+            "repoIds": [],
+            "entryIds": [],
+            "mcpIds": [],
+            "sshIds": [],
+            "connectionPriority": []
+        }"#;
+        let project: ProjectDef = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(project.primary_role_id, "auto", "ProjectDef must default primary_role_id to auto");
+        assert!(project.secondary_role_ids.is_empty(), "ProjectDef must default secondary_role_ids to empty");
+
+        // UserTurnPayload with omitted role fields must default to "auto" and empty vec.
+        let turn_json = r#"{
+            "tab_id": 42,
+            "input_text": "hello roles",
+            "images": []
+        }"#;
+        let turn: UserTurnPayload = serde_json::from_str(turn_json).unwrap();
+        assert_eq!(turn.primary_role_id, "auto", "UserTurnPayload must default primary_role_id to auto");
+        assert!(turn.secondary_role_ids.is_empty(), "UserTurnPayload must default secondary_role_ids to empty");
+    }
+
+    #[test]
+    fn resolve_effective_project_merges_secondary_roles_flatly() {
+        // A -> B -> C with overlapping secondary roles: merged union stays deduplicated.
+        let mut proj_a = project("a", "A", &["r1"], &[], &[], &["b"], "A desc", "/ra");
+        proj_a.primary_role_id = "primary_a".to_string();
+        proj_a.secondary_role_ids = vec!["role1".to_string(), "role2".to_string()];
+        
+        let mut proj_b = project("b", "B", &["r2"], &[], &[], &["c"], "B desc", "/rb");
+        proj_b.secondary_role_ids = vec!["role2".to_string(), "role3".to_string()];
+        
+        let mut proj_c = project("c", "C", &["r3"], &[], &[], &[], "C desc", "/rc");
+        proj_c.secondary_role_ids = vec!["role3".to_string(), "role4".to_string()];
+        
+        let projects = vec![proj_a, proj_b, proj_c];
+        let effective = resolve_effective_project("a", &projects);
+        
+        // Primary role from host project must be preserved.
+        assert_eq!(effective.primary_role_id, "primary_a", "Effective must keep host project's primary_role_id");
+        
+        // Secondary roles must be merged flatly without duplicates, preserving order.
+        assert_eq!(effective.secondary_role_ids, vec!["role1", "role2", "role3", "role4"]);
     }
 }
