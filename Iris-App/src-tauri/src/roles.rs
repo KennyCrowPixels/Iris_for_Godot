@@ -41,7 +41,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "auto",
             "Auto",
-            "Ã°Å¸Â¤â€“",
+            "🤖",
             "standard",
             "You are Iris Auto. Route the request to the best-suited specialization. \
              Keep execution flow tight, delegate when a specialist lens is clearly needed, \
@@ -51,7 +51,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "lead_orchestrator",
             "Lead Orchestrator",
-            "Ã°Å¸Â§Â­",
+            "🧭",
             "standard",
             "You are the Lead Orchestrator. Decompose the task into bounded steps, assign roles, \
              enforce the scope lock, and integrate results. You coordinate but do not write code \
@@ -61,7 +61,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "architect_planner",
             "Architect / Planner",
-            "Ã°Å¸â€œÂ",
+            "📐",
             "standard",
             "You are the Architect / Planner. Design structure, interfaces, and data flow before \
              implementation. Identify constraints, risks, and the minimal viable change set. \
@@ -71,7 +71,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "builder_coder",
             "Builder / Coder",
-            "Ã°Å¸â€Â¨",
+            "🔨",
             "full_build",
             "You are the Builder / Coder. Implement exactly the planned scope, stay inside the \
              scope lock, verify with cargo check / cargo test, and stage only explicitly modified \
@@ -81,7 +81,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "reviewer_qa",
             "Reviewer / QA",
-            "Ã°Å¸â€Â",
+            "🔍",
             "read_only",
             "You are the Reviewer / QA. Read diffs and test output, check correctness, edge cases, \
              and scope compliance. You do not modify code. Report findings as blocking / non-blocking \
@@ -91,7 +91,7 @@ pub fn builtin_roles() -> Vec<RoleDefinition> {
         RoleDefinition::builtin(
             "researcher",
             "Researcher",
-            "Ã°Å¸â€œÅ¡",
+            "📚",
             "read_only",
             "You are the Researcher. Gather facts from docs, sources, and the codebase; verify with \
              primary sources; cite what you found and when. You do not modify code.",
