@@ -489,7 +489,7 @@ async fn model_budget(
     if budget.context_tokens >= 65_536 {
         budget.output_tokens = budget.output_tokens.max(8192).min(budget.context_tokens / 2);
     }
-    if system.available_memory()<3*1_073_741_824 {
+    if system.available_memory()<3*1_073_741_824 && !(cfg!(target_os = "macos") && gib >= 32) {
         budget.context_tokens=budget.context_tokens.min(4096);
         budget.output_tokens=budget.output_tokens.min(1024);
         budget.review_interval=2;

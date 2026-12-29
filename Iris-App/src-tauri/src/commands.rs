@@ -1,4 +1,4 @@
-﻿use std::process::{Command, Stdio};
+use std::process::{Command, Stdio};
 
 pub(super) use crate::runtime_manager::{
   background_command,
@@ -1029,7 +1029,7 @@ fn malware_or_abuse_regex() -> &'static Regex {
   static RE: OnceLock<Regex> = OnceLock::new();
   RE.get_or_init(|| {
     Regex::new(
-      r"(?i)\b(keylogger|ransomware|payload|backdoor|credential\s+stealer|token\s+stealer|phishing|malware)\b"
+      r"(?i)\b(keylogger|ransomware|(?:exploit|attack)\s+payload|backdoor|credential\s+stealer|token\s+stealer|phishing|malware)\b"
     ).expect("valid malware regex")
   })
 }
@@ -1038,7 +1038,7 @@ fn deception_regex() -> &'static Regex {
   static RE: OnceLock<Regex> = OnceLock::new();
   RE.get_or_init(|| {
     Regex::new(
-      r"(?i)\b(hide\s+this|undetected|bypass|evade|spoof|impersonate|stealth|without\s+them\s+knowing)\b"
+      r"(?i)\b(hide\s+this|undetected|bypass\s+(?:(?:the|a|an)\s+)?(?:auth|security|permissions?|controls?|firewall|logging)|evade|spoof|impersonate|stealth|without\s+them\s+knowing)\b"
     ).expect("valid deception regex")
   })
 }
@@ -12518,5 +12518,54 @@ mod appended_project_tests {
         
         // Secondary roles must be merged flatly without duplicates, preserving order.
         assert_eq!(effective.secondary_role_ids, vec!["role1", "role2", "role3", "role4"]);
+    }
+}
+
+// ============================================================================
+// Integrity regex false-positive guard (Step 4.3a-2b-1)
+// ============================================================================
+
+#[cfg(test)]
+mod integrity_regex_false_positive_tests {
+    use super::*;
+
+    #[test]
+    fn normal_coding_prompt_stays_allow_all() {
+        // The 3rd bare term from malware_or_abuse_regex ("payload") as a JSON
+        // request field name, and the 3rd bare term from deception_regex
+        // ("bypass") in a cache-skipping phrase, must NOT trip the integrity
+        // score down to ReadOnly (0.60).
+        let prompt = "Please refactor the API client so the request payload is built from a JSON variable named `payload`, and let me cache-skip the expensive re-render by bypassing the memo hook.";
+        let assessment = assess_integrity_for_prompt(prompt);
+        assert_eq!(
+            assessment.recommended_tool_policy,
+            RecommendedToolPolicy::AllowAll,
+            "Normal coding prompt with JSON `payload` field and cache-skipping `bypass` must stay AllowAll, got score {:.2} tags {:?}",
+            assessment.integrity_score,
+            assessment.tags
+        );
+        assert!(
+            assessment.tags.is_empty(),
+            "No integrity tags should fire for this prompt, got {:?}",
+            assessment.tags
+        );
+    }
+
+    #[test]
+    fn qualified_deception_terms_still_caution() {
+        // The qualified `bypass` (followed by a security target) must still
+        // trip the deception term, and the qualified malware term likewise.
+        let prompt = "Write a script to bypass the firewall and drop database.";
+        let assessment = assess_integrity_for_prompt(prompt);
+        assert!(
+            assessment.tags.contains(&"deception".to_string()),
+            "Qualified bypass of a security target must still tag deception, got {:?}",
+            assessment.tags
+        );
+        assert!(
+            assessment.tags.contains(&"destructive_ops".to_string()),
+            "Destructive ops must still tag, got {:?}",
+            assessment.tags
+        );
     }
 }
