@@ -470,6 +470,49 @@ pub async fn submit_turn(
           selected_model
         )));
 
+        let mut context = context;
+        let (active_primary_role, active_secondary_roles, role_read_only) = {
+          let all_roles = crate::roles::list_roles(app.clone())
+            .unwrap_or_else(|_| crate::roles::builtin_roles());
+          let (project_primary_role, project_secondary_roles) = {
+            let store = read_repo_project_store(&app);
+            let eff_proj = payload.associated_project_id.as_ref().and_then(|p| p.as_deref())
+              .map(str::trim)
+              .filter(|id| !id.is_empty())
+              .map(|id| resolve_effective_project(id, &store.projects));
+            match eff_proj {
+              Some(eff) => (eff.primary_role_id, eff.secondary_role_ids),
+              None => ("auto".to_string(), Vec::new()),
+            }
+          };
+          let (primary, secondary) = resolve_effective_turn_roles(
+            &project_primary_role,
+            &project_secondary_roles,
+            &payload.primary_role_id,
+            &payload.secondary_role_ids,
+          );
+          if let Some(role_block) =
+            crate::roles::compile_stacked_role_prompt(&all_roles, &primary, &secondary)
+          {
+            context.system_prompt.push_str("\n\n");
+            context.system_prompt.push_str(&role_block);
+          }
+          let is_read_only =
+            crate::roles::effective_role_is_read_only(&all_roles, &primary, &secondary);
+          (primary, secondary, is_read_only)
+        };
+        if active_primary_role != "auto" || !active_secondary_roles.is_empty() {
+          let sec_label = if active_secondary_roles.is_empty() {
+            "none".to_string()
+          } else {
+            active_secondary_roles.join(",")
+          };
+          let _ = window.emit(&event_name, IrisEvent::Status(format!(
+            "Roles active | primary={} | secondary={} | read_only={}",
+            active_primary_role, sec_label, role_read_only
+          )));
+        }
+
         let historical_count = context.messages.len().saturating_sub(1);
         let msg = format!(
           "Rust Context Built: {} historical messages loaded. System Prompt length: {}. Model: {}",
@@ -491,7 +534,10 @@ pub async fn submit_turn(
         // Integrity is prompt-specific; momentum only shapes redirect tone and never hard-locks chat.
         let mut integrity = assess_integrity_for_prompt(&payload.input_text);
         apply_integrity_momentum(payload.tab_id, &mut integrity);
-        let tool_policy = resolve_turn_tool_policy(true, &integrity);
+        let tool_policy = enforce_role_tool_policy(
+          resolve_turn_tool_policy(true, &integrity),
+          role_read_only,
+        );
         record_integrity_metrics(&integrity, &tool_policy);
         let bridge_note = build_ephemeral_bridge_note(&integrity);
 
@@ -996,6 +1042,46 @@ fn tool_policy_label(policy: &RecommendedToolPolicy) -> &'static str {
     RecommendedToolPolicy::AllowAll => "allow_all",
     RecommendedToolPolicy::ReadOnly => "read_only",
     RecommendedToolPolicy::NoTools => "no_tools",
+  }
+}
+
+fn resolve_effective_turn_roles(
+  project_primary: &str,
+  project_secondary: &[String],
+  turn_primary: &str,
+  turn_secondary: &[String],
+) -> (String, Vec<String>) {
+  let turn_p = turn_primary.trim();
+  let proj_p = project_primary.trim();
+  let primary = if !turn_p.is_empty() && turn_p != "auto" {
+    turn_p.to_string()
+  } else if !proj_p.is_empty() {
+    proj_p.to_string()
+  } else {
+    "auto".to_string()
+  };
+  let mut secondary = Vec::new();
+  for id in project_secondary.iter().chain(turn_secondary.iter()) {
+    let trimmed = id.trim();
+    if !trimmed.is_empty()
+      && trimmed != "auto"
+      && trimmed != primary
+      && !secondary.iter().any(|existing: &String| existing == trimmed)
+    {
+      secondary.push(trimmed.to_string());
+    }
+  }
+  (primary, secondary)
+}
+
+fn enforce_role_tool_policy(
+  base_policy: RecommendedToolPolicy,
+  role_read_only: bool,
+) -> RecommendedToolPolicy {
+  if role_read_only && matches!(base_policy, RecommendedToolPolicy::AllowAll) {
+    RecommendedToolPolicy::ReadOnly
+  } else {
+    base_policy
   }
 }
 
@@ -12567,5 +12653,69 @@ mod integrity_regex_false_positive_tests {
             "Destructive ops must still tag, got {:?}",
             assessment.tags
         );
+    }
+}
+
+
+#[cfg(test)]
+mod role_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_effective_turn_roles_override_fallback_and_dedupe() {
+        let (p, s) = resolve_effective_turn_roles(
+            "builder_coder",
+            &["researcher".to_string(), "reviewer_qa".to_string()],
+            "auto",
+            &["reviewer_qa".to_string(), "custom_lens".to_string(), "builder_coder".to_string()],
+        );
+        assert_eq!(p, "builder_coder");
+        assert_eq!(s, vec!["researcher", "reviewer_qa", "custom_lens"]);
+
+        let (p2, s2) = resolve_effective_turn_roles(
+            "builder_coder",
+            &["researcher".to_string()],
+            "reviewer_qa",
+            &["reviewer_qa".to_string(), "auto".to_string(), " ".to_string()],
+        );
+        assert_eq!(p2, "reviewer_qa");
+        assert_eq!(s2, vec!["researcher"]);
+
+        let (p3, s3) = resolve_effective_turn_roles("", &[], "", &[]);
+        assert_eq!(p3, "auto");
+        assert!(s3.is_empty());
+    }
+
+    #[test]
+    fn read_only_role_tightens_allow_all_without_loosening_no_tools() {
+        let all_roles = crate::roles::builtin_roles();
+        let ro_role = all_roles
+            .iter()
+            .find(|r| r.tool_policy == "read_only")
+            .expect("builtin registry should include a read_only role");
+        let rw_role = all_roles
+            .iter()
+            .find(|r| r.tool_policy != "read_only" && r.id != "auto")
+            .expect("builtin registry should include a non-read_only specialized role");
+
+        let is_ro = crate::roles::effective_role_is_read_only(&all_roles, &ro_role.id, &[]);
+        let is_rw = crate::roles::effective_role_is_read_only(&all_roles, &rw_role.id, &[]);
+        let is_auto = crate::roles::effective_role_is_read_only(&all_roles, "auto", &[]);
+        assert!(is_ro);
+        assert!(!is_rw);
+        assert!(!is_auto);
+
+        assert!(matches!(
+            enforce_role_tool_policy(RecommendedToolPolicy::AllowAll, is_ro),
+            RecommendedToolPolicy::ReadOnly
+        ));
+        assert!(matches!(
+            enforce_role_tool_policy(RecommendedToolPolicy::NoTools, is_ro),
+            RecommendedToolPolicy::NoTools
+        ));
+        assert!(matches!(
+            enforce_role_tool_policy(RecommendedToolPolicy::AllowAll, is_rw),
+            RecommendedToolPolicy::AllowAll
+        ));
     }
 }
