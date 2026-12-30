@@ -341,6 +341,7 @@ fn main() {
                     commands::probe_openai_provider_health,
                     commands::discover_openai_provider_models,
                     project_map::get_project_map,
+                    commands::generate_suggested_prompts,
                     roles::list_roles,
                     roles::save_custom_role,
                     roles::delete_custom_role,

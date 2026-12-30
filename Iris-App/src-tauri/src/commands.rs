@@ -390,6 +390,8 @@ static INTEGRITY_POLICY_ALLOW_ALL: AtomicU64 = AtomicU64::new(0);
 static INTEGRITY_POLICY_READ_ONLY: AtomicU64 = AtomicU64::new(0);
 static INTEGRITY_POLICY_NO_TOOLS: AtomicU64 = AtomicU64::new(0);
 static INTEGRITY_BRIDGE_APPLIED: AtomicU64 = AtomicU64::new(0);
+// PC-5: Suggestion preemption registry for smart prompt suggestions.
+static SUGGESTION_PREEMPT_REGISTRY: OnceLock<crate::prompt_suggestions::SuggestionPreemptRegistry> = OnceLock::new();
 
 // OLLAMA_BASE and related functions moved to runtime_manager.rs
 
@@ -407,6 +409,11 @@ pub async fn submit_turn(
     payload: UserTurnPayload,
     window: tauri::Window,
 ) -> Result<(), String> {
+    // PC-5: Immediately cancel any background suggestion call for this tab.
+    if let Some(registry) = SUGGESTION_PREEMPT_REGISTRY.get() {
+        registry.cancel_tab(payload.tab_id);
+    }
+    
     let event_name = format!("iris_event_{}", payload.tab_id);
   sync_turn_associated_project(&app, payload.tab_id, payload.associated_project_id.as_ref())?;
     println!("[Routing] Unified agent executor");
@@ -12718,4 +12725,70 @@ mod role_wiring_tests {
             RecommendedToolPolicy::AllowAll
         ));
     }
+}
+
+// PC-5: Smart prompt suggestions command.
+#[tauri::command]
+pub async fn generate_suggested_prompts(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    tab_id: u32,
+    project_root: Option<String>,
+    project_name: Option<String>,
+    is_empty_chat: bool,
+    last_turn_summary: Option<String>,
+) -> Result<Vec<crate::prompt_suggestions::SuggestedPrompt>, String> {
+    // Initialize the suggestion preempt registry if not already done.
+    let registry = SUGGESTION_PREEMPT_REGISTRY.get_or_init(|| {
+        crate::prompt_suggestions::SuggestionPreemptRegistry::new()
+    });
+    
+    // Arm the tab token for this suggestion call.
+    let cancel_flag = registry.arm_tab(tab_id);
+    
+    // Build the suggestion context.
+    let mut ctx = crate::prompt_suggestions::SuggestionContext {
+        is_empty_chat,
+        project_name,
+        project_map_summary: None,
+        is_mostly_empty_project: false,
+        has_arch_docs: false,
+        irisweb_notes: vec![],
+        last_turn_summary,
+    };
+    
+    // Build project map if project_root is provided (best-effort, non-fatal).
+    if let Some(root) = project_root {
+        let path = std::path::Path::new(&root);
+        if path.exists() && path.is_dir() {
+            match crate::project_map::build_project_map(path) {
+                Ok(map) => {
+                    ctx.project_map_summary = Some(map.prompt_summary.clone());
+                    ctx.is_mostly_empty_project = map.is_mostly_empty;
+                    ctx.has_arch_docs = !map.doc_files.is_empty();
+                }
+                Err(_) => {
+                    // Fail-soft: project map is best-effort only.
+                }
+            }
+        }
+    }
+    
+    // Build the suggestion prompt.
+    let prompt = crate::prompt_suggestions::build_suggestion_prompt(&ctx);
+    
+    // For now, return an empty list. Full LLM integration would require:
+    // 1. Calling the configured LLM with the prompt
+    // 2. Streaming the response and parsing NDJSON lines
+    // 3. Checking the cancel_flag before emitting each suggestion
+    // 4. Emitting suggested_prompts_update events if streaming
+    // This is a placeholder for the suggestion infrastructure.
+    
+    // Check if the tab was cancelled before proceeding.
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(vec![]);
+    }
+    
+    // Return empty list for now - full implementation would parse LLM response.
+    Ok(vec![])
 }

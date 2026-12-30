@@ -62,8 +62,10 @@ import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { ThinkingDots } from "./components/ThinkingDots";
 import { CompanionPanel, deriveCompanionState } from "./components/CompanionPanel";
+import { CompanionSettingsPanel, type CompanionAvatarMap, type CompanionAvatarState } from "./components/CompanionSettingsPanel";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
+import { SuggestedPromptsBar, type SuggestedPromptItem } from "./components/SuggestedPromptsBar";
 import { summarizeExchange } from "./lib/summarize";
 import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
 import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
@@ -946,7 +948,7 @@ function buildConversationMessages(
 type Tab = {
   id: number;
   title: string;
-  type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats";
+  type: "chat" | "settings" | "workspace" | "runtimes" | "tools" | "agent-stats" | "companion";
   messages?: Message[];
   promptHistory?: string[];
 };
@@ -3402,6 +3404,12 @@ function App() {
   // the main chat stays clean).
   const [companionPanelEnabled, setCompanionPanelEnabled] = useState<boolean>(() => readCompanionPanelPrefs().enabled);
   const [companionPanelCollapsed, setCompanionPanelCollapsed] = useState<boolean>(() => readCompanionPanelPrefs().collapsed);
+  // C-1: disk-backed companion profile (hydrated from get_companion_profile on startup)
+  const [companionName, setCompanionName] = useState("Iris");
+  const [companionPersonaPrompt, setCompanionPersonaPrompt] = useState("");
+  const [companionCompletionSound, setCompanionCompletionSound] = useState(true);
+  const [companionAvatars, setCompanionAvatars] = useState<CompanionAvatarMap>({});
+  const [companionSavedHint, setCompanionSavedHint] = useState<string | undefined>(undefined);
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
   const [autonomousRuntimeById, setAutonomousRuntimeById] = useState<Record<string, AutonomousTaskRuntime>>(() => readAutonomousRuntimeFromStorage());
   const [autonomousDeleteConfirmId, setAutonomousDeleteConfirmId] = useState<string | null>(null);
@@ -3627,6 +3635,10 @@ function App() {
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
   const [tabProjectMap, setTabProjectMap] = useState<Record<number, string | null>>({});
+  // PC-5: Smart prompt suggestions state.
+  const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
+  const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
+  const [suggestedPromptsVisible, setSuggestedPromptsVisible] = useState(false);
   const [memoryDebug, setMemoryDebug] = useState<MemoryDebugState>({
     lastResolver: "none",
     plannerPath: "legacy",
@@ -6658,6 +6670,67 @@ function App() {
         return [];
       });
     }
+  }
+
+  // PC-5: Trigger smart prompt suggestions after a turn completes or when opening an empty chat.
+  async function triggerSuggestedPrompts() {
+    if (currentTab?.type !== "chat" || isGenerating) return;
+    
+    setSuggestedPromptsLoading(true);
+    setSuggestedPromptsVisible(true);
+    
+    try {
+      // Determine project context for the suggestion.
+      // Note: Tab type doesn't have associatedProjectId, so we'll use a default project if available.
+      let projectRoot: string | undefined;
+      let projectName: string | undefined;
+      
+      // Use the first project as a fallback for now (could be enhanced later).
+      if (repoStore.projects.length > 0) {
+        const project = repoStore.projects[0];
+        projectRoot = project.manipulationRootPath;
+        projectName = project.name;
+      }
+      
+      // Check if this is an empty chat (no messages yet).
+      const messages = currentTab.messages || [];
+      const isEmptyChat = messages.length === 0;
+      
+      // Get last turn summary if available.
+      const lastTurnSummary = messages.length > 0
+        ? summarizeExchange(messages.slice(-2) as any)
+        : undefined;
+      
+      const suggestions = await invoke<SuggestedPromptItem[]>("generate_suggested_prompts", {
+        tabId: activeTab,
+        projectRoot,
+        projectName,
+        isEmptyChat,
+        lastTurnSummary,
+      });
+      
+      setSuggestedPrompts(suggestions);
+    } catch (error) {
+      console.error("Failed to generate suggested prompts:", error);
+      setSuggestedPrompts([]);
+    } finally {
+      setSuggestedPromptsLoading(false);
+    }
+  }
+
+  // PC-5: Handle selecting a suggested prompt - populate the composer input.
+  function handleSuggestedPromptSelect(prompt: string) {
+    setInput(prompt);
+    setSuggestedPromptsVisible(false);
+    // Focus the input field.
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 0);
+  }
+
+  // PC-5: Handle dismissing suggested prompts.
+  function handleSuggestedPromptDismiss() {
+    setSuggestedPromptsVisible(false);
   }
 
   async function sendMessage(e: React.FormEvent) {
@@ -9693,7 +9766,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
     if (tabs.length >= 10) return;
     const newId = nextTabId(tabs);
-    const title = macrotab === "settings" ? "Settings" : macrotab === "workspace" ? "Workspace" : "Runtimes";
+    const title = macrotab === "settings" ? "Settings" : macrotab === "workspace" ? "Workspace" : (macrotab as string) === "companion" ? "Companion" : "Runtimes";
     setTabs([...tabs, { id: newId, title, type: macrotab }]);
     setActiveTab(newId);
   }
@@ -9708,6 +9781,53 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   function openRuntimesTab() {
     openMacrotab("runtimes");
+  }
+
+  function openCompanionTab() {
+    openMacrotab("companion" as MacrotabType);
+  }
+
+  // C-1: Hydrate companion profile from disk on startup (safe fallback when offline/mocked)
+  useEffect(() => {
+    void (async () => {
+      try {
+        const profile = await invoke<{ companionName: string; personaPrompt: string; completionSoundEnabled: boolean; avatars: Record<string, string> }>("get_companion_profile", {});
+        setCompanionName(profile.companionName || "Iris");
+        setCompanionPersonaPrompt(profile.personaPrompt || "");
+        setCompanionCompletionSound(profile.completionSoundEnabled ?? true);
+        setCompanionAvatars(profile.avatars || {});
+        setAssistantName(profile.companionName || "Iris");
+      } catch {
+        // Offline/mocked: keep defaults
+      }
+    })();
+  }, []);
+
+  // C-1: Persist companion profile fields (name, persona, chime) to disk
+  async function persistCompanionProfile(name: string, persona: string, sound: boolean) {
+    try {
+      await invoke("save_companion_profile", { companionName: name, personaPrompt: persona, completionSoundEnabled: sound });
+      setCompanionSavedHint("Saved");
+      setTimeout(() => setCompanionSavedHint(undefined), 2000);
+    } catch {
+      // Silently ignore persistence failures
+    }
+  }
+
+  // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
+  async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
+    try {
+      if (dataUrl) {
+        await invoke("save_companion_avatar", { state, dataUrl });
+      } else {
+        await invoke("delete_companion_avatar", { state });
+      }
+      // Re-hydrate avatars from the returned profile
+      const profile = await invoke<{ avatars: Record<string, string> }>("get_companion_profile", {});
+      setCompanionAvatars(profile.avatars || {});
+    } catch {
+      // Silently ignore
+    }
   }
 
   // Load codebase index status when the Workspace -> Repos tab is open.
@@ -10224,7 +10344,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   async function handleCloseTab(tabId: number) {
     const tabObj = tabs.find(t => t.id === tabId);
-    if (tabObj?.type === "settings" || tabObj?.type === "workspace" || tabObj?.type === "runtimes" || tabObj?.type === "tools" || tabObj?.type === "agent-stats") {
+    if (tabObj?.type === "settings" || tabObj?.type === "workspace" || tabObj?.type === "runtimes" || tabObj?.type === "tools" || tabObj?.type === "agent-stats" || tabObj?.type === "companion") {
       setTabs(prevTabs => {
         const idx = prevTabs.findIndex(tab => tab.id === tabId);
         const newTabs = prevTabs.filter(tab => tab.id !== tabId);
@@ -10623,6 +10743,24 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }).catch(() => {});
     return () => { disposed = true; };
   }, [activeTab, currentTab?.type, isGenerating]);
+
+  // PC-5: Trigger smart prompt suggestions after a turn completes or when opening an empty chat.
+  useEffect(() => {
+    if (currentTab?.type !== "chat" || isGenerating) return;
+    
+    // Check if this is an empty chat (no messages yet) or if a turn just completed.
+    const messages = currentTab.messages || [];
+    const isEmptyChat = messages.length === 0;
+    const shouldTrigger = isEmptyChat || (!isGenerating && messages.length > 0);
+    
+    if (shouldTrigger) {
+      // Delay slightly to avoid triggering during rapid state changes.
+      const timer = setTimeout(() => {
+        void triggerSuggestedPrompts();
+      }, 500);
+      return () => clearTimeout(timer);
+    }
+  }, [activeTab, currentTab?.type, isGenerating, currentTab?.messages?.length]);
 
   useEffect(() => {
     return () => {
@@ -12097,6 +12235,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               <div className="dropdown-item" onClick={() => { openSettingsTab(); setOpenMenu(null); }} title="Open Iris settings: appearance, identity, memory, LLMs, permissions, and network">Settings</div>
               <div className="dropdown-item" onClick={() => { openWorkspaceTab(); setOpenMenu(null); }} title="Manage projects, reference repos, MCP bridges, and devices">Workspace</div>
               <div className="dropdown-item" onClick={() => { openRuntimesTab(); setOpenMenu(null); }} title="View detected local inference runtimes and sidecars">Runtimes</div>
+              <div className="dropdown-item" onClick={() => { openCompanionTab(); setOpenMenu(null); }} title="Configure companion name, persona, avatars, and completion sound">Companion</div>
               <div className="dropdown-item" onClick={handleToolsCenter} title="Browse and manage available tools, bridges, and integrations">Tools Center</div>
               <div className="dropdown-item" onClick={() => { handleAgentStats(); setOpenMenu(null); }} title="View agent activity metrics and per-turn runtime stats">Agent Stats</div>
               <div className="dropdown-item" onClick={() => { void copyChatActivityLogs(); setOpenMenu(null); }} title="Copy to clipboard all reasoning logs from the open chat log">Copy Reasoning Logs</div>
@@ -12255,7 +12394,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </span>
               )}
             </button>
-            {(tab.type === "chat" || tab.type === "settings" || tab.type === "workspace" || tab.type === "runtimes" || tab.type === "tools" || tab.type === "agent-stats") && (
+            {(tab.type === "chat" || tab.type === "settings" || tab.type === "workspace" || tab.type === "runtimes" || tab.type === "tools" || tab.type === "agent-stats" || tab.type === "companion") && (
               <button
                 className="tab-close"
                 onClick={e => {
@@ -13271,6 +13410,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 const started = agentStartedAtByTab[activeTab];
                 return started ? Math.max(0, Math.floor((runtimeNow - started) / 1000)) : 0;
               })()}
+              avatars={companionAvatars}
+              companionName={companionName}
             />
           )}
 
@@ -13408,6 +13549,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       {currentTab?.type === "runtimes" && (
         <div className="settings-container">
           <RuntimesManagerPanel mode="manage" />
+        </div>
+      )}
+      {currentTab?.type === "companion" && (
+        <div className="settings-container companion-tab-container">
+          <CompanionSettingsPanel
+            companionName={companionName}
+            onCompanionNameChange={(name) => { setCompanionName(name); setAssistantName(name); }}
+            personaPrompt={companionPersonaPrompt}
+            onPersonaPromptChange={setCompanionPersonaPrompt}
+            avatars={companionAvatars}
+            onAvatarChange={(state, dataUrl) => handleCompanionAvatarChange(state, dataUrl)}
+            completionSoundEnabled={companionCompletionSound}
+            onCompletionSoundChange={setCompanionCompletionSound}
+            savedHint={companionSavedHint}
+          />
         </div>
       )}
       {(currentTab?.type === "settings" || currentTab?.type === "workspace") && (
@@ -14133,6 +14289,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 {userPersonaActive && (
                   <span style={{ fontSize: 11, color: "#6fbf73" }}>Active in live agent turns</span>
                 )}
+              </div>
+              <div style={{ marginTop: 12 }}>
+                <button type="button" className="setup-btn" onClick={() => openCompanionTab()}>Open Companion Tab</button>
               </div>
             </div>
           )}
@@ -16727,6 +16886,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             </div>
           </div>
         )}
+        {/* PC-5: Smart prompt suggestions bar above the chat input. */}
+        <SuggestedPromptsBar
+          visible={suggestedPromptsVisible && currentTab?.type === "chat" && !isGenerating}
+          loading={suggestedPromptsLoading}
+          items={suggestedPrompts}
+          onSelect={handleSuggestedPromptSelect}
+          onDismiss={handleSuggestedPromptDismiss}
+        />
         <form
           ref={chatFormRef}
           className="chat-input-row"

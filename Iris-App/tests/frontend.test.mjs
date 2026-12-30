@@ -1272,3 +1272,22 @@ test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm chec
   assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
   assert.ok(source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule");
 });
+
+// C-1: Companion macro tab & disk-backed avatar wiring
+test("CompanionPanel.tsx supports optional avatars prop with img rendering and orb fallback", async () => {
+  const source = await readFile(new URL("../src/components/CompanionPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("avatars?: Partial<Record<CompanionState, string>>"), "CompanionPanelProps must include optional avatars field");
+  assert.ok(source.includes("companionName?: string"), "CompanionPanelProps must include optional companionName field");
+  assert.ok(source.includes("<img src={avatars[state] || avatars.idle}"), "CompanionPanel must render img when avatars[state] or avatars.idle exists");
+  assert.ok(source.includes("className=\"companion-avatar-img\""), "CompanionPanel img must use companion-avatar-img class");
+  assert.ok(source.includes("<svg viewBox=\"0 0 48 48\""), "CompanionPanel must fall back to SVG orb when no avatar");
+});
+
+test("App.tsx includes companion macrotab rendering CompanionSettingsPanel and invokes disk-backed commands", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("\"companion\""), "Tab type union must include companion");
+  assert.ok(source.includes("<CompanionSettingsPanel"), "App.tsx must render CompanionSettingsPanel in companion tab");
+  assert.ok(source.includes("get_companion_profile"), "App.tsx must invoke get_companion_profile on startup");
+  assert.ok(source.includes("save_companion_avatar"), "App.tsx must invoke save_companion_avatar for persistence");
+  assert.ok(source.includes("avatars={companionAvatars}"), "App.tsx must pass avatars into CompanionPanel");
+});

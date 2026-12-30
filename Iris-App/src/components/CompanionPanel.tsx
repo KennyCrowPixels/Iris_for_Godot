@@ -117,9 +117,13 @@ type CompanionPanelProps = {
   assistantName?: string;
   /** Step 4.2c-5: Whole seconds elapsed on the current request; shown top-right while running. */
   elapsedSec?: number;
+  /** C-1: Disk-backed avatar data URLs keyed by companion state. */
+  avatars?: Partial<Record<CompanionState, string>>;
+  /** C-1: Companion display name from disk-backed profile. */
+  companionName?: string;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars, companionName }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // Auto-scroll to the newest step whenever the log grows.
@@ -132,13 +136,17 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
     <aside className="companion-panel" aria-label={`${assistantName} activity panel`}>
       <div className="companion-header">
         <div className={`companion-avatar companion-avatar-${state}`} data-state={state} title={companionStateLabel(state)}>
-          {/* Minimal vector face/orb placeholder — swap for animated sprites later. */}
-          <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
-            <circle cx="24" cy="24" r="20" className="companion-orb" />
-            <circle cx="17" cy="21" r="3" className="companion-eye" />
-            <circle cx="31" cy="21" r="3" className="companion-eye" />
-            <path d="M16 30 Q24 36 32 30" className="companion-mouth" fill="none" />
-          </svg>
+          {/* C-1: Render disk-backed avatar image when available, fall back to CSS orb */}
+          {(avatars?.[state] || avatars?.idle) ? (
+            <img src={avatars[state] || avatars.idle} alt={`${companionName || assistantName} ${state}`} className="companion-avatar-img" />
+          ) : (
+            <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
+              <circle cx="24" cy="24" r="20" className="companion-orb" />
+              <circle cx="17" cy="21" r="3" className="companion-eye" />
+              <circle cx="31" cy="21" r="3" className="companion-eye" />
+              <path d="M16 30 Q24 36 32 30" className="companion-mouth" fill="none" />
+            </svg>
+          )}
         </div>
         <div className="companion-header-text">
           <strong>{assistantName}</strong>
