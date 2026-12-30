@@ -34,6 +34,8 @@ mod trudge_orchestrator;
 mod verify_gate;
 // Wired into agent_executor.rs in Phase C/E
 mod mcp_tool_selector;
+// Wired into controller_server.rs in Phase E
+mod peer_snapshot_builder;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
