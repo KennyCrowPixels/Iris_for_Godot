@@ -22,6 +22,8 @@ mod local_command;
 mod roles;
 mod runtime_manager;
 mod project_map;
+// Wired into agent_executor.rs in Phase C
+mod vision_critique;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
