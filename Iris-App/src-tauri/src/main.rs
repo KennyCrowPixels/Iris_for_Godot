@@ -32,6 +32,8 @@ mod prompt_suggestions;
 mod trudge_orchestrator;
 // Wired into Trudge v2 Reviewer phase in Phase C
 mod verify_gate;
+// Wired into agent_executor.rs in Phase C/E
+mod mcp_tool_selector;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
