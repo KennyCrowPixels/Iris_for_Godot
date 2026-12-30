@@ -247,51 +247,74 @@ pub fn build_augmented_path(existing_path: &str, extra_dirs: &[PathBuf]) -> Stri
     })
 }
 
-/// Detect standard CLI directories that should be prepended to PATH.
-/// Returns only directories that exist on disk (no recursive scans).
-fn detected_cli_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    if cfg!(target_os = "macos") {
-        // Godot editor binaries.
-        dirs.push(PathBuf::from("/Applications/Godot.app/Contents/MacOS"));
-        dirs.push(PathBuf::from("/Applications/Godot_mono.app/Contents/MacOS"));
-        // Homebrew and Cargo.
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
+/// PC-6: Resolve the user's login-shell PATH once and cache the result.
+///
+/// GUI-launched apps on macOS/Linux often inherit a minimal PATH that lacks the
+/// tools the user actually installed (cargo, node, homebrew, etc.). Running the
+/// user's `$SHELL` as a login shell once and caching its PATH lets scoped
+/// commands find those tools without hardcoding app-specific directories.
+#[cfg(not(target_os = "windows"))]
+fn resolve_login_shell_path() -> Option<String> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") { "/bin/zsh".to_string() } else { "/bin/sh".to_string() }
+            });
+        let output = Command::new(&shell)
+            .args(["-l", "-c", "printf %s \"$PATH\""])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
         }
-    } else if cfg!(target_os = "windows") {
-        // Godot editor installation directories.
-        dirs.push(PathBuf::from(r"C:\Program Files\Godot"));
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local_app_data).join("Programs").join("Godot"));
-        }
-    }
-
-    // Filter to only existing directories.
-    dirs.into_iter().filter(|p| p.exists()).collect()
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() { None } else { Some(path) }
+    })
+    .clone()
 }
 
-/// Build the environment for the child process, prepending Homebrew and Cargo
-/// paths so non-interactive shells find `cargo`, `node`, etc.
+/// Windows GUI apps already inherit the full user + system PATH, so no
+/// login-shell discovery is needed; keep the inherited process PATH unchanged.
+#[cfg(target_os = "windows")]
+fn resolve_login_shell_path() -> Option<String> {
+    None
+}
+
+/// Merge a login-shell PATH string into the current process PATH without
+/// duplicates, via [`build_augmented_path`].
+fn merge_path_strings(existing_path: &str, extra_path: &str) -> String {
+    let extra_dirs: Vec<PathBuf> = std::env::split_paths(extra_path).collect();
+    build_augmented_path(existing_path, &extra_dirs)
+}
+
+/// Build the environment for the child process.
 /// Step 4.2b: Windows-aware — uses USERPROFILE/HOMEPATH and semicolon PATH separator.
+/// PC-6: Unix merges the user's login-shell PATH (cached once) with the process
+/// PATH so non-interactive shells find `cargo`, `node`, etc. Windows keeps the
+/// inherited PATH as-is.
 fn build_env() -> std::collections::HashMap<String, String> {
     let mut env = std::collections::HashMap::new();
     if cfg!(target_os = "windows") {
         // Step 4.2b: Windows uses semicolon-separated PATH and USERPROFILE.
         if let Ok(path) = std::env::var("PATH") {
-            let extra_dirs = detected_cli_dirs();
-            env.insert("PATH".to_string(), build_augmented_path(&path, &extra_dirs));
+            env.insert("PATH".to_string(), path);
         }
         // Preserve Windows console code page for UTF-8 output.
         env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
         if let Ok(profile) = std::env::var("USERPROFILE") { env.insert("USERPROFILE".to_string(), profile); }
     } else {
-        // Unix: prepend detected CLI dirs (Homebrew, Cargo, Godot).
+        // Unix: merge login-shell PATH entries into the process PATH.
         if let Ok(path) = std::env::var("PATH") {
-            let extra_dirs = detected_cli_dirs();
-            env.insert("PATH".to_string(), build_augmented_path(&path, &extra_dirs));
+            let merged = match resolve_login_shell_path() {
+                Some(login_path) => merge_path_strings(&path, &login_path),
+                None => path,
+            };
+            env.insert("PATH".to_string(), merged);
         }
         if let Ok(home) = std::env::var("HOME") { env.insert("HOME".to_string(), home); }
         if let Ok(lang) = std::env::var("LANG") { env.insert("LANG".to_string(), lang); }
@@ -596,8 +619,6 @@ mod tests {
 
     #[test]
     fn build_augmented_path_prepends_missing_dirs() {
-        use std::path::PathBuf;
-
         // Create a temp dir to test with.
         let tmp = std::env::temp_dir().join(format!("iris_test_augment_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -619,12 +640,32 @@ mod tests {
     }
 
     #[test]
-    fn detected_cli_dirs_returns_existing_only() {
-        // Just ensure the function doesn't panic and returns a Vec.
-        let dirs = detected_cli_dirs();
-        // All returned paths should exist (filtered by the function).
-        for dir in &dirs {
-            assert!(dir.exists(), "detected_cli_dirs returned non-existent path: {:?}", dir);
-        }
+    fn merge_path_strings_deduplicates_entries() {
+        // PC-6: merging a login-shell PATH string with a minimal system PATH
+        // must produce deduplicated entries, with new dirs prepended.
+        let tmp = std::env::temp_dir().join(format!("iris_test_merge_path_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+
+        // The login-shell PATH contains the temp dir plus an entry already in
+        // the system PATH; the temp dir itself appears twice (dedup check).
+        let system_path = format!("/usr/bin{sep}/bin");
+        let login_shell_path = format!("{tmp_str}{sep}{tmp_str}{sep}/usr/bin");
+
+        let merged = merge_path_strings(&system_path, &login_shell_path);
+        let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+
+        // The temp dir is prepended exactly once.
+        let tmp_count = entries.iter().filter(|p| *p == Path::new(&tmp)).count();
+        assert_eq!(tmp_count, 1, "temp dir must appear exactly once in: {merged}");
+        assert_eq!(entries.first(), Some(&tmp));
+        // No duplicate /usr/bin entries.
+        let usr_bin_count = entries.iter().filter(|p| p.to_string_lossy() == "/usr/bin").count();
+        assert_eq!(usr_bin_count, 1, "/usr/bin must appear exactly once in: {merged}");
+        // Original system entries are preserved.
+        assert!(entries.iter().any(|p| p.to_string_lossy() == "/bin"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
