@@ -1291,6 +1291,27 @@ button {
   color: #ddd;
 }
 
+/* MAC-5: Workspace Repos/Projects — single smooth outer scroll, no nested bars. */
+.workspace-repos-list,
+.workspace-project-tree {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: hidden;
+}
+
+.workspace-repo-tree {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: hidden;
+}
+
+.index-all-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
 @media (max-width: 900px) {
   .llm-settings-card {
     width: calc(100% - 24px);

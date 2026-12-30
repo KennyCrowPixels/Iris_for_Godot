@@ -65,6 +65,7 @@ import { CompanionPanel, deriveCompanionState } from "./components/CompanionPane
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
+import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
 import { allocateNextTabId, shouldRecallHistoryOnArrow } from "./lib/tabHelpers";
 import {
   SETTINGS_CHILD_TABS,
@@ -3589,6 +3590,8 @@ function App() {
   const [codebaseIndexStatus, setCodebaseIndexStatus] = useState<Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }>>({});
   const [codebaseIndexBusy, setCodebaseIndexBusy] = useState<Record<string, boolean>>({});
   const [codebaseIndexError, setCodebaseIndexError] = useState<Record<string, string>>({});
+  // MAC-5: live progress for the "Index All for Semantic Search" run.
+  const [indexAllStatus, setIndexAllStatus] = useState<{ active: boolean; current: number; total: number; currentRepoName: string; summary: string }>({ active: false, current: 0, total: 0, currentRepoName: "", summary: "" });
   const [projectTreeExpanded, setProjectTreeExpanded] = useState<Record<string, boolean>>({});
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
@@ -11523,7 +11526,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function sendRepoAssistantMessage() {
-    const text = repoAssistantInput.trim();
+    // MAC-5: sanitize pasted Markdown links / angle-bracket URLs before sending.
+    const text = sanitizeRepoAssistantUrls(repoAssistantInput).trim();
     if (!text || repoAssistantBusy) return;
     setRepoAssistantInput("");
     setRepoAssistantBusy(true);
@@ -11701,43 +11705,31 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     setRepoTreeExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
-  function getRepoNodeAffectedEntryIds(repo: RepoFolder, node: RepoTreeNode): string[] {
-    const nodePath = normalizeSlashes(node.path);
-    if (node.isDir) {
-      const prefix = `${nodePath}/`;
-      const affected = repo.entries
-        .filter((e) => {
-          const p = normalizeSlashes(e.path);
-          return p === nodePath || p.startsWith(prefix);
-        })
-        .map((e) => e.id);
-      return Array.from(new Set(affected));
-    }
-    return node.entryId ? [node.entryId] : [];
-  }
-
   function isRepoNodeChecked(repo: RepoFolder, node: RepoTreeNode): boolean {
-    const affected = getRepoNodeAffectedEntryIds(repo, node);
-    if (!affected.length) return false;
-    return affected.every((id) => repo.selectedEntryIds.includes(id));
+    const targetId = node.entryId || "";
+    if (!targetId) return false;
+    const selected = toggleEntryWithDescendants({
+      entries: repo.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+      selectedIds: [],
+      targetId,
+    });
+    if (!selected.length) return false;
+    return selected.every((id) => repo.selectedEntryIds.includes(id));
   }
 
-  async function toggleRepoNodeSelection(repoId: string, node: RepoTreeNode, checked: boolean) {
+  async function toggleRepoNodeSelection(repoId: string, node: RepoTreeNode) {
     const next: RepoProjectStore = {
       ...repoStore,
       repos: repoStore.repos.map((r) => {
         if (r.id !== repoId) return r;
-        const affected = getRepoNodeAffectedEntryIds(r, node);
-        if (!affected.length) return r;
-
-        const selectedSet = new Set(r.selectedEntryIds);
-        if (checked) {
-          for (const id of affected) selectedSet.add(id);
-        } else {
-          for (const id of affected) selectedSet.delete(id);
-        }
-
-        return { ...r, selectedEntryIds: Array.from(selectedSet) };
+        // MAC-5: cascading toggle via shared helper — selecting a folder adds
+        // every nested child folder/file; deselecting removes them all.
+        const selectedEntryIds = toggleEntryWithDescendants({
+          entries: r.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+          selectedIds: r.selectedEntryIds,
+          targetId: node.entryId || "",
+        });
+        return { ...r, selectedEntryIds };
       }),
     };
     await persistRepoStore(next);
@@ -14016,24 +14008,44 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </span>
                   <button
                     className="setup-btn"
+                    disabled={indexAllStatus.active}
                     onClick={async () => {
-                      for (const repo of repoStore.repos) {
-                        if (!repo.enabled) continue;
+                      const targets = repoStore.repos.filter((r) => r.enabled);
+                      setIndexAllStatus({ active: true, current: 0, total: targets.length, currentRepoName: "", summary: "" });
+                      let doneCount = 0;
+                      let totalChunks = 0;
+                      for (const repo of targets) {
                         setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
                         setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                        setIndexAllStatus((prev) => ({ ...prev, current: doneCount + 1, currentRepoName: repo.name }));
                         try {
                           const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
                           setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files`, connected: true } }));
+                          totalChunks += report.chunksIndexed;
+                          doneCount += 1;
                         } catch (err) {
                           setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          setIndexAllStatus({ active: false, current: doneCount, total: targets.length, currentRepoName: repo.name, summary: `Index failed for ${repo.name}: ${String(err)}` });
                         } finally {
                           setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
                         }
                       }
+                      // Keep a previously recorded failure visible; otherwise show the success summary.
+                      setIndexAllStatus((prev) => prev.summary.startsWith("Index failed") ? prev : { active: false, current: doneCount, total: targets.length, currentRepoName: "", summary: `Indexed ${doneCount} repos (${totalChunks} chunks)` });
                     }}
                   >
-                    Index All for Semantic Search
+                    {indexAllStatus.active ? "Indexing..." : "Index All for Semantic Search"}
                   </button>
+                  {!!indexAllStatus.active && (
+                    <span className="index-all-progress" style={{ fontSize: 12, color: "#8fb2ff" }}>
+                      Indexing {indexAllStatus.current}/{indexAllStatus.total} ({indexAllStatus.currentRepoName})…
+                    </span>
+                  )}
+                  {!indexAllStatus.active && !!indexAllStatus.summary && (
+                    <span className="index-all-progress" style={{ fontSize: 12, color: indexAllStatus.summary.startsWith("Index failed") ? "#e08a8a" : "#6fbf73" }}>
+                      {indexAllStatus.summary}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="llm-settings-actions" style={{ marginBottom: 12 }}>
@@ -14065,7 +14077,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </button>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: 440, overflowY: "auto", paddingRight: 4 }}>
+              <div className="workspace-repos-list" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {repoStore.repos.map((repo) => (
                   <div key={repo.id} style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
@@ -14272,7 +14284,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         None
                       </button>
                     </div>
-                    <div style={{ border: "1px solid #323232", borderRadius: 8, maxHeight: 220, overflowY: "auto", padding: 8 }}>
+                    <div className="workspace-repo-tree" style={{ border: "1px solid #323232", borderRadius: 8, padding: 8, overflowX: "hidden" }}>
                       {buildRepoTree(repo).map((node) => {
                         const renderNode = (n: RepoTreeNode, depth: number) => {
                           const expanded = n.isDir ? isRepoNodeExpanded(repo.id, n.path, depth) : false;
@@ -14295,8 +14307,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                   type="checkbox"
                                   checked={isChecked}
                                   disabled={!n.isDir && !n.entryId}
-                                  onChange={async (e) => {
-                                    await toggleRepoNodeSelection(repo.id, n, e.target.checked);
+                                  onChange={async () => {
+                                    // MAC-5: cascading toggle — parent folders select/clear all nested entries.
+                                    await toggleRepoNodeSelection(repo.id, n);
                                   }}
                                 />
                                 <span style={{ minWidth: 44, color: "#9db8ff" }}>{n.isDir ? "DIR" : "FILE"}</span>
@@ -14911,7 +14924,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             <span style={{ fontSize: 12, color: "#8fb2ff" }}>{projectAutoStatus[project.id]}</span>
                           )}
                         </div>
-                        <div style={{ maxHeight: 260, overflowY: "auto", border: "1px solid #313131", borderRadius: 6, padding: 6 }}>
+                        <div className="workspace-project-tree" style={{ border: "1px solid #313131", borderRadius: 6, padding: 6, overflowX: "hidden" }}>
                           {linkedRepos.map((repo) => {
                             const repoEntries = repo.entries.filter((e) => repo.selectedEntryIds.includes(e.id));
                             if (!repoEntries.length) return null;
@@ -14941,12 +14954,15 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                             type="checkbox"
                                             checked={isChecked}
                                             disabled={!n.entryId}
-                                            onChange={async (e) => {
+                                            onChange={async () => {
                                               if (!n.entryId) return;
-                                              const checked = e.target.checked;
-                                              const entryIds = checked
-                                                ? Array.from(new Set([...project.entryIds, n.entryId]))
-                                                : project.entryIds.filter((id) => id !== n.entryId);
+                                              // MAC-5: cascading toggle via shared helper — a parent folder
+                                              // selects/clears every nested child folder and file underneath.
+                                              const entryIds = toggleEntryWithDescendants({
+                                                entries: repo.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+                                                selectedIds: project.entryIds,
+                                                targetId: n.entryId,
+                                              });
                                               await updateProjectEntrySelection(project.id, entryIds);
                                             }}
                                           />

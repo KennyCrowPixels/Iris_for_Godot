@@ -23,6 +23,9 @@ const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, compu
 const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
+// MAC-5: cascading folder toggles + Repo Assistant URL sanitizer
+const { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } = await loadTypescript("../src/lib/repoTreeHelpers.ts");
+
 // MAC-3: SuggestedPromptsBar component tests - load the helper for unit testing
 const { sanitizeSuggestedPrompts } = await loadTypescript("../src/components/SuggestedPromptsBar.tsx");
 
@@ -1149,4 +1152,54 @@ test("App.css defines .companion-avatar-grid styles", async () => {
   const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
   assert.ok(css.includes(".companion-avatar-grid"), "CSS must define avatar grid class");
   assert.ok(css.includes("grid-template-columns: repeat(auto-fill, minmax(140px, 1fr))"), "avatar grid should use responsive auto-fill layout");
+});
+
+// ---- MAC-5: cascading folder toggles + Repo Assistant URL sanitizer ----
+
+test("toggleEntryWithDescendants selects nested subfolders & files without touching sibling folders", () => {
+  const entries = [
+    { id: "root", path: "/repo", isDir: true },
+    { id: "src", path: "/repo/src", isDir: true },
+    { id: "src-deep", path: "/repo/src/deep", isDir: true },
+    { id: "file-a", path: "/repo/src/a.ts" },
+    { id: "file-b", path: "/repo/src/deep/b.ts" },
+    { id: "sibling", path: "/repo/other", isDir: true },
+    { id: "sibling-file", path: "/repo/other/c.ts" },
+  ];
+  const selected = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "src" });
+  assert.deepEqual(selected.slice().sort(), ["file-a", "file-b", "src", "src-deep"].sort());
+  assert.ok(!selected.includes("sibling"), "sibling folder must not be selected");
+  assert.ok(!selected.includes("sibling-file"), "sibling file must not be selected");
+
+  const cleared = toggleEntryWithDescendants({ entries, selectedIds: selected, targetId: "src" });
+  assert.deepEqual(cleared, [], "toggling again clears the folder and all descendants");
+});
+
+test("toggleEntryWithDescendants handles kind-based directories and file-only toggles", () => {
+  const entries = [
+    { id: "dir1", path: "C:\\repo\\assets\\", kind: "directory" },
+    { id: "file1", path: "C:\\repo\\assets\\icon.png" },
+    { id: "plain", path: "C:\\repo\\notes.txt" },
+  ];
+  const selected = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "dir1" });
+  assert.deepEqual(selected.sort(), ["dir1", "file1"]);
+
+  const fileToggled = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "plain" });
+  assert.deepEqual(fileToggled, ["plain"], "files toggle only themselves");
+});
+
+test("sanitizeRepoAssistantUrls converts markdown links and strips angle brackets", () => {
+  assert.equal(
+    sanitizeRepoAssistantUrls("Install [https://github.com/a/b](https://github.com/a/b)"),
+    "Install https://github.com/a/b"
+  );
+  assert.equal(sanitizeRepoAssistantUrls("clone <https://github.com/x/y.git> now"), "clone https://github.com/x/y.git now");
+  assert.equal(sanitizeRepoAssistantUrls("plain text with no links"), "plain text with no links");
+});
+
+test("App.tsx imports and calls both repoTreeHelpers", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('from "./lib/repoTreeHelpers"'), "App.tsx must import repoTreeHelpers");
+  assert.ok(source.includes("toggleEntryWithDescendants("), "App.tsx must call toggleEntryWithDescendants");
+  assert.ok(source.includes("sanitizeRepoAssistantUrls("), "App.tsx must call sanitizeRepoAssistantUrls");
 });
