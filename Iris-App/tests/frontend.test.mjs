@@ -23,6 +23,9 @@ const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, compu
 const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
+// MAC-3: SuggestedPromptsBar component tests - load the helper for unit testing
+const { sanitizeSuggestedPrompts } = await loadTypescript("../src/components/SuggestedPromptsBar.tsx");
+
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
   const down = downsampleTo16k(input, 48000);
@@ -1072,4 +1075,36 @@ test("App.css bounds the Reasoning Log modal with proper flex and overflow", asy
   
   // Verify body scrolls independently
   assert.ok(cssSource.includes("min-height: 0"), "autonomous-modal-body must have min-height: 0 for scroll containment");
+});
+
+// MAC-3: SuggestedPromptsBar component tests
+test("sanitizeSuggestedPrompts trims whitespace and deduplicates case-insensitively", async () => {
+  const input = [
+    { id: "1", label: "  First Prompt  ", prompt: "Hello world" },
+    { id: "2", label: "Second", prompt: "hello WORLD" }, // duplicate, different case - should be dropped
+    { id: "3", label: "", prompt: "Blank label" }, // should be dropped (empty label)
+    { id: "4", label: "Fourth", prompt: "" } // should be dropped (empty prompt)
+  ];
+  
+  const result = sanitizeSuggestedPrompts(input);
+  assert.equal(result.length, 1, "should drop blanks and deduplicate to one unique item");
+  assert.equal(result[0].label, "First Prompt");
+});
+
+test("sanitizeSuggestedPrompts caps at maxItems defaulting to 3", async () => {
+  const input = Array.from({ length: 5 }, (_, i) => ({ id: `${i}`, label: `P${i}`, prompt: `Prompt ${i}` }));
+  assert.equal(sanitizeSuggestedPrompts(input).length, 3);
+  assert.equal(sanitizeSuggestedPrompts(input, 2).length, 2);
+});
+
+test("SuggestedPromptsBar.tsx exports required types and functions", async () => {
+  const source = await readFile(new URL("../src/components/SuggestedPromptsBar.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("export function SuggestedPromptsBar"), "must export SuggestedPromptsBar component");
+  assert.ok(source.includes("export function sanitizeSuggestedPrompts"), "must export sanitize helper");
+});
+
+test("App.css defines .suggested-prompts-bar styles", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".suggested-prompts-bar"), "CSS must define bar container class");
+  assert.ok(css.includes("flex-wrap: wrap"), "bar should use flex wrap for responsive chips");
 });

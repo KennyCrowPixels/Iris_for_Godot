@@ -2919,3 +2919,61 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   background: var(--app-panel-bg, #ffffff);
   border-left-color: var(--app-border, #cccccc);
 }
+
+/* MAC-3: SuggestedPromptsBar chip bar */
+.suggested-prompts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--app-panel-bg);
+  border-top: 1px solid var(--app-border);
+}
+
+.suggested-prompts-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.suggested-prompts-bar button:hover {
+  background: rgba(var(--app-accent-rgb), 0.08);
+}
+
+.suggested-prompt-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: transparent;
+  font-size: 12px;
+  animation: pulse-placeholder 1.3s ease-in-out infinite;
+}
+
+@keyframes pulse-placeholder {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.75; }
+}
+
+.dismiss-btn {
+  margin-left: auto !important;
+  padding: 3px 8px !important;
+  font-size: 16px !important;
+  line-height: 1 !important;
+  color: var(--app-muted) !important;
+  background: transparent !important;
+}
+
+.dismiss-btn:hover {
+  color: var(--app-text) !important;
+}
