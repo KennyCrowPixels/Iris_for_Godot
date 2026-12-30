@@ -2440,9 +2440,51 @@ pub(super) async fn run(
             "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model",
             "update_checklist"
         ];
-        let native_mcp_tools = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names);
+        // MAC-C3a: Route cached MCP tools through the lean selector so small-context
+        // models only carry the most relevant tool schemas. Budget: 14 tools for
+        // <=32K context windows, otherwise unlimited (0).
+        let summaries: Vec<crate::mcp_tool_selector::McpToolSummary> = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names)
+            .iter()
+            .filter_map(|schema| {
+                let func = schema.get("function")?;
+                let name = func.get("name")?.as_str()?;
+                let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+                Some(crate::mcp_tool_selector::McpToolSummary {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    category: crate::mcp_tool_selector::infer_tool_category(name, description),
+                })
+            })
+            .collect();
+
+        let max_tools = if budget.context_tokens <= 32_768 { 14 } else { 0 };
+        let selection = crate::mcp_tool_selector::select_relevant_mcp_tools(
+            &summaries,
+            &task.goal,
+            &[],
+            max_tools,
+        );
+
+        // Re-export only the selected tools as native schemas.
+        let selected_names: Vec<&str> = selection.selected.iter().map(|t| t.name.as_str()).collect();
+        let native_mcp_tools = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names)
+            .into_iter()
+            .filter(|schema| {
+                schema.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .map(|name| selected_names.contains(&name))
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+
         if !native_mcp_tools.is_empty() {
             tools.extend(native_mcp_tools);
+        }
+
+        // Append the omitted-tools hint once if any tools were dropped.
+        if let Some(hint) = crate::mcp_tool_selector::format_omitted_tools_hint(&selection) {
+            mcp_sig_context.push_str(&format!(" {}", hint));
         }
     }
     let project_context=attached.zip(effective.as_ref()).map(|(project,effective)|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.{}",project.name,excerpt(&effective.instructions,600),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|effective.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),effective.bridge_ids.len(),mcp_sig_context,if project.appended_project_ids.is_empty(){String::new()}else{format!(" Appended projects are merged flatly into this one ({} repos, {} bridges total).",effective.repo_ids.len(),effective.bridge_ids.len())})).unwrap_or_else(||"none".into());
