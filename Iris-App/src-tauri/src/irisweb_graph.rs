@@ -1,4 +1,4 @@
-﻿//! IrisWeb â€” portable weighted associative node-graph storage engine.
+//! IrisWeb — portable weighted associative node-graph storage engine.
 //!
 //! One `.irisweb` file per scope (`Universal`, `Project(id)`, `Repo(id)`,
 //! `Chat(id)`) under `<app_data_dir>/irisweb`. Nodes own their attributes and
@@ -52,7 +52,7 @@ impl IrisWebScope {
     }
 
     /// Parse a scope from its string representation (`universal` or
-    /// `kind:id`). Ids are strictly validated â€” traversal attempts are
+    /// `kind:id`). Ids are strictly validated — traversal attempts are
     /// rejected, never silently rewritten.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let (kind, id) = raw.split_once(':').map(|(k, v)| (k, Some(v))).unwrap_or((raw, None));
@@ -397,7 +397,7 @@ impl IrisWebGraph {
                 && (existing.provenance == Provenance::User || existing.provenance == Provenance::ToolVerified)
             {
                 return Err(format!(
-                    "Provenance guard: ExternalAgent cannot overwrite {} node '{}' â€” use apply_correction with explicit authority",
+                    "Provenance guard: ExternalAgent cannot overwrite {} node '{}' — use apply_correction with explicit authority",
                     format_provenance(existing.provenance),
                     existing.id
                 ));
@@ -560,7 +560,7 @@ impl IrisWebGraph {
         Err(format!("Node '{node_id}' not found in any irisweb scope"))
     }
 
-    /// Scoped recall with strict isolation, keyword/tag seeding, 1â€“2 hop
+    /// Scoped recall with strict isolation, keyword/tag seeding, 1–2 hop
     /// spreading activation, decay + confidence/utility weighting and
     /// active-only filtering.
     pub fn query(
@@ -880,7 +880,7 @@ pub fn partition_active_for_reindex(nodes: &[NeuralNode]) -> (Vec<NeuralNode>, u
 /// Rebuild the disposable Qdrant vector index for one scope from the
 /// `.irisweb` graph. Qdrant is strictly a rebuildable accelerator: this
 /// never mutates `.irisweb` and never panics when Qdrant or the embedder
-/// is offline â€” it returns a clean structured result instead.
+/// is offline — it returns a clean structured result instead.
 pub async fn rebuild_qdrant_from_irisweb(
     app: &tauri::AppHandle,
     scope: &IrisWebScope,
