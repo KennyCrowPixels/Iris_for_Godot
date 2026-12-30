@@ -2481,9 +2481,25 @@ pub(super) async fn run(
             if workspace_root.exists() { Some(workspace_root) } else { None },
             global_rules_dir.as_deref(),
         );
+        // PC-3: Build project map for zero-token structural understanding (best-effort, non-fatal).
+        let project_map_suffix = if workspace_root.exists() {
+            match crate::project_map::build_project_map(workspace_root) {
+                Ok(map) => {
+                    let block = crate::project_map::render_project_map_prompt_block(&map, 2400);
+                    if !block.is_empty() {
+                        format!("\n\n{block}")
+                    } else {
+                        String::new()
+                    }
+                }
+                Err(_) => String::new(), // Fail-soft: project map is best-effort only.
+            }
+        } else {
+            String::new()
+        };
         let rules_suffix = if rules_block.is_empty() { String::new() } else { format!("\n\n{rules_block}") };
         let path_hint_suffix = if project_path_hint.is_empty() { String::new() } else { format!(" {project_path_hint}") };
-        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}.{path_hint_suffix} Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}"),images:None,tool_calls:None});
+        turn_request.messages.insert(0,OllamaMessage{role:"system".into(),content:format!("Attached project context: {project_context}.{path_hint_suffix} Prefer its repository/bridge evidence for project-specific questions. Never claim that attached resources are absent or inspected without checking. For code snippets, use the project's verified engine/API version; if it is unknown and materially affects code, ask which version or inspect the linked references. Do not fabricate APIs.{bridge_guidance}{rules_suffix}{project_map_suffix}"),images:None,tool_calls:None});
     }
     
     // Step 4.2b: KV-cache-friendly prefix ordering.
@@ -3809,13 +3825,37 @@ pub(super) async fn run(
                                     });
                                 }
                             }
+                            // PC-4: Adversarial vision critique for screenshot tools (best-effort, non-fatal).
+                            let mut critique_suffix = String::new();
+                            if tool_result.ok && crate::vision_critique::is_visual_capture_tool(&dispatch_tool, None) {
+                                let images = crate::vision_critique::extract_base64_images_from_tool_result(&tool_result.value);
+                                if !images.is_empty() {
+                                    // Run a single lightweight adversarial critique pass.
+                                    let critique_prompt = crate::vision_critique::build_adversarial_critique_prompt(
+                                        &task.goal,
+                                        &trace_label,
+                                    );
+                                    // For now, we'll just log the verdict. Full vision model integration
+                                    // would require calling the LLM with the image data here.
+                                    // This is a placeholder for the critique infrastructure.
+                                    record_reasoning(window, event_name, &mut task,
+                                        &format!("Vision QA: captured {} image(s) via {trace_label}", images.len()));
+                                    
+                                    // If we had a vision model available, we would:
+                                    // 1. Call the LLM with critique_prompt + image data
+                                    // 2. Parse the response with parse_visual_audit_report
+                                    // 3. If !report.passed, append format_critique_for_agent to result_text
+                                    // For now, we'll just note that the infrastructure is in place.
+                                }
+                            }
+                            
                             // Step 4.1b: Append a brief actionable fork hint on empty/error tool
                             // returns so the model gets one concrete next move instead of a dead end.
                             let result_text = excerpt(&tool_result.value.to_string(), 6000);
                             let result_text = if result_text.trim().is_empty() || !tool_result.ok {
-                                format!("{result_text}\n{}", tool_fork_hint(&dispatch_tool, tool_result.ok))
+                                format!("{result_text}\n{}{critique_suffix}", tool_fork_hint(&dispatch_tool, tool_result.ok))
                             } else {
-                                result_text
+                                format!("{result_text}{critique_suffix}")
                             };
                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), result_text));
                         }

@@ -65,6 +65,7 @@ import { CompanionPanel, deriveCompanionState } from "./components/CompanionPane
 import { CompanionSettingsPanel, type CompanionAvatarMap, type CompanionAvatarState } from "./components/CompanionSettingsPanel";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
+import { SuggestedPromptsBar, type SuggestedPromptItem } from "./components/SuggestedPromptsBar";
 import { summarizeExchange } from "./lib/summarize";
 import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
 import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
@@ -3634,6 +3635,10 @@ function App() {
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
   const [tabProjectMap, setTabProjectMap] = useState<Record<number, string | null>>({});
+  // PC-5: Smart prompt suggestions state.
+  const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
+  const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
+  const [suggestedPromptsVisible, setSuggestedPromptsVisible] = useState(false);
   const [memoryDebug, setMemoryDebug] = useState<MemoryDebugState>({
     lastResolver: "none",
     plannerPath: "legacy",
@@ -6665,6 +6670,67 @@ function App() {
         return [];
       });
     }
+  }
+
+  // PC-5: Trigger smart prompt suggestions after a turn completes or when opening an empty chat.
+  async function triggerSuggestedPrompts() {
+    if (currentTab?.type !== "chat" || isGenerating) return;
+    
+    setSuggestedPromptsLoading(true);
+    setSuggestedPromptsVisible(true);
+    
+    try {
+      // Determine project context for the suggestion.
+      // Note: Tab type doesn't have associatedProjectId, so we'll use a default project if available.
+      let projectRoot: string | undefined;
+      let projectName: string | undefined;
+      
+      // Use the first project as a fallback for now (could be enhanced later).
+      if (repoStore.projects.length > 0) {
+        const project = repoStore.projects[0];
+        projectRoot = project.manipulationRootPath;
+        projectName = project.name;
+      }
+      
+      // Check if this is an empty chat (no messages yet).
+      const messages = currentTab.messages || [];
+      const isEmptyChat = messages.length === 0;
+      
+      // Get last turn summary if available.
+      const lastTurnSummary = messages.length > 0
+        ? summarizeExchange(messages.slice(-2) as any)
+        : undefined;
+      
+      const suggestions = await invoke<SuggestedPromptItem[]>("generate_suggested_prompts", {
+        tabId: activeTab,
+        projectRoot,
+        projectName,
+        isEmptyChat,
+        lastTurnSummary,
+      });
+      
+      setSuggestedPrompts(suggestions);
+    } catch (error) {
+      console.error("Failed to generate suggested prompts:", error);
+      setSuggestedPrompts([]);
+    } finally {
+      setSuggestedPromptsLoading(false);
+    }
+  }
+
+  // PC-5: Handle selecting a suggested prompt - populate the composer input.
+  function handleSuggestedPromptSelect(prompt: string) {
+    setInput(prompt);
+    setSuggestedPromptsVisible(false);
+    // Focus the input field.
+    setTimeout(() => {
+      inputRef.current?.focus();
+    }, 0);
+  }
+
+  // PC-5: Handle dismissing suggested prompts.
+  function handleSuggestedPromptDismiss() {
+    setSuggestedPromptsVisible(false);
   }
 
   async function sendMessage(e: React.FormEvent) {
@@ -10677,6 +10743,24 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }).catch(() => {});
     return () => { disposed = true; };
   }, [activeTab, currentTab?.type, isGenerating]);
+
+  // PC-5: Trigger smart prompt suggestions after a turn completes or when opening an empty chat.
+  useEffect(() => {
+    if (currentTab?.type !== "chat" || isGenerating) return;
+    
+    // Check if this is an empty chat (no messages yet) or if a turn just completed.
+    const messages = currentTab.messages || [];
+    const isEmptyChat = messages.length === 0;
+    const shouldTrigger = isEmptyChat || (!isGenerating && messages.length > 0);
+    
+    if (shouldTrigger) {
+      // Delay slightly to avoid triggering during rapid state changes.
+      const timer = setTimeout(() => {
+        void triggerSuggestedPrompts();
+      }, 500);
+      return () => clearTimeout(timer);
+    }
+  }, [activeTab, currentTab?.type, isGenerating, currentTab?.messages?.length]);
 
   useEffect(() => {
     return () => {
@@ -16802,6 +16886,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             </div>
           </div>
         )}
+        {/* PC-5: Smart prompt suggestions bar above the chat input. */}
+        <SuggestedPromptsBar
+          visible={suggestedPromptsVisible && currentTab?.type === "chat" && !isGenerating}
+          loading={suggestedPromptsLoading}
+          items={suggestedPrompts}
+          onSelect={handleSuggestedPromptSelect}
+          onDismiss={handleSuggestedPromptDismiss}
+        />
         <form
           ref={chatFormRef}
           className="chat-input-row"
