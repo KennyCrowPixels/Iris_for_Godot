@@ -2601,7 +2601,7 @@ mod dice_and_diff_tests {
 
     #[test]
     fn sandbox_gate_report_results_cause_check_exit_gates_to_fail_on_failure() {
-        use crate::trudge_runner::{create_exit_gate_result, check_exit_gates, ExitGateResult};
+        use crate::trudge_runner::{create_exit_gate_result, check_exit_gates};
         
         // Create a failing gate result.
         let failing_gate = create_exit_gate_result("cargo check", "rust_check", 1, "error: compilation failed");

@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::agent_runtime::{excerpt, AgentAction, AgentTask, ModelBudget, StepStatus, TaskStatus};
 use crate::trudge_runner;
 use crate::sidecars::active_fast_helper_model;
@@ -643,17 +643,17 @@ pub(super) const MAX_NATIVE_TOOL_CALLS_PER_TURN: usize = 8;
 pub(super) enum BatchCallAction {
     /// Execute this call normally.
     Execute,
-    /// Skip — identical signature already seen in this batch.
+    /// Skip â€” identical signature already seen in this batch.
     SkipDuplicate,
-    /// Skip — batch has reached MAX_NATIVE_TOOL_CALLS_PER_TURN unique calls.
+    /// Skip â€” batch has reached MAX_NATIVE_TOOL_CALLS_PER_TURN unique calls.
     SkipBatchCap,
 }
 
 /// Step 4.2c-12: Pure batch guard helper. Classifies a tool call against the
 /// set of already-seen signatures and the current execution count.
 ///
-/// - If `sig` is already in `seen_sigs` → [`BatchCallAction::SkipDuplicate`].
-/// - Else if `executed_in_batch >= MAX_NATIVE_TOOL_CALLS_PER_TURN` → [`BatchCallAction::SkipBatchCap`].
+/// - If `sig` is already in `seen_sigs` â†’ [`BatchCallAction::SkipDuplicate`].
+/// - Else if `executed_in_batch >= MAX_NATIVE_TOOL_CALLS_PER_TURN` â†’ [`BatchCallAction::SkipBatchCap`].
 /// - Otherwise inserts `sig` into `seen_sigs` and returns [`BatchCallAction::Execute`].
 pub(super) fn classify_batch_tool_call(
     seen_sigs: &mut std::collections::HashSet<String>,
@@ -682,7 +682,7 @@ fn is_mcp_schema_evidence(tool: &str, value: &Value) -> bool {
 fn tool_feedback(tool: &str, value: &Value, limit: usize) -> String {
     // Step 4.2c-7: run_command results reach the model as raw, unescaped text with
     // exitCode/stdout/stderr intact. Oversized output keeps the head + tail so
-    // compiler errors and test summaries survive — never the generic
+    // compiler errors and test summaries survive â€” never the generic
     // "[truncated; read the stored evidence for more]" middle marker.
     if tool == "run_command" {
         let ceiling = limit.max(8_000);
@@ -1238,7 +1238,7 @@ async fn chat_once_with_reasoning(
     // Step 4.2c-6: Explicitly send presence_penalty 0.0 for tool-calling turns so a Modelfile's
     // presence_penalty 1 cannot leak into tool calls and cause models to abandon/mangle tool_calls.
     let tools_active = tools_payload.as_ref().map_or(false, |t| !t.is_empty());
-    // Sprint 4B-1: Fix format-vs-tools collision — when tools are present, omit format to allow native tool calling.
+    // Sprint 4B-1: Fix format-vs-tools collision â€” when tools are present, omit format to allow native tool calling.
     apply_tools_or_format(&mut request, schema, tools_payload);
     if tools_active {
         request["options"]["presence_penalty"] = json!(0.0);
@@ -1405,7 +1405,7 @@ async fn assess_evidence_need(client: &reqwest::Client, request: &OllamaChatRequ
 /// Step 2.5: Intent-scoped memory/notes reads.
 ///
 /// Returns true when the user's turn explicitly asks for prior notes, preferences,
-/// history, or recall — the only cases where automatic `read_agent_notes` / dataweb
+/// history, or recall â€” the only cases where automatic `read_agent_notes` / dataweb
 /// memory lookups should run. Pure file/playbook/coding turns return false so the
 /// executor skips those lookups entirely (saves ~15-45s on non-memory turns).
 pub(super) fn turn_requests_memory_recall(goal: &str) -> bool {
@@ -1530,9 +1530,9 @@ pub(super) fn validate_handoff_contract(prompt: &str, slices: &[HandoffSlice]) -
 
 /// Step 2.6: Non-destructive link/transport hygiene for handoff prose.
 ///
-/// Normalizes duplicated markdown autolinks — `[url](url)` where the link text and
+/// Normalizes duplicated markdown autolinks â€” `[url](url)` where the link text and
 /// target are identical (e.g. `[http://127.0.0.1:8080/v1](http://127.0.0.1:8080/v1)`)
-/// — down to the bare URL. Fenced code blocks (``` ... ```) are never mutated; only
+/// â€” down to the bare URL. Fenced code blocks (``` ... ```) are never mutated; only
 /// prose outside fences is normalized. Raw data payloads inside fences pass through
 /// byte-for-byte unchanged.
 pub(super) fn normalize_handoff_links(prose: &str) -> String {
@@ -1647,7 +1647,7 @@ pub(super) fn should_skip_evidence_assessment(goal: &str, has_linked_project: bo
     if short_continuations.iter().any(|c| lower.trim() == *c || lower.trim().starts_with(&format!("{c}.")) || lower.trim().starts_with(&format!("{c},"))) {
         return true;
     }
-    // Step 4.2b: Clear direct project/coding/file/receipt turns — skip intake entirely.
+    // Step 4.2b: Clear direct project/coding/file/receipt turns â€” skip intake entirely.
     let direct_project_patterns = ["cargo check", "cargo test", "cargo build", "npm run", "node --test", "git ", "run_command", "project_files", "read_agent_evidence", "apply_diff", "write_to_file", "commit", "push", "receipt", "step_receipt"];
     if direct_project_patterns.iter().any(|p| lower.contains(p)) {
         return true;
@@ -1763,14 +1763,14 @@ pub(super) fn load_workspace_and_global_rules(
     }
 }
 
-/// Step 2.7: Gate read_agent_notes exposure — only expose on resume turns or when goal requests memory recall.
+/// Step 2.7: Gate read_agent_notes exposure â€” only expose on resume turns or when goal requests memory recall.
 pub(super) fn should_expose_agent_notes_tool(resume_task: bool, goal: &str) -> bool {
     resume_task || turn_requests_memory_recall(goal)
 }
 
 /// Step 4.1b: Keep the newest N tool observations inline in native_messages; older ones are
 /// replaced with a lossless pointer stub (the raw output is already saved on disk via
-/// save_observation, so nothing is lost — read_agent_evidence(id) retrieves it verbatim).
+/// save_observation, so nothing is lost â€” read_agent_evidence(id) retrieves it verbatim).
 pub(super) const OBSERVATION_INLINE_KEEP: usize = 8;
 
 /// Step 4.2c-3a: Minimum NEW observations since the last compaction required before a
@@ -1784,7 +1784,7 @@ pub(super) const BATCH_COMPACTION_OBSERVATION_COUNT: usize = 16; // discrete bat
 
 /// Build the deterministic archive pointer for an observation older than the inline window.
 pub(super) fn observation_pointer_stub(id: u64, tool: &str, chars: usize) -> String {
-    format!("[Observation #{id} ({tool}) archived on disk ({chars} chars) — call read_agent_evidence(id={id}) if exact raw output is needed again.]")
+    format!("[Observation #{id} ({tool}) archived on disk ({chars} chars) â€” call read_agent_evidence(id={id}) if exact raw output is needed again.]")
 }
 
 /// Step 4.2c-1: KV-cache-safe batch checkpoint compaction of stale tool observations.
@@ -1905,7 +1905,7 @@ pub(super) fn strategy_reset_pivot_prompt(banned_patterns: &[String]) -> String 
     format!("Strategy-Reset: the previous approach produced 5 zero-progress repeats and is banned (patterns: {banned}). Propose exactly 2 distinct hypotheses for why the goal is unmet, pick the more promising one, and take ONE concrete action toward it. Do not retry any banned pattern.")
 }
 
-/// Step 4.1b: Temperature nudge on Strategy-Reset — +0.2, capped at 0.85, never below the
+/// Step 4.1b: Temperature nudge on Strategy-Reset â€” +0.2, capped at 0.85, never below the
 /// tool-calling baseline of 0.1. Applied by the caller when a strategy reset is pending.
 #[allow(dead_code)]
 pub(super) fn strategy_reset_temperature(base: f64) -> f64 {
@@ -2655,7 +2655,7 @@ pub(super) async fn run(
     let lessons = research_method_notes(app);
     let mut repeated_calls: HashMap<String, usize> = HashMap::new();
     let mut schema_failures: HashMap<String, usize> = HashMap::new();
-    // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated (tool, normalized_error) pairs
+    // Sprint 4C-6: KV-cache-safe soft-blocking â€” track repeated (tool, normalized_error) pairs
     // so we can reject identical failing calls locally without mutating ollama_tools_payload.
     let mut repeated_failures: HashMap<(String, String), usize> = HashMap::new();
     // Step 4.2c-6: Track whether a single length-limit retry has already fired for the current step.
@@ -2688,7 +2688,7 @@ pub(super) async fn run(
     // an actionable project/Godot/scene/code/edit task or a short continuation, saving ~5-7s per turn.
     // Sprint 4C-6: Also skip when we have an active project root OR MCP bridge AND native tools are enabled,
     // so the turn enters the KV-cached native tool loop immediately on step 0.
-    // Step 4.0a-1: Skip when the active user message already carries attached image(s) — the vision
+    // Step 4.0a-1: Skip when the active user message already carries attached image(s) â€” the vision
     // pre-pass below will inspect them directly; burning ~34s on "Request assessment: act." for
     // "what do you see in this screenshot?" is pure waste.
     let has_active_project_root = attached.is_some_and(|p| !p.manipulation_root_path.trim().is_empty());
@@ -2743,7 +2743,7 @@ pub(super) async fn run(
                     // A project-inspection turn must use the project's OWN tools, not the web. Dropping
                     // the web tools stops a confused small model from web-searching "what is an MCP bridge".
                     tools.retain(|tool| !matches!(tool.pointer("/function/name").and_then(Value::as_str), Some("universal_web_search") | Some("read_web_page")));
-                    feedback="Work on the linked project with its OWN tools. project_connections (being called now) returns the project's real file list (fileInventory), the scene open in the editor (editorState) and the full text of any file the request names (mentionedFiles). Answer questions from those. If the user asked for a CHANGE, make it now: call project_files with action replace, repo_id project, the file path, old_text copied exactly from mentionedFiles and the new_text — do not describe or simulate a change you have not made. Report only what the tools actually return, never invent names, and never web-search to learn what an 'MCP bridge' is.".into();
+                    feedback="Work on the linked project with its OWN tools. project_connections (being called now) returns the project's real file list (fileInventory), the scene open in the editor (editorState) and the full text of any file the request names (mentionedFiles). Answer questions from those. If the user asked for a CHANGE, make it now: call project_files with action replace, repo_id project, the file path, old_text copied exactly from mentionedFiles and the new_text â€” do not describe or simulate a change you have not made. Report only what the tools actually return, never invent names, and never web-search to learn what an 'MCP bridge' is.".into();
                     research_next=Some(AgentAction::Tool{tool:"project_connections".into(),arguments:json!({})});
                 }
                 "act" => {
@@ -2770,7 +2770,7 @@ pub(super) async fn run(
             }
         }
     }
-    // Step 4.0a-1: Vision pre-pass — always emit a visible Reasoning step when vision
+    // Step 4.0a-1: Vision pre-pass â€” always emit a visible Reasoning step when vision
     // inspection runs or fails; never fail silently.
     if let Some(images) = request.messages.last().and_then(|message|message.images.as_ref()).filter(|images|!images.is_empty()) {
         record_reasoning(window,event_name,&mut task,"Inspecting attached images with the local vision model...");
@@ -2779,7 +2779,7 @@ pub(super) async fn run(
         let (value,ok)=match result {
             Ok(value)=>(value,true),
             Err(error)=>{
-                // Surface the real error in the Reasoning Log — never mask it.
+                // Surface the real error in the Reasoning Log â€” never mask it.
                 record_reasoning(window,event_name,&mut task,&format!("Vision inspection failed: {}",excerpt(&error,300)));
                 (serde_json::json!({"error":error}),false)
             }
@@ -2816,7 +2816,7 @@ pub(super) async fn run(
     };
     
     let mut loop_guard = AgentLoopGuard::new();
-    // Step 4.2c-7: Loop-guard auto-recovery — when the user enabled the toggle, a
+    // Step 4.2c-7: Loop-guard auto-recovery â€” when the user enabled the toggle, a
     // tripped breaker resets the stuck streak and injects a pivot note instead of
     // pausing for Resume, up to MAX_LOOP_AUTO_RECOVERIES (3) times per turn.
     let auto_recover_loop_guard = setup_flags.auto_recover_loop_guard;
@@ -2825,7 +2825,7 @@ pub(super) async fn run(
     // and brief temperature boost countdown after a loop-guard auto-recovery pivot.
     let mut failed_tool_sig_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut auto_recovery_temp_boost_steps: usize = 0;
-    // Step 4.1b: Exit-on-Green state — set once all trudge exit gates pass with no new
+    // Step 4.1b: Exit-on-Green state â€” set once all trudge exit gates pass with no new
     // mutation; allows at most ONE brief read-only confirmation before the deterministic
     // completion directive is injected. `strategy_reset_pending` forces a 2-hypothesis pivot
     // on the next generation when the 4D ladder trips Strategy-Reset (strike 5).
@@ -2855,7 +2855,7 @@ pub(super) async fn run(
         if !system_content.is_empty() {
             prefix.push(json!({"role": "system", "content": system_content}));
         }
-        // Step 4.2b: Lossless tiered history — keep newest 6 conversation turns verbatim;
+        // Step 4.2b: Lossless tiered history â€” keep newest 6 conversation turns verbatim;
         // older turns whose body exceeds 2,000 chars are replaced with a compact pointer
         // to protect the 32K context window.
         let latest = turn_request.messages.iter().rposition(|message| message.role == "user");
@@ -2867,7 +2867,7 @@ pub(super) async fn run(
         let verbatim_start = history_msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS);
         for (idx, message) in history_msgs.iter().enumerate() {
             let content = if idx < verbatim_start && message.content.chars().count() > TIERED_HISTORY_POINTER_THRESHOLD {
-                format!("[Prior turn #{} archived ({} chars) — request recall if exact text is needed]", idx + 1, message.content.chars().count())
+                format!("[Prior turn #{} archived ({} chars) â€” request recall if exact text is needed]", idx + 1, message.content.chars().count())
             } else {
                 message.content.clone()
             };
@@ -2919,12 +2919,12 @@ pub(super) async fn run(
         history_msgs.len().saturating_sub(TIERED_HISTORY_VERBATIM_TURNS)
     };
 
-    // Step 4.2c-9: Clean-desk shelving state — real usage measurement, cooldown tracking,
+    // Step 4.2c-9: Clean-desk shelving state â€” real usage measurement, cooldown tracking,
     // and the File Cabinet index of archived shelf files (zero-loss archiving).
     let mut last_shelved_action: Option<usize> = None;
     let mut shelf_index: Vec<String> = Vec::new();
     let mut shelf_counter: usize = 0;
-    // Step 4.2d-1: Working Note Card ledger — compact facts of what was already
+    // Step 4.2d-1: Working Note Card ledger â€” compact facts of what was already
     // inspected/changed, merged from each shelving partition's evicted messages.
     let mut working_ledger: Vec<String> = Vec::new();
 
@@ -3045,7 +3045,7 @@ pub(super) async fn run(
                                 }
                             }
                             if !working_ledger.is_empty() {
-                                note_lines.push("WORKING NOTE CARD — ALREADY INSPECTED / COMPLETED:".to_string());
+                                note_lines.push("WORKING NOTE CARD â€” ALREADY INSPECTED / COMPLETED:".to_string());
                                 for entry in &working_ledger {
                                     note_lines.push(format!("- {}", entry));
                                 }
@@ -3182,7 +3182,7 @@ pub(super) async fn run(
         let current_step_count = task.total_actions;
         
         // Sprint 4B-1c: Wire MilestoneState::is_review_due into Tier 3 action loop.
-        // Step 4.2c-3a: Throttled — milestone reviews fire at most every 10 steps
+        // Step 4.2c-3a: Throttled â€” milestone reviews fire at most every 10 steps
         // (was every step once the adaptive interval was reached) to keep the turn
         // append-only and avoid burning context on repetitive review prompts.
         if let Some(ref mut run_state) = trudge_run {
@@ -3212,7 +3212,7 @@ pub(super) async fn run(
         // Sprint 4B-1d: Use append-only native transcript when tools are active and not fallen back.
         let use_native_transcript = !ollama_tools_payload.is_empty() && !is_tools_unsupported_error(400, &previous_response);
         
-        // Step 4.1b: Exit-on-Green — recompute gate status; when all gates are green and no
+        // Step 4.1b: Exit-on-Green â€” recompute gate status; when all gates are green and no
         // new mutation has occurred, allow at most ONE brief read-only confirmation, then
         // inject the deterministic completion directive instead of another tool round-trip.
         if let Some(ref mut run_state) = trudge_run {
@@ -3230,7 +3230,7 @@ pub(super) async fn run(
             }
         }
         let _ = (exit_on_green_pending, post_green_read_allowed);
-        // Step 4.2b: Strategy-Reset (strike 5) — inject the forced 2-hypothesis pivot prompt
+        // Step 4.2b: Strategy-Reset (strike 5) â€” inject the forced 2-hypothesis pivot prompt
         // and nudge temperature +0.2 (capped at 0.85) for this generation only.
         // After injection, reset the consecutive repeat counter so the ladder does NOT
         // re-fire endlessly on unrelated tool calls. Capped at 2 resets per turn.
@@ -3347,7 +3347,7 @@ pub(super) async fn run(
                             }
                         }
                         if !working_ledger.is_empty() {
-                            note_lines.push("WORKING NOTE CARD — ALREADY INSPECTED / COMPLETED:".to_string());
+                            note_lines.push("WORKING NOTE CARD â€” ALREADY INSPECTED / COMPLETED:".to_string());
                             for entry in &working_ledger {
                                 note_lines.push(format!("- {}", entry));
                             }
@@ -3447,7 +3447,7 @@ pub(super) async fn run(
             Ok(raw) => raw,
             Err(err) => {
                 // Step 4.0a-1: Surface the real provider/HTTP error in both the Reasoning Log
-                // and the pause message — never mask concrete transport errors behind a generic string.
+                // and the pause message â€” never mask concrete transport errors behind a generic string.
                 let bounded_error = excerpt(&err, 300);
                 record_reasoning(window, event_name, &mut task, &format!("Model generation failed: {bounded_error}"));
                 task.status = if control.cancelled.load(Ordering::SeqCst) { TaskStatus::Cancelled } else { TaskStatus::Paused };
@@ -3499,7 +3499,7 @@ pub(super) async fn run(
                         native_messages.push(tool_result_msg(
                             &tool,
                             call.id.as_deref(),
-                            "Tool call JSON arguments were truncated or malformed — do not retry blindly; split large file writes or shorten reasoning before emitting the tool call.".into(),
+                            "Tool call JSON arguments were truncated or malformed â€” do not retry blindly; split large file writes or shorten reasoning before emitting the tool call.".into(),
                         ));
                         record_reasoning(
                             window,
@@ -3555,7 +3555,7 @@ pub(super) async fn run(
                     // project_files(read/list/search) and call_project_tool(effect:"read")
                     // are NOT mutations; only mutating actions count.
                     let is_mutation = is_mutation_tool_call(&tool, &arguments);
-                    // Sprint 4C-5: pre-execution record — outcome not yet known, so the
+                    // Sprint 4C-5: pre-execution record â€” outcome not yet known, so the
                     // stagnation breaker will not count this call until it actually runs.
                     let record = ToolCallRecord::pre_execution(&tool, &args_fingerprint, target_path.as_deref(), is_mutation);
                     
@@ -3572,7 +3572,7 @@ pub(super) async fn run(
                             if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                 loop_auto_recoveries += 1;
                                 loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
-                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} â€” pivoting strategy."));
                                 native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                 feedback = reason;
                                 batch_pivoted = true;
@@ -3656,7 +3656,7 @@ pub(super) async fn run(
                                 loop_auto_recoveries += 1;
                                 loop_guard.reset_for_auto_recovery();
                                 auto_recovery_temp_boost_steps = 2;
-                                record_reasoning(window, event_name, &mut task, &format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): repeated soft-blocked call '{rich_label}' — pivoting strategy."));
+                                record_reasoning(window, event_name, &mut task, &format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): repeated soft-blocked call '{rich_label}' â€” pivoting strategy."));
                                 batch_pivoted = true;
                                 continue;
                             }
@@ -3681,13 +3681,13 @@ pub(super) async fn run(
                     match result {
                         Ok(tool_result) => {
                             record_tool_outcome_for_soft_block(&mut failed_tool_sig_counts, &fail_sig, tool_result.ok);
-                            // Step 2.5: Discovery-first preflight — mark discovery done when a
+                            // Step 2.5: Discovery-first preflight â€” mark discovery done when a
                             // lightweight inventory/connection check succeeded this turn, so the
                             // failed-path-read guard below permits exactly one corrected retry.
                             if tool_result.ok && agent_tools::is_discovery_tool(&dispatch_tool, &dispatch_args) {
                                 discovery_done = true;
                             }
-                            // Step 2.5: Single bounded truncation fallback — when a file read
+                            // Step 2.5: Single bounded truncation fallback â€” when a file read
                             // returns partial output, allow at most ONE scoped range read before
                             // surfacing the partial-read notice instead of cascading retries.
                             if tool_result.ok && (dispatch_tool == "read_file" || (dispatch_tool == "project_files" && dispatch_args.get("action").and_then(Value::as_str) == Some("read")))
@@ -3725,7 +3725,7 @@ pub(super) async fn run(
                                 if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                     loop_auto_recoveries += 1;
                                     loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
-                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} â€” pivoting strategy."));
                                     native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                     feedback = reason;
                                     batch_pivoted = true;
@@ -3747,7 +3747,7 @@ pub(super) async fn run(
                                 match verdict {
                                     GuardVerdict::TripBreaker(ref msg) if signal.reason == "strategy_reset" => {
                                         if loop_guard.strategy_reset_limit_reached() {
-                                            // Step 4.2b: Cap reached — cleanly halt with diagnostic.
+                                            // Step 4.2b: Cap reached â€” cleanly halt with diagnostic.
                                             task.status = TaskStatus::Blocked;
                                             task.last_message = format!("Loop guard tripped: {msg}. Progress is saved; resume to continue.");
                                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {msg}")));
@@ -3796,7 +3796,7 @@ pub(super) async fn run(
                                 let _ = window.emit(event_name, IrisEvent::Status("Recovering: analyzing tool error and adjusting approach...".into()));
                             }
                             
-                            // Step 4.1b: Exit-on-Green bookkeeping — count post-green calls and
+                            // Step 4.1b: Exit-on-Green bookkeeping â€” count post-green calls and
                             // record failed attempts in the dead-end ledger when a call fails.
                             if let Some(ref mut run_state) = trudge_run {
                                 run_state.record_post_green_call();
@@ -3821,7 +3821,7 @@ pub(super) async fn run(
                         }
                         Err(err) => {
                             // Sprint 4C-5: a dispatch error on a mutation is a failed
-                            // executed mutation — record it ONCE so genuine repeated
+                            // executed mutation â€” record it ONCE so genuine repeated
                             // failed edits still warn (2x) and halt (3x) cleanly.
                             if is_mutation {
                                 let verdict = loop_guard.record_mutation_outcome(target_path.as_deref(), false, false);
@@ -3835,7 +3835,7 @@ pub(super) async fn run(
                                     if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                         loop_auto_recoveries += 1;
                                         loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
-                                        record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                        record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} â€” pivoting strategy."));
                                         native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.")));
                                         feedback = reason;
                                         batch_pivoted = true;
@@ -3847,7 +3847,7 @@ pub(super) async fn run(
                                     break;
                                 }
                             }
-                            // Sprint 4C-6: KV-cache-safe soft-blocking — track repeated
+                            // Sprint 4C-6: KV-cache-safe soft-blocking â€” track repeated
                             // (tool, normalized_error) pairs so we can reject identical failing
                             // calls locally without mutating ollama_tools_payload. This keeps the
                             // advertised tools payload byte-identical across turns so Ollama reuses
@@ -3864,7 +3864,7 @@ pub(super) async fn run(
                             // Step 2.5: Discovery-first preflight. When a path/file read fails,
                             // the model must run ONE lightweight inventory/connection check
                             // (project_connections or project_files list/search) before retrying
-                            // the same failed path — no blind repeated reads on a missing path.
+                            // the same failed path â€” no blind repeated reads on a missing path.
                             let is_path_read_failure = (tool == "read_file" || (tool == "project_files" && matches!(dispatch_args.get("action").and_then(Value::as_str), Some("read"))))
                                 && dispatch_args.get("path").and_then(Value::as_str).is_some();
                             if is_path_read_failure && !discovery_done {
@@ -3879,7 +3879,7 @@ pub(super) async fn run(
                                 feedback = pivot_msg;
                                 continue;
                             }
-                            // Step 4.1b: Dead-end ledger — record the failed dispatch attempt.
+                            // Step 4.1b: Dead-end ledger â€” record the failed dispatch attempt.
                             if let Some(ref mut run_state) = trudge_run {
                                 run_state.record_failed_attempt(trudge_runner::FailedAttempt {
                                     approach: format!("{dispatch_tool}({})", excerpt(&args_fingerprint, 120)),
@@ -3906,7 +3906,7 @@ pub(super) async fn run(
             match parse_model_action(&raw, &tools) {
                 Ok(action) => Ok(action),
                 Err(_) => {
-                    // Sprint 4B-1b: Plain-text fallback — if content is non-empty, treat as Finish.
+                    // Sprint 4B-1b: Plain-text fallback â€” if content is non-empty, treat as Finish.
                     let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
                     if !content.trim().is_empty() {
                         Ok(AgentAction::Finish { message: content.trim().to_string() })
@@ -4004,7 +4004,7 @@ pub(super) async fn run(
                 } else { Err("No unfinished task for this project is available to resume.".into()) }
             }
             AgentAction::Finish { message } => {
-                // Step 2.5: Receipt integrity check — flag unresolved placeholder tokens in
+                // Step 2.5: Receipt integrity check â€” flag unresolved placeholder tokens in
                 // completion receipts/summaries rather than treating them as verified metadata.
                 let unfenced_receipt: String = {
                     let mut in_fence = false;
@@ -4046,8 +4046,8 @@ pub(super) async fn run(
                             &message,
                         ))
                 {
-                    // Sprint 4C-2: Combine both guards — narration_is_unexecuted_filler AND
-                    // should_nudge_unexecuted_action_request — so Iris executes the requested action
+                    // Sprint 4C-2: Combine both guards â€” narration_is_unexecuted_filler AND
+                    // should_nudge_unexecuted_action_request â€” so Iris executes the requested action
                     // on Turn 1 instead of stopping with a bridge-status card or summary when the
                     // user's goal asks to create/add/edit/make/build/delete/attach/update/fix something.
                     narration_nudges += 1;
@@ -4188,7 +4188,7 @@ pub(super) async fn run(
                     // project_files(read/list/search) and call_project_tool(effect:"read")
                     // are NOT mutations; only mutating actions count.
                     let is_mutation = is_mutation_tool_call(&tool, &arguments);
-                    // Sprint 4C-5: pre-execution record — outcome not yet known, so the
+                    // Sprint 4C-5: pre-execution record â€” outcome not yet known, so the
                     // stagnation breaker will not count this call until it actually runs.
                     let record = ToolCallRecord::pre_execution(&tool, &args_fingerprint, target_path.as_deref(), is_mutation);
                     let mut executed_record = Some(record);
@@ -4204,7 +4204,7 @@ pub(super) async fn run(
                             if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                 loop_auto_recoveries += 1;
                                 loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
-                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} â€” pivoting strategy."));
                                 feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
                                 continue;
                             }
@@ -4323,7 +4323,7 @@ pub(super) async fn run(
                                                 if AgentLoopGuard::allow_loop_auto_recovery(auto_recover_loop_guard, loop_auto_recoveries, MAX_LOOP_AUTO_RECOVERIES) {
                                                     loop_auto_recoveries += 1;
                                                     loop_guard.reset_for_auto_recovery(); auto_recovery_temp_boost_steps = 2;
-                                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} — pivoting strategy."));
+                                                    record_reasoning(window,event_name,&mut task,&format!("Loop guard auto-recovery ({loop_auto_recoveries}/3): {reason} â€” pivoting strategy."));
                                                     feedback = format!("Loop guard tripped: {reason}. Auto-recovery {loop_auto_recoveries}/3: do NOT repeat this failing pattern; change your approach or arguments and continue.");
                                                     continue;
                                                 }
@@ -4419,7 +4419,7 @@ pub(super) async fn run(
                                 // After a tool's arguments fail validation twice in a task, disable it so a
                                 // weak model cannot keep re-issuing the same malformed call for minutes.
                                 // EXCEPTION: MCP multiplexer tools (call_project_tool, list_project_tools) are
-                                // NEVER permanently disabled — they gate all 35+ MCP tools. Instead, scope
+                                // NEVER permanently disabled â€” they gate all 35+ MCP tools. Instead, scope
                                 // validation strikes per (tool_name, inner_mcp_tool_name) with a higher cap
                                 // and reset on any valid call. Let AgentLoopGuard handle true identical loops.
                                 if err.contains("failed schema validation") {
@@ -4548,7 +4548,7 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
     let mut flags = read_setup_flags(app);
     flags.network_enabled &= request.network_allowed;
     // Step 4.1b: read_web_page is only advertised when the current user message carries an
-    // http(s) URL (or a web search returned URLs this turn — those URLs land in the message
+    // http(s) URL (or a web search returned URLs this turn â€” those URLs land in the message
     // history), preventing read_web_page detours on turns without a real source URL.
     let url_present = message_has_url(&request.messages);
     let mut tools: Vec<Value> = request.tools.clone().unwrap_or_default().into_iter().filter(|tool| {
@@ -4560,7 +4560,7 @@ fn available_tools(app: &tauri::AppHandle, request: &OllamaChatRequest) -> Vec<V
             _ => true,
         }
     }).collect();
-    // Step 4.1b: Gate read_agent_notes exposure — hidden unless the goal requests memory recall
+    // Step 4.1b: Gate read_agent_notes exposure â€” hidden unless the goal requests memory recall
     // (Step 2.7 rule applied at the catalog level; resume turns keep it via the caller).
     let expose_agent_notes = should_expose_agent_notes_tool(false, &request.messages.iter().rev().find(|msg| msg.role == "user").map(|msg| msg.content.as_str()).unwrap_or(""));
     for (name, description, properties) in [
@@ -4710,10 +4710,10 @@ async fn run_tool(
         "consult_model" => {
             let role = args["role"].as_str().unwrap_or("");
             let prompt = args["prompt"].as_str().unwrap_or("");
-            // Step 2.6: Handoff transport hygiene — sanitize duplicated [url](url)
+            // Step 2.6: Handoff transport hygiene â€” sanitize duplicated [url](url)
             // autolinks in the handoff prose (fenced code blocks are never touched).
             let prompt = normalize_handoff_links(prompt);
-            // Step 2.6: Handoff contract gate — parse source-anchored slices from the
+            // Step 2.6: Handoff contract gate â€” parse source-anchored slices from the
             // prompt and withhold auto-handoff when a slice is truncated or incomplete.
             let slices = parse_handoff_slices(&prompt);
             let contract = validate_handoff_contract(&prompt, &slices);
@@ -4735,7 +4735,7 @@ async fn run_tool(
                 let reason = reasons.join("; ");
                 // run_tool receives task by shared reference; surface the withheld-handoff
                 // reason through the tool error channel instead of the reasoning log.
-                return Err(format!("Handoff withheld — {reason}. Resend formal handoffs with every required section (goal/objective, scope/boundaries, verification gate, receipt format) and complete source slices before delegating."));
+                return Err(format!("Handoff withheld â€” {reason}. Resend formal handoffs with every required section (goal/objective, scope/boundaries, verification gate, receipt format) and complete source slices before delegating."));
             }
             let prompt = prompt.as_str();
             // For "summarizer" role, try Fast Helper first if available
@@ -4775,7 +4775,7 @@ async fn run_tool(
                 Ok((image,status))=>{
                     let kb=image.len()/1400;
                     let capture_note=format!("{status}. A real screen capture (~{kb} KB of PNG data) was taken just now.");
-                    let prompt=format!("This is a REAL screenshot captured from the user's screen moments ago ({capture_note}). Describe only what is actually visible — the windows, apps, visible text and layout you can literally see. Do not invent, assume, or guess content that is not clearly present; if part is blurry or unreadable, say that plainly. Then note anything relevant to the user's request: {}",excerpt(&task.goal,1200));
+                    let prompt=format!("This is a REAL screenshot captured from the user's screen moments ago ({capture_note}). Describe only what is actually visible â€” the windows, apps, visible text and layout you can literally see. Do not invent, assume, or guess content that is not clearly present; if part is blurry or unreadable, say that plainly. Then note anything relevant to the user's request: {}",excerpt(&task.goal,1200));
                     let vision=consult_model(app,"vision",&prompt,&[image],control,&setup_flags.inference_provider).await.unwrap_or_else(|error|serde_json::json!({"error":error}));
                     serde_json::json!({"capture":capture_note,"visionReport":vision,"note":"The capture itself is real; visionReport is the local vision model's best-effort reading and may miss or misread details. Report what it actually saw and do not add screen contents it did not mention."})
                 },
@@ -5338,7 +5338,7 @@ mod tests {
         assert!(!feedback.contains("[truncated; read the stored evidence for more]"), "bounded read must not be middle-truncated");
         assert!(feedback.contains("File: src/main.rs"), "path header must be present");
         assert!(feedback.contains("Total lines: 160"), "totalLines must be surfaced");
-        // Middle lines (25-35) must survive intact — no JSON escaping, no ellipsis.
+        // Middle lines (25-35) must survive intact â€” no JSON escaping, no ellipsis.
         for n in 25..=35 {
             assert!(feedback.contains(&format!("line {n:03}: const VALUE_{n:03} = {n};")), "middle line {n} must survive intact");
         }
@@ -6533,7 +6533,7 @@ mod tests {
     /// Sprint 4B-1d Test 2: build_bridge_guidance formats cached MCP server instructions and user notes generically.
     #[test]
     fn test_build_bridge_guidance_formats_instructions_and_notes() {
-        use super::agent_tools::{cache_mcp_instructions, get_cached_mcp_instructions};
+        use super::agent_tools::cache_mcp_instructions;
         
         // Cache instructions for a test bridge.
         cache_mcp_instructions("test_bridge_1", Some("Server instructions here."));
@@ -6683,7 +6683,7 @@ mod sprint_4c2_tests {
 
     #[test]
     fn test_should_nudge_unexecuted_action_request_rejects_when_tools_executed() {
-        // Goal asks to create, but tools were already executed — no nudge needed.
+        // Goal asks to create, but tools were already executed â€” no nudge needed.
         let goal = "create a new scene";
         let has_project_or_bridge = true;
         let executed_tool_calls = 2; // Tools already ran.
@@ -7276,8 +7276,8 @@ mod step_2_7_tests {
 
 | Component | Status |
 | --- | --- |
-| Iris-App | ✅ Built |
-| Tests | ✅ Passing |
+| Iris-App | âœ… Built |
+| Tests | âœ… Passing |
 
 All deliverables complete. Standing by."#;
         
@@ -7371,7 +7371,7 @@ mod stage_b2_tests {
     }
 }
 
-/// Step 4.0a-1: Tests for shared vision fix — image preservation, intake routing, error surfacing.
+/// Step 4.0a-1: Tests for shared vision fix â€” image preservation, intake routing, error surfacing.
 #[cfg(test)]
 mod step_4_0a1_tests {
     use super::*;
@@ -7381,7 +7381,7 @@ mod step_4_0a1_tests {
     fn image_survives_into_active_native_messages() {
         // Verify that when the latest user message carries images, they are preserved
         // into native_messages so Qwen4 on Ollama actually receives what's in the screenshot.
-        let budget = ModelBudget::for_capacity(32, 7.0, 4096);
+        let _budget = ModelBudget::for_capacity(32, 7.0, 4096);
         let request = OllamaChatRequest {
             model: "qwen4".into(),
             messages: vec![
@@ -7394,7 +7394,7 @@ mod step_4_0a1_tests {
             network_allowed: true,
             read_only: false,
         };
-        let task = AgentTask::new("t1".into(), 1, None, "what do you see?".into(), "qwen4".into());
+        let _task = AgentTask::new("t1".into(), 1, None, "what do you see?".into(), "qwen4".into());
         
         // Simulate the native_messages initialization logic from line ~2296.
         let latest = request.messages.iter().rposition(|message| message.role == "user");
@@ -7619,7 +7619,7 @@ mod step_4_1b_tests {
         for (idx, msg) in msgs.iter().enumerate() {
             let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
             let out = if idx < verbatim_start && content.chars().count() > TIERED_HISTORY_POINTER_THRESHOLD {
-                format!("[Prior turn #{} archived ({} chars) — request recall if exact text is needed]", idx + 1, content.chars().count())
+                format!("[Prior turn #{} archived ({} chars) â€” request recall if exact text is needed]", idx + 1, content.chars().count())
             } else {
                 content.to_string()
             };
@@ -7641,7 +7641,7 @@ mod step_4_1b_tests {
         assert_eq!(result[6], short_body);
     }
 
-    /// Step 4.2b: KV-prefix ordering — volatile messages go to tail, not index 0.
+    /// Step 4.2b: KV-prefix ordering â€” volatile messages go to tail, not index 0.
     #[test]
     fn kv_prefix_ordering_places_volatile_at_tail() {
         // Simulate turn_request.messages with a stable prefix and a latest user message.
@@ -7762,7 +7762,7 @@ mod step_4_1b_tests {
         active_paths.insert("foo.rs".to_string());
         active_paths.insert("bar.rs".to_string());
         
-        let masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
+        let _masked = batch_compact_observations(&mut native_messages, OBSERVATION_INLINE_KEEP, &active_paths);
         
         // The newest read for each active path should be pinned inline, even if older than the keep window.
         let tool_bodies: Vec<String> = native_messages.iter()
@@ -7818,7 +7818,7 @@ mod step_4_1b_tests {
             .count();
         assert_eq!(last_compacted_tool_count, 16);
 
-        // Steps 17-19: one new observation each — gate must stay closed (append-only).
+        // Steps 17-19: one new observation each â€” gate must stay closed (append-only).
         let mut running_total = last_compacted_tool_count;
         for step in 17..=19u64 {
             native_messages.push(json!({"role": "assistant", "content": format!("Evidence #{step}: tool ok.")}));
@@ -7830,16 +7830,16 @@ mod step_4_1b_tests {
         }
 
         // Even at high token usage (>60%), fewer than 4 new observations must not fire.
-        // Baseline is 19; add one huge observation (new_obs = 1) — under the 4-new minimum.
+        // Baseline is 19; add one huge observation (new_obs = 1) â€” under the 4-new minimum.
         let last_compacted_tool_count = running_total;
-        let huge = "x".repeat(32_000 * 4); // ~128k chars ≈ 32k tokens vs a 32k context budget
+        let huge = "x".repeat(32_000 * 4); // ~128k chars â‰ˆ 32k tokens vs a 32k context budget
         native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": huge}));
         running_total += 1;
         let (should, new_obs) = should_run_batch_compaction(&native_messages, 32_000, last_compacted_tool_count);
         assert_eq!(new_obs, running_total - last_compacted_tool_count);
         assert!(!should, "High token usage alone must not fire with only 1 NEW observation past the baseline");
 
-        // Two more small observations bring new_obs to 3 — still under the minimum.
+        // Two more small observations bring new_obs to 3 â€” still under the minimum.
         native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "body extra"}));
         native_messages.push(json!({"role": "tool", "tool_name": "project_files", "content": "body extra2"}));
         running_total += 2;
@@ -7872,7 +7872,6 @@ mod step_4_1b_tests {
 #[cfg(test)]
 mod step_4_2c12_tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn classify_first_call_returns_execute() {

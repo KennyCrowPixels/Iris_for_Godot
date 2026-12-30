@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+﻿use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,7 +258,7 @@ impl AgentTask {
             let mark = match item.status.as_str() { "done" => "[x]", "dropped" => "[-]", _ => "[ ]" };
             if item.note.is_empty() { format!("{mark} {}. {}", item.id, item.text) } else { format!("{mark} {}. {} ({})", item.id, item.text, item.note) }
         }).collect::<Vec<_>>().join("\n");
-        format!("Requirements checklist — cover EVERY open item before finishing; edit it with update_checklist (check, add, edit or drop items) as you learn more:\n{lines}")
+        format!("Requirements checklist â€” cover EVERY open item before finishing; edit it with update_checklist (check, add, edit or drop items) as you learn more:\n{lines}")
     }
 
     /// Apply a model-issued edit: {check:[ids], uncheck:[ids], add:[text], edit:[{id,text}], drop:[ids], note:{id:text}}.
@@ -715,7 +715,7 @@ mod tests {
         // The new implementation tracks last_reviewed_ok_obs_id and only allows a second review
         // when a NEW ok==true observation has arrived since the last review.
         let mut state = task();
-        let budget = ModelBudget::for_capacity(16, 7.0, 8192);
+        let _budget = ModelBudget::for_capacity(16, 7.0, 8192);
 
         // Record one successful observation.
         let obs_id_1 = state.observe("read_web_page", true, true, false, "Source evidence");
@@ -729,12 +729,12 @@ mod tests {
         // Second review should be BLOCKED: no new ok==true observation since last review.
         assert!(!state.has_new_successful_evidence_since_review());
 
-        // Record a FAILED observation only — does NOT unlock a second review.
+        // Record a FAILED observation only â€” does NOT unlock a second review.
         let obs_id_2 = state.observe("read_web_page", false, true, false, "Failed fetch");
         assert_eq!(obs_id_2, 2);
         assert!(!state.has_new_successful_evidence_since_review());
 
-        // Record a NEW successful observation — NOW a second review is allowed.
+        // Record a NEW successful observation â€” NOW a second review is allowed.
         let obs_id_3 = state.observe("read_web_page", true, true, false, "New evidence");
         assert_eq!(obs_id_3, 3);
         assert!(state.has_new_successful_evidence_since_review());

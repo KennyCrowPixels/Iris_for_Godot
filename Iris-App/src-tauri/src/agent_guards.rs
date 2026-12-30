@@ -1516,7 +1516,7 @@ mod tests {
         for _ in 0..4 {
             let _ = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None);
         }
-        let (verdict5, signal5) = guard
+        let (_verdict5, signal5) = guard
             .evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
             .expect("Expected Strategy-Reset on 5th repeat");
         assert_eq!(signal5.reason, "strategy_reset");
@@ -1624,12 +1624,12 @@ mod tests {
         assert_eq!(guard.zero_progress_count(), 2);
         
         // Repeat 3 should trigger WarnAndRedirect.
-        let (verdict3, signal3) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+        let (_verdict3, signal3) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
             .expect("Expected warn at repeat 3");
         assert_eq!(signal3.repeat_count, 3);
         
         // Repeat 4: should also trigger WarnAndRedirect (pattern is banned).
-        let (verdict4, signal4) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
+        let (_verdict4, signal4) = guard.evaluate_4d("project_files", &args, Some("stuck.rs"), Some(obs), None)
             .expect("Expected warn at repeat 4");
         assert_eq!(signal4.repeat_count, 4);
         
