@@ -21,6 +21,7 @@ mod self_edit_sandbox;
 mod local_command;
 mod roles;
 mod runtime_manager;
+mod project_map;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -325,6 +326,7 @@ fn main() {
                     runtime_manager::basalt_wake,
                     commands::probe_openai_provider_health,
                     commands::discover_openai_provider_models,
+                    project_map::get_project_map,
                     roles::list_roles,
                     roles::save_custom_role,
                     roles::delete_custom_role,
