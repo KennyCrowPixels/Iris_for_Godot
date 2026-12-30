@@ -786,6 +786,12 @@ test("companionState derivation maps live work-log entries to visual states", as
   assert.equal(deriveCompanionState({ latestEntry: mk("Build failed with error"), isRunning: true }), "error");
   assert.equal(classifyCompanionEntry("warning: retrying request"), "warn");
   assert.equal(classifyCompanionEntry("step completed"), "ok");
+  
+  // Test recovering state when running and text matches RECOVERING_PATTERN
+  assert.equal(deriveCompanionState({ latestEntry: mk("Recovering: analyzing tool error and adjusting approach..."), isRunning: true }), "recovering");
+  
+  // Test idle settle after completed normal tool step (not stuck on reading/thinking)
+  assert.equal(deriveCompanionState({ latestEntry: mk("Reading file src/main.rs"), isRunning: false, isPaused: false }), "idle");
 });
 
 test("work-log retention cap keeps more than 24 entries (60 preserved intact)", async () => {

@@ -13,7 +13,8 @@ export type CompanionState =
   | "editing"
   | "running_tool"
   | "paused"
-  | "error";
+  | "error"
+  | "recovering";
 
 export type CompanionWorkLogEntry = {
   ts: number;
@@ -33,6 +34,7 @@ const COMPANION_STATE_LABELS: Record<CompanionState, string> = {
   running_tool: "Running tool",
   paused: "Paused",
   error: "Error",
+  recovering: "Adjusting...",
 };
 
 const ERROR_PATTERN = /\b(error|failed|failure|exception|crash(ed)?|panic)\b/i;
@@ -40,6 +42,7 @@ const WARN_PATTERN = /\b(warn(ing)?|retry|retrying|timeout|timed out|slow|blocke
 const READ_PATTERN = /\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching|open(ed|ing)? file|view(ing)?)\b/i;
 const EDIT_PATTERN = /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating|insert|inserting|replace|replacing|mkdir|move file|delete file)\b/i;
 const TOOL_PATTERN = /\b(tool|mcp|exec(ute|uting)?|command|shell|terminal|run(ning)? (a )?tool|invoke|subprocess)\b/i;
+const RECOVERING_PATTERN = /recovering:|adjusting approach|pivoting strategy|retrying|loop guard auto-recovery/i;
 
 export function classifyCompanionEntry(text: string): CompanionEntryStatus {
   const normalized = String(text || "");
@@ -56,10 +59,22 @@ export function deriveCompanionState(args: {
   lastStatus?: CompanionEntryStatus | null;
 }): CompanionState {
   if (args.isPaused) return "paused";
+  
+  // Check for recovering state when running and text matches pattern
+  const text = String(args.latestEntry?.text || "").toLowerCase();
+  if (args.isRunning && RECOVERING_PATTERN.test(text)) return "recovering";
+  
+  // When not running and not paused, settle cleanly to idle unless explicitly in error state
+  if (!args.isRunning) {
+    const status = args.lastStatus || (args.latestEntry ? classifyCompanionEntry(args.latestEntry.text) : "ok");
+    return status === "error" ? "error" : "idle";
+  }
+  
+  // Running and not recovering - check for error state
   const status = args.lastStatus || (args.latestEntry ? classifyCompanionEntry(args.latestEntry.text) : "ok");
   if (status === "error") return "error";
-  const text = String(args.latestEntry?.text || "").toLowerCase();
-  if (!args.isRunning) return "idle";
+  
+  // Map to activity states based on text patterns
   if (TOOL_PATTERN.test(text)) return "running_tool";
   if (EDIT_PATTERN.test(text)) return "editing";
   if (READ_PATTERN.test(text)) return "reading";

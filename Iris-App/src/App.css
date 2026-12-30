@@ -2803,6 +2803,11 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   opacity: 0.45;
 }
 
+.companion-avatar-recovering .companion-orb {
+  stroke: #e6a817;
+  animation: companion-orb-pulse 2s ease-in-out infinite;
+}
+
 @keyframes companion-orb-pulse {
   0%, 100% { opacity: 0.5; }
   50% { opacity: 1; }
@@ -2810,7 +2815,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 
 @media (prefers-reduced-motion: reduce) {
   .companion-avatar-thinking .companion-orb,
-  .companion-avatar-running_tool .companion-orb {
+  .companion-avatar-running_tool .companion-orb,
+  .companion-avatar-recovering .companion-orb {
     animation: none;
   }
 }
