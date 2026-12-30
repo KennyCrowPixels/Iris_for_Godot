@@ -65,6 +65,7 @@ import { CompanionPanel, deriveCompanionState } from "./components/CompanionPane
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
+import { allocateNextTabId, shouldRecallHistoryOnArrow } from "./lib/tabHelpers";
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
@@ -236,6 +237,39 @@ const COMPANION_PANEL_PREFS_KEY = "iris_companion_panel_prefs";
 const WORK_LOG_RETENTION_CAP = 300;
 const AUTONOMOUS_TASKS_KEY = "iris_autonomous_tasks";
 const AUTONOMOUS_RUNTIME_KEY = "iris_autonomous_runtime";
+const TAB_ID_HWM_STORAGE_KEY = "iris_next_tab_id_hwm";
+
+/**
+ * MAC-2: Allocate next monotonic tab ID with localStorage-backed high-water mark.
+ * Prevents recycling closed tab IDs that could collide with stale tab_N.json files on disk.
+ */
+function nextTabId(currentTabs: Tab[]): number {
+  const existingIds = currentTabs.map((t) => t.id);
+  let persistedHighWater = 0;
+  
+  try {
+    const raw = localStorage.getItem(TAB_ID_HWM_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (!isNaN(parsed) && parsed > 0) {
+        persistedHighWater = Math.floor(parsed);
+      }
+    }
+  } catch {
+    // localStorage unavailable or corrupted - fall back to in-memory only
+  }
+
+  const nextId = allocateNextTabId(existingIds, persistedHighWater);
+
+  // Persist the new high-water mark
+  try {
+    localStorage.setItem(TAB_ID_HWM_STORAGE_KEY, String(nextId));
+  } catch {
+    // localStorage unavailable - tab IDs still work in-memory for this session
+  }
+
+  return nextId;
+}
 
 function createBlankAutonomousTask(): AutonomousTaskDraft {
   return {
@@ -9479,7 +9513,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     if (!canAddChatTab) return;
 
     const utilityIdx = tabs.findIndex(tab => tab.type !== "chat");
-    const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+    const newId = nextTabId(tabs);
     const labelNumber = nextChatLabelNumber(tabs);
     const newTab: Tab = { id: newId, title: `Tab #${labelNumber}`, type: "chat", messages: [], promptHistory: [] };
 
@@ -9534,7 +9568,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       return;
     }
     if (tabs.length >= 10) return;
-    const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+    const newId = nextTabId(tabs);
     const title = macrotab === "settings" ? "Settings" : macrotab === "workspace" ? "Workspace" : "Runtimes";
     setTabs([...tabs, { id: newId, title, type: macrotab }]);
     setActiveTab(newId);
@@ -9583,7 +9617,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       setActiveTab(existingToolsTab.id);
     } else {
       if (tabs.length >= 10) return;
-      const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+      const newId = nextTabId(tabs);
       const newToolsTab: Tab = { id: newId, title: "Tools Center", type: "tools" };
       setTabs([...tabs, newToolsTab]);
       setActiveTab(newId);
@@ -9603,7 +9637,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       setActiveTab(existingStatsTab.id);
     } else {
       if (tabs.length >= 10) return;
-      const newId = tabs.length ? Math.max(...tabs.map(t => t.id)) + 1 : 1;
+      const newId = nextTabId(tabs);
       const newStatsTab: Tab = { id: newId, title: "Agent Stats", type: "agent-stats" };
       setTabs([...tabs, newStatsTab]);
       setActiveTab(newId);
@@ -13930,6 +13964,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   setUserPersonaPrompt(next);
                   setUserPersonaDirty(next !== userPersonaSavedPrompt);
                 }}
+                onBlur={() => {
+                  // MAC-2: Auto-save on blur for hot-apply identity changes
+                  if (userPersonaDirty) {
+                    saveUserPersonaPrompt();
+                  }
+                }}
                 rows={8}
                 placeholder="Add your style preferences, behavior constraints, and response preferences here."
                 style={{ width: "100%", minHeight: 180, background: "var(--app-input-bg)", color: "var(--app-text)", border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, boxSizing: "border-box" }}
@@ -13938,22 +13978,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <button className={`setup-btn${userPersonaDirty ? " primary" : ""}`} disabled={!userPersonaDirty} onClick={saveUserPersonaPrompt}>
                   {userPersonaDirty ? "Save User Persona" : "Saved"}
                 </button>
-                <button
-                  className="setup-btn"
-                  onClick={async () => {
-                    try {
-                      const user = await invoke("get_user_persona_prompt") as string;
-                      setUserPersonaPrompt(String(user || ""));
-                      setUserPersonaSavedPrompt(String(user || ""));
-                      setUserPersonaDirty(false);
-                      setUserPersonaActive(String(user || "").trim().length > 0);
-                    } catch (e: any) {
-                      setGeneralPrefsStatus("Failed to reload user persona prompt: " + (e?.message || e));
-                    }
-                  }}
-                >
-                  Reload
-                </button>
+                {/* MAC-2: Removed unnecessary Reload button - auto-saves on blur instead */}
                 {userPersonaActive && (
                   <span style={{ fontSize: 11, color: "#6fbf73" }}>Active in live agent turns</span>
                 )}
@@ -16673,22 +16698,27 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               const target = e.currentTarget;
               const caretStart = target.selectionStart ?? 0;
               const caretEnd = target.selectionEnd ?? caretStart;
-              const hasSelection = caretEnd !== caretStart;
-              const beforeCaret = target.value.slice(0, caretStart);
-              const afterCaret = target.value.slice(caretStart);
-              const atFirstLine = beforeCaret.indexOf("\n") === -1;
-              const atLastLine = afterCaret.indexOf("\n") === -1;
 
-              if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !hasSelection && atFirstLine) {
-                e.preventDefault();
-                recallPromptHistory("older");
-                return;
+              // MAC-2: Use shouldRecallHistoryOnArrow helper for natural multi-line navigation
+              if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                  const historyActive = promptHistoryIndexRef.current >= 0;
+                  const shouldRecall = shouldRecallHistoryOnArrow({
+                    key: e.key,
+                    value: target.value,
+                    selectionStart: caretStart,
+                    selectionEnd: caretEnd,
+                    historyActive
+                  });
+
+                  if (shouldRecall) {
+                    e.preventDefault();
+                    recallPromptHistory(e.key === "ArrowUp" ? "older" : "newer");
+                    return;
+                  }
+                }
               }
-              if (e.key === "ArrowDown" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !hasSelection && atLastLine && promptHistoryIndexRef.current >= 0) {
-                e.preventDefault();
-                recallPromptHistory("newer");
-                return;
-              }
+
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 if (menuLocked) return;

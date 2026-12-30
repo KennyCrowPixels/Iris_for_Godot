@@ -997,9 +997,79 @@ test("App.css styles RoleSelectorPopover and fixes Reasoning Log modal overflow"
   assert.ok(cssSource.includes(".role-selector-pill"), "App.css must style .role-selector-pill");
   assert.ok(cssSource.includes(".role-selector-popover"), "App.css must style .role-selector-popover");
   
-  // Verify Reasoning Log modal overflow fix
-  assert.ok(cssSource.includes("max-height: 85vh"), "autonomous-modal must have max-height: 85vh");
+  // Verify Reasoning Log modal overflow fix (MAC-2 tightened bounds)
+  assert.ok(cssSource.includes("max-height: min(78vh, 720px)"), "autonomous-modal must have max-height: min(78vh, 720px)");
   assert.ok(cssSource.includes("display: flex"), "autonomous-modal must use flex display");
   assert.ok(cssSource.includes("flex-direction: column"), "autonomous-modal must use column direction");
   assert.ok(cssSource.includes("overflow-y: auto"), "autonomous-modal-body must have overflow-y: auto");
+});
+
+test("allocateNextTabId prevents tab ID recycling", async () => {
+  const { allocateNextTabId } = await import("../src/lib/tabHelpers.ts");
+  
+  // Test with existing IDs and high-water mark
+  assert.equal(allocateNextTabId([1, 2], 5), 6);
+  assert.equal(allocateNextTabId([], 5), 6);
+  
+  // Test when existing ID is higher than HWM
+  assert.equal(allocateNextTabId([3, 7], 5), 8);
+  
+  // Test with all zeros
+  assert.equal(allocateNextTabId([], 0), 1);
+});
+
+test("shouldRecallHistoryOnArrow handles multi-line navigation correctly", async () => {
+  const { shouldRecallHistoryOnArrow } = await import("../src/lib/tabHelpers.ts");
+  
+  // Empty input should recall history on ArrowUp
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowUp", value: "", selectionStart: 0, selectionEnd: 0, historyActive: false }),
+    true
+  );
+  
+  // Cursor at index 0 should recall history
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowUp", value: "hello", selectionStart: 0, selectionEnd: 0, historyActive: false }),
+    true
+  );
+  
+  // Line 2 cursor (after newline) should NOT recall history on ArrowUp
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowUp", value: "line1\nline2", selectionStart: 7, selectionEnd: 7, historyActive: false }),
+    false
+  );
+  
+  // Line 1 mid-text without active history should NOT recall
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowUp", value: "hello world", selectionStart: 5, selectionEnd: 5, historyActive: false }),
+    false
+  );
+  
+  // ArrowDown with no history active should NOT recall
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowDown", value: "draft text", selectionStart: 3, selectionEnd: 3, historyActive: false }),
+    false
+  );
+  
+  // Selection (start !== end) should never recall
+  assert.equal(
+    shouldRecallHistoryOnArrow({ key: "ArrowUp", value: "test", selectionStart: 0, selectionEnd: 2, historyActive: true }),
+    false
+  );
+});
+
+test("App.css bounds the Reasoning Log modal with proper flex and overflow", async () => {
+  const cssSource = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  
+  // Verify MAC-2 modal sizing constraints
+  assert.ok(cssSource.includes("width: min(780px, 90vw)"), "autonomous-modal must have width: min(780px, 90vw)");
+  assert.ok(cssSource.includes("max-height: min(78vh, 720px)"), "autonomous-modal must have max-height: min(78vh, 720px)");
+  assert.ok(cssSource.includes("box-sizing: border-box"), "autonomous-modal must use box-sizing: border-box");
+  assert.ok(cssSource.includes("overflow: hidden"), "autonomous-modal must prevent overflow clipping");
+  
+  // Verify header is pinned with flex shrink protection
+  assert.ok(cssSource.includes("flex: 0 0 auto"), "autonomous-modal-top must have flex: 0 0 auto to pin header");
+  
+  // Verify body scrolls independently
+  assert.ok(cssSource.includes("min-height: 0"), "autonomous-modal-body must have min-height: 0 for scroll containment");
 });
