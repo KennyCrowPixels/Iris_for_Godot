@@ -2823,6 +2823,8 @@ pub(super) async fn run(
     let mut completion_directive_injected = false;
     let mut strategy_reset_pending = false;
     let mut banned_patterns: Vec<String> = Vec::new();
+    let mut consecutive_evidence_reads: usize = 0;
+    let mut tracked_active_paths: HashSet<String> = HashSet::new();
     // Step 4.2c-3a: Total tool-message count recorded after the last batch compaction.
     // Compaction only re-fires once enough NEW observations accumulate past this baseline,
     // so steps after a compaction stay strictly append-only (KV prefix cache preserved).
@@ -3248,7 +3250,7 @@ pub(super) async fn run(
                 
                 if should_compact {
                     // Collect active file paths from recent project_files reads in this turn.
-                    let mut active_file_paths = HashSet::new();
+                    let mut active_file_paths = tracked_active_paths.clone();
                     for msg in native_messages.iter().rev().take(32) {
                         if msg.get("role").and_then(Value::as_str) == Some("tool")
                             && matches!(msg.get("tool_name").and_then(Value::as_str), Some("project_files" | "read_file")) {
@@ -3763,6 +3765,25 @@ pub(super) async fn run(
                             };
                             record_reasoning(window, event_name, &mut task, &format!("Evidence #{evidence}: {rich_label} {}.{error_detail}", if tool_result.ok {"returned a result for assessment"} else {"did not return usable evidence"}));
                             let _ = window.emit(event_name, IrisEvent::ToolResult { tool_name: trace_label.clone(), status: if tool_result.ok { "ok" } else { "error" }.into() });
+                            if matches!(dispatch_tool.as_str(), "read_file" | "edit_file" | "write_file" | "project_files") {
+                                if let Some(ref p) = target_path {
+                                    let norm = crate::commands::agent_executor::agent_tools::normalize_workspace_relative_path(p);
+                                    if !norm.is_empty() && norm != "." {
+                                        tracked_active_paths.insert(norm);
+                                    }
+                                }
+                            }
+                            if dispatch_tool == "read_agent_evidence" {
+                                consecutive_evidence_reads += 1;
+                                if let Some(hint) = should_redirect_evidence_read(consecutive_evidence_reads) {
+                                    record_reasoning(window, event_name, &mut task, hint);
+                                }
+                            } else {
+                                consecutive_evidence_reads = 0;
+                            }
+                            if !tool_result.ok {
+                                let _ = window.emit(event_name, IrisEvent::Status("Recovering: analyzing tool error and adjusting approach...".into()));
+                            }
                             
                             // Step 4.1b: Exit-on-Green bookkeeping — count post-green calls and
                             // record failed attempts in the dead-end ledger when a call fails.
@@ -7890,4 +7911,25 @@ mod step_4_2c12_tests {
 
 pub(super) fn is_running(tab_id: u32) -> bool {
     RUNS.get_or_init(Default::default).lock().map(|runs|runs.contains_key(&tab_id)).unwrap_or(true)
+}
+
+pub(super) fn should_redirect_evidence_read(consecutive_evidence_reads: usize) -> Option<&'static str> {
+    if consecutive_evidence_reads >= 2 {
+        Some("Evidence-read redirect: use read_file(path, start_line, end_line) or make your next concrete edit directly instead of re-fetching archived evidence.")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod pc2b_tests {
+    use super::*;
+
+    #[test]
+    fn should_redirect_evidence_read_triggers_at_two_or_more() {
+        assert!(should_redirect_evidence_read(0).is_none());
+        assert!(should_redirect_evidence_read(1).is_none());
+        assert!(should_redirect_evidence_read(2).is_some());
+        assert!(should_redirect_evidence_read(5).is_some());
+    }
 }
