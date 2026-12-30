@@ -1108,3 +1108,45 @@ test("App.css defines .suggested-prompts-bar styles", async () => {
   assert.ok(css.includes(".suggested-prompts-bar"), "CSS must define bar container class");
   assert.ok(css.includes("flex-wrap: wrap"), "bar should use flex wrap for responsive chips");
 });
+
+// MAC-4: CompanionSettingsPanel component tests
+test("sanitizeCompanionName trims, collapses spaces, falls back to Iris on empty", async () => {
+  const { sanitizeCompanionName } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  assert.equal(sanitizeCompanionName("  Iris  "), "Iris");
+  assert.equal(sanitizeCompanionName("Multiple   spaces"), "Multiple spaces");
+  assert.equal(sanitizeCompanionName(""), "Iris");
+  assert.equal(sanitizeCompanionName("   "), "Iris");
+});
+
+test("sanitizeCompanionName caps at 40 characters", async () => {
+  const { sanitizeCompanionName } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  const longName = "A".repeat(50);
+  assert.equal(sanitizeCompanionName(longName).length, 40);
+});
+
+test("isValidAvatarDataUrl accepts PNG/GIF data URLs and rejects invalid strings", async () => {
+  const { isValidAvatarDataUrl } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  // Valid data URLs
+  assert.ok(isValidAvatarDataUrl("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="));
+  assert.ok(isValidAvatarDataUrl("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAAL"));
+  
+  // Invalid strings
+  assert.ok(!isValidAvatarDataUrl("javascript:alert(1)"));
+  assert.ok(!isValidAvatarDataUrl(""));
+  assert.ok(!isValidAvatarDataUrl("../etc/passwd"));
+});
+
+test("CompanionSettingsPanel.tsx exports required types and constants", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("export function CompanionSettingsPanel"), "must export CompanionSettingsPanel component");
+  assert.ok(source.includes("export const COMPANION_AVATAR_STATES"), "must export avatar states constant");
+});
+
+test("App.css defines .companion-avatar-grid styles", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".companion-avatar-grid"), "CSS must define avatar grid class");
+  assert.ok(css.includes("grid-template-columns: repeat(auto-fill, minmax(140px, 1fr))"), "avatar grid should use responsive auto-fill layout");
+});
