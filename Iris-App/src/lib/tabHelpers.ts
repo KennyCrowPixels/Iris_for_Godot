@@ -44,3 +44,58 @@ export function shouldRecallHistoryOnArrow(args: {
 
   return false;
 }
+
+// ---- MAC-6: Duplicate Tab helpers & carry-over prefs ----
+
+/** Which parts of the source chat tab a duplicated tab should carry over. */
+export type DuplicateTabCarryOver = {
+  project: boolean;
+  overrides: boolean;
+  summary: boolean;
+  taskNotes: boolean;
+  messages: boolean;
+};
+
+/** Project linkage is ON by default; everything else starts OFF. */
+export const DEFAULT_DUPLICATE_TAB_CARRY_OVER: DuplicateTabCarryOver = {
+  project: true,
+  overrides: false,
+  summary: false,
+  taskNotes: false,
+  messages: false,
+};
+
+/**
+ * MAC-6: Detect the Duplicate Tab shortcut (Cmd/Ctrl + Option/Alt + T).
+ * Checking `code === "KeyT"` handles macOS Option+T emitting "†" instead of "t".
+ */
+export function isDuplicateTabShortcut(e: { metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean; key?: string; code?: string }): boolean {
+  return !!(e && (e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey && (e.code === "KeyT" || String(e.key || "").toLowerCase() === "t"));
+}
+
+/**
+ * MAC-6: Build the payload for a duplicated tab, including ONLY the opted-in
+ * fields. Never copies live step counters, raw Evidence traces, or loop-guard
+ * state — those stay per-tab and are intentionally excluded.
+ */
+export function buildDuplicatedTabPayload(args: {
+  sourceMessages?: any[];
+  sourceProjectId?: string | null;
+  sourceRoleOverride?: any;
+  sourceNetworkAllowed?: boolean;
+  sourceSummary?: string;
+  sourceTaskNotes?: string;
+  carryOver: DuplicateTabCarryOver;
+}): Record<string, unknown> {
+  const { carryOver } = args || ({} as any);
+  const payload: Record<string, unknown> = {};
+  if (carryOver?.project && args.sourceProjectId) payload.projectId = args.sourceProjectId;
+  if (carryOver?.overrides) {
+    if (args.sourceRoleOverride) payload.roleOverride = args.sourceRoleOverride;
+    if (typeof args.sourceNetworkAllowed === "boolean") payload.networkAllowed = args.sourceNetworkAllowed;
+  }
+  if (carryOver?.summary && args.sourceSummary) payload.summary = args.sourceSummary;
+  if (carryOver?.taskNotes && args.sourceTaskNotes) payload.taskNotes = args.sourceTaskNotes;
+  if (carryOver?.messages && Array.isArray(args.sourceMessages)) payload.messages = args.sourceMessages;
+  return payload;
+}

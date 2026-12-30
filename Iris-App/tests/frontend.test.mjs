@@ -23,6 +23,12 @@ const { mergeProjectDescriptionDrafts, mergeProjectManipulationRootDrafts, compu
 const { SETTINGS_CHILD_TABS, WORKSPACE_CHILD_TABS, macrotabForChildTab, sanitizeChildTabForMacrotab, MACROTAB_DEFAULT_SUBTAB, prependProject, copyCodeBlockToClipboard } = await loadTypescript("../src/lib/navigation.ts");
 const { normalizeRecommendationReport, normalizeHardwareRecommendations, formatHardwareLine } = await loadTypescript("../src/lib/settingsNormalization.ts");
 
+// MAC-5: cascading folder toggles + Repo Assistant URL sanitizer
+const { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } = await loadTypescript("../src/lib/repoTreeHelpers.ts");
+
+// MAC-3: SuggestedPromptsBar component tests - load the helper for unit testing
+const { sanitizeSuggestedPrompts } = await loadTypescript("../src/components/SuggestedPromptsBar.tsx");
+
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
   const down = downsampleTo16k(input, 48000);
@@ -1072,4 +1078,197 @@ test("App.css bounds the Reasoning Log modal with proper flex and overflow", asy
   
   // Verify body scrolls independently
   assert.ok(cssSource.includes("min-height: 0"), "autonomous-modal-body must have min-height: 0 for scroll containment");
+});
+
+// MAC-3: SuggestedPromptsBar component tests
+test("sanitizeSuggestedPrompts trims whitespace and deduplicates case-insensitively", async () => {
+  const input = [
+    { id: "1", label: "  First Prompt  ", prompt: "Hello world" },
+    { id: "2", label: "Second", prompt: "hello WORLD" }, // duplicate, different case - should be dropped
+    { id: "3", label: "", prompt: "Blank label" }, // should be dropped (empty label)
+    { id: "4", label: "Fourth", prompt: "" } // should be dropped (empty prompt)
+  ];
+  
+  const result = sanitizeSuggestedPrompts(input);
+  assert.equal(result.length, 1, "should drop blanks and deduplicate to one unique item");
+  assert.equal(result[0].label, "First Prompt");
+});
+
+test("sanitizeSuggestedPrompts caps at maxItems defaulting to 3", async () => {
+  const input = Array.from({ length: 5 }, (_, i) => ({ id: `${i}`, label: `P${i}`, prompt: `Prompt ${i}` }));
+  assert.equal(sanitizeSuggestedPrompts(input).length, 3);
+  assert.equal(sanitizeSuggestedPrompts(input, 2).length, 2);
+});
+
+test("SuggestedPromptsBar.tsx exports required types and functions", async () => {
+  const source = await readFile(new URL("../src/components/SuggestedPromptsBar.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("export function SuggestedPromptsBar"), "must export SuggestedPromptsBar component");
+  assert.ok(source.includes("export function sanitizeSuggestedPrompts"), "must export sanitize helper");
+});
+
+test("App.css defines .suggested-prompts-bar styles", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".suggested-prompts-bar"), "CSS must define bar container class");
+  assert.ok(css.includes("flex-wrap: wrap"), "bar should use flex wrap for responsive chips");
+});
+
+// MAC-4: CompanionSettingsPanel component tests
+test("sanitizeCompanionName trims, collapses spaces, falls back to Iris on empty", async () => {
+  const { sanitizeCompanionName } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  assert.equal(sanitizeCompanionName("  Iris  "), "Iris");
+  assert.equal(sanitizeCompanionName("Multiple   spaces"), "Multiple spaces");
+  assert.equal(sanitizeCompanionName(""), "Iris");
+  assert.equal(sanitizeCompanionName("   "), "Iris");
+});
+
+test("sanitizeCompanionName caps at 40 characters", async () => {
+  const { sanitizeCompanionName } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  const longName = "A".repeat(50);
+  assert.equal(sanitizeCompanionName(longName).length, 40);
+});
+
+test("isValidAvatarDataUrl accepts PNG/GIF data URLs and rejects invalid strings", async () => {
+  const { isValidAvatarDataUrl } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+  
+  // Valid data URLs
+  assert.ok(isValidAvatarDataUrl("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="));
+  assert.ok(isValidAvatarDataUrl("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAAL"));
+  
+  // Invalid strings
+  assert.ok(!isValidAvatarDataUrl("javascript:alert(1)"));
+  assert.ok(!isValidAvatarDataUrl(""));
+  assert.ok(!isValidAvatarDataUrl("../etc/passwd"));
+});
+
+test("CompanionSettingsPanel.tsx exports required types and constants", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("export function CompanionSettingsPanel"), "must export CompanionSettingsPanel component");
+  assert.ok(source.includes("export const COMPANION_AVATAR_STATES"), "must export avatar states constant");
+});
+
+test("App.css defines .companion-avatar-grid styles", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".companion-avatar-grid"), "CSS must define avatar grid class");
+  assert.ok(css.includes("grid-template-columns: repeat(auto-fill, minmax(140px, 1fr))"), "avatar grid should use responsive auto-fill layout");
+});
+
+// ---- MAC-5: cascading folder toggles + Repo Assistant URL sanitizer ----
+
+test("toggleEntryWithDescendants selects nested subfolders & files without touching sibling folders", () => {
+  const entries = [
+    { id: "root", path: "/repo", isDir: true },
+    { id: "src", path: "/repo/src", isDir: true },
+    { id: "src-deep", path: "/repo/src/deep", isDir: true },
+    { id: "file-a", path: "/repo/src/a.ts" },
+    { id: "file-b", path: "/repo/src/deep/b.ts" },
+    { id: "sibling", path: "/repo/other", isDir: true },
+    { id: "sibling-file", path: "/repo/other/c.ts" },
+  ];
+  const selected = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "src" });
+  assert.deepEqual(selected.slice().sort(), ["file-a", "file-b", "src", "src-deep"].sort());
+  assert.ok(!selected.includes("sibling"), "sibling folder must not be selected");
+  assert.ok(!selected.includes("sibling-file"), "sibling file must not be selected");
+
+  const cleared = toggleEntryWithDescendants({ entries, selectedIds: selected, targetId: "src" });
+  assert.deepEqual(cleared, [], "toggling again clears the folder and all descendants");
+});
+
+test("toggleEntryWithDescendants handles kind-based directories and file-only toggles", () => {
+  const entries = [
+    { id: "dir1", path: "C:\\repo\\assets\\", kind: "directory" },
+    { id: "file1", path: "C:\\repo\\assets\\icon.png" },
+    { id: "plain", path: "C:\\repo\\notes.txt" },
+  ];
+  const selected = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "dir1" });
+  assert.deepEqual(selected.sort(), ["dir1", "file1"]);
+
+  const fileToggled = toggleEntryWithDescendants({ entries, selectedIds: [], targetId: "plain" });
+  assert.deepEqual(fileToggled, ["plain"], "files toggle only themselves");
+});
+
+test("sanitizeRepoAssistantUrls converts markdown links and strips angle brackets", () => {
+  assert.equal(
+    sanitizeRepoAssistantUrls("Install [https://github.com/a/b](https://github.com/a/b)"),
+    "Install https://github.com/a/b"
+  );
+  assert.equal(sanitizeRepoAssistantUrls("clone <https://github.com/x/y.git> now"), "clone https://github.com/x/y.git now");
+  assert.equal(sanitizeRepoAssistantUrls("plain text with no links"), "plain text with no links");
+});
+
+test("App.tsx imports and calls both repoTreeHelpers", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('from "./lib/repoTreeHelpers"'), "App.tsx must import repoTreeHelpers");
+  assert.ok(source.includes("toggleEntryWithDescendants("), "App.tsx must call toggleEntryWithDescendants");
+  assert.ok(source.includes("sanitizeRepoAssistantUrls("), "App.tsx must call sanitizeRepoAssistantUrls");
+});
+
+// ---- MAC-6: Duplicate Tab helpers & UI wiring ----
+
+test("isDuplicateTabShortcut accepts Mac metaKey+altKey+code KeyT with dagger key", async () => {
+  const { isDuplicateTabShortcut } = await loadTypescript("../src/lib/tabHelpers.ts");
+  assert.ok(isDuplicateTabShortcut({ metaKey: true, altKey: true, code: "KeyT", key: "†" }), "Mac Cmd+Opt+T must be accepted");
+  assert.ok(isDuplicateTabShortcut({ ctrlKey: true, altKey: true, key: "t" }), "PC Ctrl+Alt+T must be accepted");
+});
+
+test("isDuplicateTabShortcut rejects shift and plain modifier combos", async () => {
+  const { isDuplicateTabShortcut } = await loadTypescript("../src/lib/tabHelpers.ts");
+  assert.ok(!isDuplicateTabShortcut({ metaKey: true, shiftKey: true, key: "t" }), "Cmd+Shift+T must be rejected");
+  assert.ok(!isDuplicateTabShortcut({ metaKey: true, key: "t" }), "plain Cmd+T must be rejected");
+  assert.ok(!isDuplicateTabShortcut({ altKey: true, key: "t" }), "plain Alt+T must be rejected");
+});
+
+test("buildDuplicatedTabPayload defaults to project-only and includes selected fields", async () => {
+  const { buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER } = await loadTypescript("../src/lib/tabHelpers.ts");
+  const payload = buildDuplicatedTabPayload({
+    sourceMessages: [{ role: "user", text: "hello" }],
+    sourceProjectId: "proj-1",
+    sourceRoleOverride: { primaryRoleId: "coder" },
+    sourceNetworkAllowed: true,
+    sourceSummary: "digest",
+    sourceTaskNotes: "notes",
+    carryOver: DEFAULT_DUPLICATE_TAB_CARRY_OVER,
+  });
+  assert.deepEqual(payload, { projectId: "proj-1" }, "defaults must carry only the project");
+
+  const full = buildDuplicatedTabPayload({
+    sourceMessages: [{ role: "user", text: "hello" }],
+    sourceProjectId: "proj-1",
+    sourceRoleOverride: { primaryRoleId: "coder" },
+    sourceNetworkAllowed: true,
+    sourceSummary: "digest",
+    sourceTaskNotes: "notes",
+    carryOver: { project: true, overrides: true, summary: true, taskNotes: true, messages: true },
+  });
+  assert.deepEqual(full, {
+    projectId: "proj-1",
+    roleOverride: { primaryRoleId: "coder" },
+    networkAllowed: true,
+    summary: "digest",
+    taskNotes: "notes",
+    messages: [{ role: "user", text: "hello" }],
+  });
+});
+
+test("App.tsx wires Duplicate tab below New tab with disabled state when non-chat", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('onClick={handleNewTab}>New tab</div>'), "File menu must keep the New tab item");
+  assert.ok(source.includes("Duplicate tab"), "File menu must include a Duplicate tab item");
+  const newTabIdx = source.indexOf('onClick={handleNewTab}>New tab</div>');
+  const dupIdx = source.indexOf("Duplicate tab");
+  assert.ok(newTabIdx !== -1 && dupIdx > newTabIdx, "Duplicate tab must render below New tab");
+  assert.ok(source.includes('currentTab?.type !== "chat" ? " disabled" : ""'), "Duplicate tab must be disabled when a chat tab is not active");
+});
+
+test("App.tsx renders the empty-state sentence inside a single inline flow", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="empty-state-sentence"'), "empty-state sentence must use a single flowing paragraph");
+  assert.ok(!source.includes('<strong>{assistantLabel}:</strong>{" "}\n              No chats are open.'), "old stacked empty-state markup must be gone");
+});
+
+test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm check", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
+  assert.ok(source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule");
 });

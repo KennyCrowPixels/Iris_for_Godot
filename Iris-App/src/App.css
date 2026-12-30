@@ -1291,6 +1291,27 @@ button {
   color: #ddd;
 }
 
+/* MAC-5: Workspace Repos/Projects — single smooth outer scroll, no nested bars. */
+.workspace-repos-list,
+.workspace-project-tree {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: hidden;
+}
+
+.workspace-repo-tree {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: hidden;
+}
+
+.index-all-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
 @media (max-width: 900px) {
   .llm-settings-card {
     width: calc(100% - 24px);
@@ -1340,6 +1361,17 @@ button {
 
 .empty-state-bubble {
   flex: 1 1 320px;
+}
+
+/* MAC-6: keep the empty-state sentence flowing as one wrapped paragraph */
+.empty-state-sentence {
+  margin: 0;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.empty-state-sentence strong {
+  font-weight: 700;
 }
 
 .empty-workspace-card {
@@ -2744,6 +2776,20 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   margin-left: 0;
 }
 
+/* MAC-6: File menu dropdown hint (shortcut label) + disabled item styling */
+.dropdown-hint {
+  margin-left: 8px;
+  font-size: 11px;
+  opacity: 0.65;
+  letter-spacing: 0.02em;
+}
+
+.dropdown-item.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 /* ============================================================
    Step 4.2c-2: Companion / Activity side panel
    ============================================================ */
@@ -2918,4 +2964,238 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .chat-root.light-theme .companion-panel {
   background: var(--app-panel-bg, #ffffff);
   border-left-color: var(--app-border, #cccccc);
+}
+
+/* MAC-3: SuggestedPromptsBar chip bar */
+.suggested-prompts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--app-panel-bg);
+  border-top: 1px solid var(--app-border);
+}
+
+.suggested-prompts-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.suggested-prompts-bar button:hover {
+  background: rgba(var(--app-accent-rgb), 0.08);
+}
+
+.suggested-prompt-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: transparent;
+  font-size: 12px;
+  animation: pulse-placeholder 1.3s ease-in-out infinite;
+}
+
+@keyframes pulse-placeholder {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.75; }
+}
+
+.dismiss-btn {
+  margin-left: auto !important;
+  padding: 3px 8px !important;
+  font-size: 16px !important;
+  line-height: 1 !important;
+  color: var(--app-muted) !important;
+  background: transparent !important;
+}
+
+.dismiss-btn:hover {
+  color: var(--app-text) !important;
+}
+
+/* MAC-4: CompanionSettingsPanel styles */
+.companion-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 20px;
+  background: var(--app-panel-bg);
+  border-radius: 8px;
+}
+
+.companion-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.companion-section h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--app-text);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.companion-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.companion-field label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--app-muted);
+}
+
+.companion-field input[type="text"],
+.companion-field textarea {
+  padding: 8px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.companion-field textarea {
+  resize: vertical;
+  min-height: 100px;
+}
+
+.companion-saved-hint {
+  font-size: 11px;
+  color: var(--app-muted);
+  font-style: italic;
+}
+
+.companion-btn-reset {
+  align-self: flex-start;
+  padding: 6px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.companion-btn-reset:hover {
+  background: rgba(var(--app-accent-rgb), 0.08);
+  border-color: var(--app-accent);
+}
+
+/* Avatar Grid */
+.companion-avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 16px;
+}
+
+.companion-avatar-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: var(--app-surface);
+}
+
+.companion-avatar-preview {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--app-panel-bg);
+  overflow: hidden;
+}
+
+.companion-avatar-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.companion-orb-placeholder {
+  width: 60%;
+  aspect-ratio: 1 / 1;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, rgba(var(--app-accent-rgb), 0.4), rgba(var(--app-accent-rgb), 0.1));
+  animation: pulse-placeholder 2s ease-in-out infinite;
+}
+
+.companion-avatar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.companion-avatar-actions button {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--app-text);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.companion-avatar-actions button:hover:not(:disabled) {
+  background: rgba(var(--app-accent-rgb), 0.08);
+  border-color: var(--app-accent);
+}
+
+.companion-avatar-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.companion-btn-clear {
+  color: var(--app-muted) !important;
+}
+
+.companion-avatar-label {
+  font-size: 10px;
+  color: var(--app-muted);
+  text-align: center;
+  text-transform: capitalize;
+}
+
+/* Toggle Label */
+.companion-toggle-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.companion-toggle-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.companion-toggle-label span {
+  font-size: 13px;
+  color: var(--app-text);
 }

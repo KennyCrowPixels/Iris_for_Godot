@@ -65,7 +65,8 @@ import { CompanionPanel, deriveCompanionState } from "./components/CompanionPane
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { summarizeExchange } from "./lib/summarize";
-import { allocateNextTabId, shouldRecallHistoryOnArrow } from "./lib/tabHelpers";
+import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
+import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
@@ -238,6 +239,25 @@ const WORK_LOG_RETENTION_CAP = 300;
 const AUTONOMOUS_TASKS_KEY = "iris_autonomous_tasks";
 const AUTONOMOUS_RUNTIME_KEY = "iris_autonomous_runtime";
 const TAB_ID_HWM_STORAGE_KEY = "iris_next_tab_id_hwm";
+const DUPLICATE_TAB_CARRY_OVER_KEY = "iris_duplicate_tab_carry_over";
+
+/** MAC-6: read persisted Duplicate Tab carry-over prefs (guarded, defaults to project-only). */
+function readDuplicateTabCarryOver(): DuplicateTabCarryOver {
+  try {
+    const raw = localStorage.getItem(DUPLICATE_TAB_CARRY_OVER_KEY);
+    if (!raw) return { ...DEFAULT_DUPLICATE_TAB_CARRY_OVER };
+    const parsed = JSON.parse(raw);
+    return {
+      project: !!parsed?.project,
+      overrides: !!parsed?.overrides,
+      summary: !!parsed?.summary,
+      taskNotes: !!parsed?.taskNotes,
+      messages: !!parsed?.messages,
+    };
+  } catch {
+    return { ...DEFAULT_DUPLICATE_TAB_CARRY_OVER };
+  }
+}
 
 /**
  * MAC-2: Allocate next monotonic tab ID with localStorage-backed high-water mark.
@@ -3429,6 +3449,18 @@ function App() {
   const tabTurnCounterRef = useRef<Record<number, number>>({});
   const rustHadDeltaByTabRef = useRef<Record<number, boolean>>({});
   const rustDeltaQueueByTabRef = useRef<Record<number, string>>({});
+  // MAC-6: track whether a tab is actively streaming text deltas (for ThinkingDots rule)
+  const isStreamingTextByTabRef = useRef<Record<number, boolean>>({});
+  const lastStreamDeltaAtByTabRef = useRef<Record<number, number>>({});
+  const [isStreamingTextByTab, setIsStreamingTextByTab] = useState<Record<number, boolean>>({});
+  // MAC-6: Duplicate Tab carry-over prefs (persisted in localStorage)
+  const [duplicateTabCarryOver, setDuplicateTabCarryOver] = useState<DuplicateTabCarryOver>(() => readDuplicateTabCarryOver());
+  const duplicateTabCarryOverRef = useRef<DuplicateTabCarryOver>(duplicateTabCarryOver);
+  duplicateTabCarryOverRef.current = duplicateTabCarryOver;
+  function updateDuplicateTabCarryOver(next: DuplicateTabCarryOver) {
+    setDuplicateTabCarryOver(next);
+    try { localStorage.setItem(DUPLICATE_TAB_CARRY_OVER_KEY, JSON.stringify(next)); } catch {}
+  }
   const rustDeltaDrainTimerByTabRef = useRef<Record<number, ReturnType<typeof setInterval> | null>>({});
   const rustStreamDoneByTabRef = useRef<Record<number, boolean>>({});
   const recentSceneFactsByTabRef = useRef<Record<number, RecentSceneFact[]>>({});
@@ -3589,6 +3621,8 @@ function App() {
   const [codebaseIndexStatus, setCodebaseIndexStatus] = useState<Record<string, { totalChunks: number; repoChunks: number; detail: string; connected: boolean }>>({});
   const [codebaseIndexBusy, setCodebaseIndexBusy] = useState<Record<string, boolean>>({});
   const [codebaseIndexError, setCodebaseIndexError] = useState<Record<string, string>>({});
+  // MAC-5: live progress for the "Index All for Semantic Search" run.
+  const [indexAllStatus, setIndexAllStatus] = useState<{ active: boolean; current: number; total: number; currentRepoName: string; summary: string }>({ active: false, current: 0, total: 0, currentRepoName: "", summary: "" });
   const [projectTreeExpanded, setProjectTreeExpanded] = useState<Record<string, boolean>>({});
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
@@ -5793,6 +5827,10 @@ function App() {
         case "Status":
           setRustEngineStatus(String(incoming.payload || ""));
           setAgentStatusByTab((previous) => ({ ...previous, [currentTabId]: String(incoming.payload || "") }));
+          // MAC-6: clear streaming state on status/tool events
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           break;
         case "AgentProgress":
           setAgentProgressByTab((previous) => ({ ...previous, [currentTabId]: incoming.payload }));
@@ -5802,6 +5840,10 @@ function App() {
           break;
         case "Delta":
           rustHadDeltaByTabRef.current[currentTabId] = true;
+          // MAC-6: mark this tab as actively streaming text deltas
+          isStreamingTextByTabRef.current[currentTabId] = true;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = Date.now();
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: true }));
           queueRustDelta(currentTabId, String(incoming.payload || ""));
           break;
         case "ResetAnswer":
@@ -5838,6 +5880,10 @@ function App() {
         case "ToolResult":
           setAgentStatusByTab((previous) => ({ ...previous, [currentTabId]: `${incoming.payload.tool_name.replace(/_/g, " ")} · ${incoming.payload.status}` }));
           appendWorkLog(currentTabId, `${incoming.payload.tool_name}: ${incoming.payload.status}`);
+          // MAC-6: clear streaming state on tool events
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           break;
         case "Error":
           console.log("[RustEngine][Error]", incoming.payload);
@@ -5845,6 +5891,10 @@ function App() {
           rustDeltaQueueByTabRef.current[currentTabId] = "";
           stopRustDeltaDrain(currentTabId);
           rustHadDeltaByTabRef.current[currentTabId] = true;
+          // MAC-6: clear streaming state on error
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           updateTabMessages(currentTabId, (msgs) => [
             ...msgs,
             {
@@ -5858,6 +5908,10 @@ function App() {
           break;
         case "Done":
           rustStreamDoneByTabRef.current[currentTabId] = true;
+          // MAC-6: clear streaming state when the stream completes
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           const queued = rustDeltaQueueByTabRef.current[currentTabId] || "";
           if (!rustHadDeltaByTabRef.current[currentTabId] && !queued.length) {
             updateTabMessages(currentTabId, (msgs) => [
@@ -6110,10 +6164,18 @@ function App() {
     return () => { clearInterval(wId); clearInterval(sId); };
   }, [desktopDashboardEnabled]);
 
-  // Ctrl+T new tab, Ctrl+Shift+T restore last closed tab
+  // Ctrl+T new tab, Ctrl+Shift+T restore last closed tab, Cmd/Ctrl+Alt+T duplicate tab (MAC-6)
   useEffect(() => {
     const handler = async (e: KeyboardEvent) => {
       if (menuLocked) return;
+      // MAC-6: Duplicate Tab shortcut — Cmd/Ctrl + Option/Alt + T (only on an active chat tab)
+      if (isDuplicateTabShortcut(e)) {
+        e.preventDefault();
+        const activeChat = tabs.find((tab) => tab.id === activeTab && tab.type === "chat");
+        if (!activeChat) return;
+        await handleDuplicateTab(activeChat);
+        return;
+      }
       if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
         const chatTabs = tabs.filter(tab => tab.type === "chat");
@@ -9542,6 +9604,68 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     } catch {}
   }
 
+  // MAC-6: Duplicate the active chat tab — carry over only opted-in fields via
+  // buildDuplicatedTabPayload (never live step counters, Evidence traces, or loop-guard state).
+  async function handleDuplicateTab(sourceTab: Tab) {
+    if (menuLocked) return;
+    if (!canAddChatTab) return;
+    if (sourceTab.type !== "chat") return;
+
+    const carryOver = duplicateTabCarryOverRef.current;
+    const payload = buildDuplicatedTabPayload({
+      sourceMessages: sourceTab.messages || [],
+      sourceProjectId: tabProjectMap[sourceTab.id] ?? null,
+      sourceRoleOverride: tabRoleOverrides[sourceTab.id],
+      sourceNetworkAllowed: networkEnabledRef.current,
+      sourceSummary: "",
+      sourceTaskNotes: "",
+      carryOver,
+    });
+
+    const utilityIdx = tabs.findIndex(tab => tab.type !== "chat");
+    const newId = nextTabId(tabs);
+    const labelNumber = nextChatLabelNumber(tabs);
+    const newTab: Tab = {
+      id: newId,
+      title: `Tab #${labelNumber}`,
+      type: "chat",
+      messages: Array.isArray(payload.messages) ? normalizeMessages(payload.messages as any[]) : [],
+      promptHistory: [],
+    };
+
+    if (utilityIdx === -1) {
+      setTabs([...tabs, newTab]);
+    } else {
+      const newTabs = [...tabs];
+      newTabs.splice(utilityIdx, 0, newTab);
+      setTabs(newTabs);
+    }
+    setActiveTab(newId);
+
+    // Carry over the opted-in project linkage + role overrides
+    if (carryOver.project && payload.projectId) {
+      await persistTabProjectAssociation(newId, String(payload.projectId));
+    }
+    if (carryOver.overrides && payload.roleOverride) {
+      setTabRoleOverrides((prev) => ({ ...prev, [newId]: payload.roleOverride as any }));
+    }
+
+    // Persist the duplicated snapshot under the new tab id
+    try {
+      await persistSnapshot(newId, {
+        title: newTab.title,
+        messages: newTab.messages || [],
+        associatedProjectId: carryOver.project ? (payload.projectId as string) ?? null : null,
+        microSummary: "",
+        dialogueBullets: "",
+        summary: carryOver.summary ? String(payload.summary || "") : "",
+        artifacts: [],
+        promptHistory: [],
+        last_updated: Math.floor(Date.now() / 1000),
+      });
+    } catch {}
+  }
+
   // Step 1.2: Settings, Workspace, and Runtimes are three completely separate
   // top-level macrotabs, each with its own independent child-tab state so
   // switching tabs never leaks content across macrotabs.
@@ -11523,7 +11647,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   }
 
   async function sendRepoAssistantMessage() {
-    const text = repoAssistantInput.trim();
+    // MAC-5: sanitize pasted Markdown links / angle-bracket URLs before sending.
+    const text = sanitizeRepoAssistantUrls(repoAssistantInput).trim();
     if (!text || repoAssistantBusy) return;
     setRepoAssistantInput("");
     setRepoAssistantBusy(true);
@@ -11701,43 +11826,31 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     setRepoTreeExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
-  function getRepoNodeAffectedEntryIds(repo: RepoFolder, node: RepoTreeNode): string[] {
-    const nodePath = normalizeSlashes(node.path);
-    if (node.isDir) {
-      const prefix = `${nodePath}/`;
-      const affected = repo.entries
-        .filter((e) => {
-          const p = normalizeSlashes(e.path);
-          return p === nodePath || p.startsWith(prefix);
-        })
-        .map((e) => e.id);
-      return Array.from(new Set(affected));
-    }
-    return node.entryId ? [node.entryId] : [];
-  }
-
   function isRepoNodeChecked(repo: RepoFolder, node: RepoTreeNode): boolean {
-    const affected = getRepoNodeAffectedEntryIds(repo, node);
-    if (!affected.length) return false;
-    return affected.every((id) => repo.selectedEntryIds.includes(id));
+    const targetId = node.entryId || "";
+    if (!targetId) return false;
+    const selected = toggleEntryWithDescendants({
+      entries: repo.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+      selectedIds: [],
+      targetId,
+    });
+    if (!selected.length) return false;
+    return selected.every((id) => repo.selectedEntryIds.includes(id));
   }
 
-  async function toggleRepoNodeSelection(repoId: string, node: RepoTreeNode, checked: boolean) {
+  async function toggleRepoNodeSelection(repoId: string, node: RepoTreeNode) {
     const next: RepoProjectStore = {
       ...repoStore,
       repos: repoStore.repos.map((r) => {
         if (r.id !== repoId) return r;
-        const affected = getRepoNodeAffectedEntryIds(r, node);
-        if (!affected.length) return r;
-
-        const selectedSet = new Set(r.selectedEntryIds);
-        if (checked) {
-          for (const id of affected) selectedSet.add(id);
-        } else {
-          for (const id of affected) selectedSet.delete(id);
-        }
-
-        return { ...r, selectedEntryIds: Array.from(selectedSet) };
+        // MAC-5: cascading toggle via shared helper — selecting a folder adds
+        // every nested child folder/file; deselecting removes them all.
+        const selectedEntryIds = toggleEntryWithDescendants({
+          entries: r.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+          selectedIds: r.selectedEntryIds,
+          targetId: node.entryId || "",
+        });
+        return { ...r, selectedEntryIds };
       }),
     };
     await persistRepoStore(next);
@@ -11949,6 +12062,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {!menuLocked && openMenu === "file" && (
             <div className="dropdown file-dropdown" onClick={e => e.stopPropagation()}>
               <div className="dropdown-item" onClick={handleNewTab}>New tab</div>
+              <div
+                className={`dropdown-item${currentTab?.type !== "chat" ? " disabled" : ""}`}
+                title={currentTab?.type !== "chat" ? "Duplicate tab is only available on a chat tab" : "Duplicate the current chat tab (⌘⌥T / Ctrl+Alt+T)"}
+                onClick={() => {
+                  if (currentTab?.type !== "chat") return;
+                  setOpenMenu(null);
+                  void handleDuplicateTab(currentTab);
+                }}
+              >
+                Duplicate tab <span className="dropdown-hint">⌘⌥T</span>
+              </div>
               <div className="dropdown-item" onClick={handleClose}>Close</div>
             </div>
           )}
@@ -12835,7 +12959,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               );
             })}
-            {isGenerating && respondingTab === activeTab && !chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx) && (
+            {isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab] && (
               <div className="bubble llm thinking-dots-bubble">
                 <ThinkingDots />
               </div>
@@ -13260,8 +13384,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         <div className="chat-history" ref={historyRef}>
           <div className="empty-state-row">
             <div className="bubble llm empty-state-bubble">
-              <strong>{assistantLabel}:</strong>{" "}
-              No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+              <p className="empty-state-sentence">
+                <strong>{assistantLabel}:</strong> No chats are open. Press <strong>+</strong> on the tab bar, or <strong>File</strong> and then <strong>New tab</strong>, to start a new conversation.
+              </p>
             </div>
             <div className="empty-workspace-card">
               <div className="empty-workspace-title">Open Workspace</div>
@@ -13487,6 +13612,32 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
                   Plays a subtle Web Audio chime when an Iris turn finishes — helpful when the window or tab is in the background.
                 </p>
+              </div>
+
+              {/* MAC-6: Duplicate Tab carry-over preferences */}
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Duplicate Tab Shortcut (⌘⌥T / Ctrl+Alt+T)</label>
+                <p style={{ marginTop: 0, marginBottom: 8, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Choose what a duplicated tab carries over from the source chat tab.
+                </p>
+                <div style={{ display: "grid", gap: 6 }}>
+                  {([
+                    ["project", "Attached project"],
+                    ["overrides", "Tab-level overrides (role / network)"],
+                    ["summary", "Summary / archive digest"],
+                    ["taskNotes", "Task notes (human-readable only)"],
+                    ["messages", "Full chat history"],
+                  ] as Array<[keyof DuplicateTabCarryOver, string]>).map(([key, label]) => (
+                    <label key={key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--app-text)" }}>
+                      <input
+                        type="checkbox"
+                        checked={duplicateTabCarryOver[key]}
+                        onChange={(e) => updateDuplicateTabCarryOver({ ...duplicateTabCarryOver, [key]: e.target.checked })}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
               </div>
 
               <div style={{ marginBottom: 14 }}>
@@ -14016,24 +14167,44 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   </span>
                   <button
                     className="setup-btn"
+                    disabled={indexAllStatus.active}
                     onClick={async () => {
-                      for (const repo of repoStore.repos) {
-                        if (!repo.enabled) continue;
+                      const targets = repoStore.repos.filter((r) => r.enabled);
+                      setIndexAllStatus({ active: true, current: 0, total: targets.length, currentRepoName: "", summary: "" });
+                      let doneCount = 0;
+                      let totalChunks = 0;
+                      for (const repo of targets) {
                         setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: true }));
                         setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: "" }));
+                        setIndexAllStatus((prev) => ({ ...prev, current: doneCount + 1, currentRepoName: repo.name }));
                         try {
                           const report = await invoke<{ repoId: string; chunksIndexed: number; filesIndexed: number }> ("index_repo_codebase", { repoId: repo.id, repoPath: repo.path });
                           setCodebaseIndexStatus((prev) => ({ ...prev, [repo.id]: { totalChunks: report.chunksIndexed, repoChunks: report.chunksIndexed, detail: `${report.chunksIndexed} chunks from ${report.filesIndexed} files`, connected: true } }));
+                          totalChunks += report.chunksIndexed;
+                          doneCount += 1;
                         } catch (err) {
                           setCodebaseIndexError((prev) => ({ ...prev, [repo.id]: String(err) }));
+                          setIndexAllStatus({ active: false, current: doneCount, total: targets.length, currentRepoName: repo.name, summary: `Index failed for ${repo.name}: ${String(err)}` });
                         } finally {
                           setCodebaseIndexBusy((prev) => ({ ...prev, [repo.id]: false }));
                         }
                       }
+                      // Keep a previously recorded failure visible; otherwise show the success summary.
+                      setIndexAllStatus((prev) => prev.summary.startsWith("Index failed") ? prev : { active: false, current: doneCount, total: targets.length, currentRepoName: "", summary: `Indexed ${doneCount} repos (${totalChunks} chunks)` });
                     }}
                   >
-                    Index All for Semantic Search
+                    {indexAllStatus.active ? "Indexing..." : "Index All for Semantic Search"}
                   </button>
+                  {!!indexAllStatus.active && (
+                    <span className="index-all-progress" style={{ fontSize: 12, color: "#8fb2ff" }}>
+                      Indexing {indexAllStatus.current}/{indexAllStatus.total} ({indexAllStatus.currentRepoName})…
+                    </span>
+                  )}
+                  {!indexAllStatus.active && !!indexAllStatus.summary && (
+                    <span className="index-all-progress" style={{ fontSize: 12, color: indexAllStatus.summary.startsWith("Index failed") ? "#e08a8a" : "#6fbf73" }}>
+                      {indexAllStatus.summary}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="llm-settings-actions" style={{ marginBottom: 12 }}>
@@ -14065,7 +14236,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </button>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 12, maxHeight: 440, overflowY: "auto", paddingRight: 4 }}>
+              <div className="workspace-repos-list" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {repoStore.repos.map((repo) => (
                   <div key={repo.id} style={{ border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
@@ -14272,7 +14443,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         None
                       </button>
                     </div>
-                    <div style={{ border: "1px solid #323232", borderRadius: 8, maxHeight: 220, overflowY: "auto", padding: 8 }}>
+                    <div className="workspace-repo-tree" style={{ border: "1px solid #323232", borderRadius: 8, padding: 8, overflowX: "hidden" }}>
                       {buildRepoTree(repo).map((node) => {
                         const renderNode = (n: RepoTreeNode, depth: number) => {
                           const expanded = n.isDir ? isRepoNodeExpanded(repo.id, n.path, depth) : false;
@@ -14295,8 +14466,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                   type="checkbox"
                                   checked={isChecked}
                                   disabled={!n.isDir && !n.entryId}
-                                  onChange={async (e) => {
-                                    await toggleRepoNodeSelection(repo.id, n, e.target.checked);
+                                  onChange={async () => {
+                                    // MAC-5: cascading toggle — parent folders select/clear all nested entries.
+                                    await toggleRepoNodeSelection(repo.id, n);
                                   }}
                                 />
                                 <span style={{ minWidth: 44, color: "#9db8ff" }}>{n.isDir ? "DIR" : "FILE"}</span>
@@ -14911,7 +15083,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             <span style={{ fontSize: 12, color: "#8fb2ff" }}>{projectAutoStatus[project.id]}</span>
                           )}
                         </div>
-                        <div style={{ maxHeight: 260, overflowY: "auto", border: "1px solid #313131", borderRadius: 6, padding: 6 }}>
+                        <div className="workspace-project-tree" style={{ border: "1px solid #313131", borderRadius: 6, padding: 6, overflowX: "hidden" }}>
                           {linkedRepos.map((repo) => {
                             const repoEntries = repo.entries.filter((e) => repo.selectedEntryIds.includes(e.id));
                             if (!repoEntries.length) return null;
@@ -14941,12 +15113,15 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                             type="checkbox"
                                             checked={isChecked}
                                             disabled={!n.entryId}
-                                            onChange={async (e) => {
+                                            onChange={async () => {
                                               if (!n.entryId) return;
-                                              const checked = e.target.checked;
-                                              const entryIds = checked
-                                                ? Array.from(new Set([...project.entryIds, n.entryId]))
-                                                : project.entryIds.filter((id) => id !== n.entryId);
+                                              // MAC-5: cascading toggle via shared helper — a parent folder
+                                              // selects/clears every nested child folder and file underneath.
+                                              const entryIds = toggleEntryWithDescendants({
+                                                entries: repo.entries.map((e) => ({ id: e.id, path: e.path, isDir: e.isDir })),
+                                                selectedIds: project.entryIds,
+                                                targetId: n.entryId,
+                                              });
                                               await updateProjectEntrySelection(project.id, entryIds);
                                             }}
                                           />
