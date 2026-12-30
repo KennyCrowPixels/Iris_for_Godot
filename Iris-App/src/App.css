@@ -514,8 +514,9 @@ button {
 }
 
 .autonomous-modal {
-  width: min(760px, 94vw);
-  max-height: 85vh;
+  /* MAC-2: Tighten sizing for better balance on Mac and safety on scaled Windows screens */
+  width: min(780px, 90vw);
+  max-height: min(78vh, 720px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--app-border, #4f5c6e);
@@ -523,13 +524,17 @@ button {
   background: var(--app-panel-bg, #151d28);
   color: var(--app-text, #dfe7f3);
   padding: 12px;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .autonomous-modal-top {
+  /* MAC-2: Pin header with flex shrink protection */
   display: flex;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 10px;
+  flex: 0 0 auto;
 }
 
 .autonomous-modal-body {
@@ -537,7 +542,8 @@ button {
   font-family: Consolas, monospace;
   font-size: 12px;
   line-height: 1.45;
-  flex: 1;
+  /* MAC-2: Allow body to grow and scroll independently */
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
 }
