@@ -136,6 +136,8 @@ impl ToolClass {
     /// Classify a tool call into its stable class from tool name + arguments.
     pub fn classify(tool: &str, args: &Value) -> Self {
         match tool {
+            "read_file" | "search_files" | "list_files" => ToolClass::ProjectRead,
+            "write_file" | "edit_file" => ToolClass::ProjectWrite,
             "project_files" => match args.get("action").and_then(Value::as_str) {
                 Some("write" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create") => {
                     ToolClass::ProjectWrite
@@ -1722,5 +1724,40 @@ mod tests {
         let s1 = canonicalize_tool_args("search_files", &json!({"query": "ProjectDef"}));
         let s2 = canonicalize_tool_args("search_files", &json!({"query": "UserTurnPayload"}));
         assert_ne!(s1, s2);
+    }
+}
+
+#[cfg(test)]
+mod pc2_search_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn split_file_tools_classify_as_project_read_and_write() {
+        assert_eq!(ToolClass::classify("read_file", &json!({"path": "a.rs"})), ToolClass::ProjectRead);
+        assert_eq!(ToolClass::classify("search_files", &json!({"query": "foo"})), ToolClass::ProjectRead);
+        assert_eq!(ToolClass::classify("list_files", &json!({"path": "."})), ToolClass::ProjectRead);
+        assert_eq!(ToolClass::classify("write_file", &json!({"path": "a.rs"})), ToolClass::ProjectWrite);
+        assert_eq!(ToolClass::classify("edit_file", &json!({"path": "a.rs"})), ToolClass::ProjectWrite);
+    }
+
+    #[test]
+    fn distinct_search_files_queries_with_empty_output_do_not_trip_4d() {
+        let mut guard = AgentLoopGuard::new();
+        let queries = [
+            "fn read_file_tool",
+            "fn write_file_tool",
+            "fn edit_file_tool",
+            "fn search_files_tool",
+            "fn list_files_tool",
+        ];
+        let empty_obs = r#"{"matches":[]}"#;
+        for q in queries {
+            let args = json!({"query": q});
+            assert!(
+                guard.evaluate_4d("search_files", &args, None, Some(empty_obs), None).is_none(),
+                "distinct search_files query '{q}' must not trip 4D guard"
+            );
+        }
     }
 }

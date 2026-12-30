@@ -2226,7 +2226,7 @@ async fn deliver_best_effort(
     let room = budget.input_char_budget().saturating_sub(protocol.chars().count() + 200);
     let confirmed = research.confirmed_digest(room / 3);
     let confirmed_block = if confirmed.trim().is_empty() { String::new() } else { format!("\n\nConfirmed findings collected so far (build on these):\n{}", confirmed) };
-    let context = format!("User request: {}{}\n\nGathered evidence (untrusted; rely only on what it actually supports):\n{}\n\nResearch notebook:\n{}", excerpt(&task.goal, 600), confirmed_block, excerpt(&evidence, room / 3), research.notebook(room / 3));
+    let context = format!("User request: {}{}\n\nGathered evidence (untrusted; rely only on what it actually supports):\n{}\n\nResearch notebook:\n{}", excerpt(&task.goal, 2400), confirmed_block, excerpt(&evidence, room / 3), research.notebook(room / 3));
     let messages = vec![json!({"role":"system","content":protocol}), json!({"role":"user","content":excerpt(&context, room)})];
     next_action(client, &task.model, messages, budget, control, None, |_| {}, None, provider_config).await.ok()
         .map(|raw| research.cite(&agent_stream::visible_answer(&raw)))
@@ -3728,7 +3728,8 @@ pub(super) async fn run(
                             // On Strategy-Reset (strike 5) the run is NOT blocked: a forced
                             // 2-hypothesis pivot prompt is injected on the next generation, with
                             // the banned patterns carried along. Capped at 2 resets per turn.
-                            if let Some((verdict, signal)) = loop_guard.evaluate_4d(&dispatch_tool, &dispatch_args, target_path.as_deref(), Some(&tool_result.value.to_string()), if tool_result.ok { Some("observation_recorded") } else { None }) {
+                            if !strategy_reset_pending {
+                                if let Some((verdict, signal)) = loop_guard.evaluate_4d(&dispatch_tool, &dispatch_args, target_path.as_deref(), Some(&tool_result.value.to_string()), if tool_result.ok { Some("observation_recorded") } else { None }) {
                                 banned_patterns = signal.banned_patterns.clone();
                                 match verdict {
                                     GuardVerdict::TripBreaker(ref msg) if signal.reason == "strategy_reset" => {
@@ -3748,6 +3749,7 @@ pub(super) async fn run(
                                     }
                                     _ => {}
                                 }
+                            }
                             }
                             let evidence = task.observe(&dispatch_tool, tool_result.ok, tool_result.verifies_state, tool_result.side_effect_attempted, &tool_result.value.to_string());
                             save_observation(app, &task, evidence, &tool_result.value)?;
