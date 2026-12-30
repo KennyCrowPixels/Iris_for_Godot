@@ -28,6 +28,8 @@ mod vision_critique;
 mod prompt_suggestions;
 // Wired into agent_executor.rs in Phase C
 mod trudge_orchestrator;
+// Wired into Trudge v2 Reviewer phase in Phase C
+mod verify_gate;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
