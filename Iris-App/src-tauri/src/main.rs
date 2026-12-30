@@ -26,6 +26,8 @@ mod project_map;
 mod vision_critique;
 // Wired into commands.rs in Phase C
 mod prompt_suggestions;
+// Wired into agent_executor.rs in Phase C
+mod trudge_orchestrator;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
