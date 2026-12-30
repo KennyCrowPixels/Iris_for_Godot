@@ -1203,3 +1203,72 @@ test("App.tsx imports and calls both repoTreeHelpers", async () => {
   assert.ok(source.includes("toggleEntryWithDescendants("), "App.tsx must call toggleEntryWithDescendants");
   assert.ok(source.includes("sanitizeRepoAssistantUrls("), "App.tsx must call sanitizeRepoAssistantUrls");
 });
+
+// ---- MAC-6: Duplicate Tab helpers & UI wiring ----
+
+test("isDuplicateTabShortcut accepts Mac metaKey+altKey+code KeyT with dagger key", async () => {
+  const { isDuplicateTabShortcut } = await loadTypescript("../src/lib/tabHelpers.ts");
+  assert.ok(isDuplicateTabShortcut({ metaKey: true, altKey: true, code: "KeyT", key: "†" }), "Mac Cmd+Opt+T must be accepted");
+  assert.ok(isDuplicateTabShortcut({ ctrlKey: true, altKey: true, key: "t" }), "PC Ctrl+Alt+T must be accepted");
+});
+
+test("isDuplicateTabShortcut rejects shift and plain modifier combos", async () => {
+  const { isDuplicateTabShortcut } = await loadTypescript("../src/lib/tabHelpers.ts");
+  assert.ok(!isDuplicateTabShortcut({ metaKey: true, shiftKey: true, key: "t" }), "Cmd+Shift+T must be rejected");
+  assert.ok(!isDuplicateTabShortcut({ metaKey: true, key: "t" }), "plain Cmd+T must be rejected");
+  assert.ok(!isDuplicateTabShortcut({ altKey: true, key: "t" }), "plain Alt+T must be rejected");
+});
+
+test("buildDuplicatedTabPayload defaults to project-only and includes selected fields", async () => {
+  const { buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER } = await loadTypescript("../src/lib/tabHelpers.ts");
+  const payload = buildDuplicatedTabPayload({
+    sourceMessages: [{ role: "user", text: "hello" }],
+    sourceProjectId: "proj-1",
+    sourceRoleOverride: { primaryRoleId: "coder" },
+    sourceNetworkAllowed: true,
+    sourceSummary: "digest",
+    sourceTaskNotes: "notes",
+    carryOver: DEFAULT_DUPLICATE_TAB_CARRY_OVER,
+  });
+  assert.deepEqual(payload, { projectId: "proj-1" }, "defaults must carry only the project");
+
+  const full = buildDuplicatedTabPayload({
+    sourceMessages: [{ role: "user", text: "hello" }],
+    sourceProjectId: "proj-1",
+    sourceRoleOverride: { primaryRoleId: "coder" },
+    sourceNetworkAllowed: true,
+    sourceSummary: "digest",
+    sourceTaskNotes: "notes",
+    carryOver: { project: true, overrides: true, summary: true, taskNotes: true, messages: true },
+  });
+  assert.deepEqual(full, {
+    projectId: "proj-1",
+    roleOverride: { primaryRoleId: "coder" },
+    networkAllowed: true,
+    summary: "digest",
+    taskNotes: "notes",
+    messages: [{ role: "user", text: "hello" }],
+  });
+});
+
+test("App.tsx wires Duplicate tab below New tab with disabled state when non-chat", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('onClick={handleNewTab}>New tab</div>'), "File menu must keep the New tab item");
+  assert.ok(source.includes("Duplicate tab"), "File menu must include a Duplicate tab item");
+  const newTabIdx = source.indexOf('onClick={handleNewTab}>New tab</div>');
+  const dupIdx = source.indexOf("Duplicate tab");
+  assert.ok(newTabIdx !== -1 && dupIdx > newTabIdx, "Duplicate tab must render below New tab");
+  assert.ok(source.includes('currentTab?.type !== "chat" ? " disabled" : ""'), "Duplicate tab must be disabled when a chat tab is not active");
+});
+
+test("App.tsx renders the empty-state sentence inside a single inline flow", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="empty-state-sentence"'), "empty-state sentence must use a single flowing paragraph");
+  assert.ok(!source.includes('<strong>{assistantLabel}:</strong>{" "}\n              No chats are open.'), "old stacked empty-state markup must be gone");
+});
+
+test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm check", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
+  assert.ok(source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule");
+});

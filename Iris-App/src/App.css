@@ -1363,6 +1363,17 @@ button {
   flex: 1 1 320px;
 }
 
+/* MAC-6: keep the empty-state sentence flowing as one wrapped paragraph */
+.empty-state-sentence {
+  margin: 0;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.empty-state-sentence strong {
+  font-weight: 700;
+}
+
 .empty-workspace-card {
   flex: 1 1 320px;
   display: flex;
@@ -2763,6 +2774,20 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 
 .thinking-dots-bubble .thinking-dots {
   margin-left: 0;
+}
+
+/* MAC-6: File menu dropdown hint (shortcut label) + disabled item styling */
+.dropdown-hint {
+  margin-left: 8px;
+  font-size: 11px;
+  opacity: 0.65;
+  letter-spacing: 0.02em;
+}
+
+.dropdown-item.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 /* ============================================================
