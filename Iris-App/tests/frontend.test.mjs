@@ -29,6 +29,9 @@ const { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } = await loadType
 // MAC-3: SuggestedPromptsBar component tests - load the helper for unit testing
 const { sanitizeSuggestedPrompts } = await loadTypescript("../src/components/SuggestedPromptsBar.tsx");
 
+// MAC-UX-UPLOAD: companion avatar upload picker tests
+const { CompanionSettingsPanel, COMPANION_AVATAR_STATES } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
   const down = downsampleTo16k(input, 48000);
@@ -1290,4 +1293,40 @@ test("App.tsx includes companion macrotab rendering CompanionSettingsPanel and i
   assert.ok(source.includes("get_companion_profile"), "App.tsx must invoke get_companion_profile on startup");
   assert.ok(source.includes("save_companion_avatar"), "App.tsx must invoke save_companion_avatar for persistence");
   assert.ok(source.includes("avatars={companionAvatars}"), "App.tsx must pass avatars into CompanionPanel");
+});
+
+// MAC-UX-UPLOAD: per-slot file picker refs, reset & error state
+test("CompanionSettingsPanel uses per-slot useRef record with e.stopPropagation and inline error", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+
+  // Verify per-slot ref record pattern (not single shared ref)
+  assert.ok(source.includes("useRef<Record<string, HTMLInputElement | null>>({})"), "Must use Record-based ref for per-slot inputs");
+  assert.ok(!source.includes("fileInputRef.current?.click()") || source.includes("fileInputRefs.current[state]?.click()"), "Upload button must click the per-slot input via state key");
+
+  // Verify e.stopPropagation on upload button click
+  const stopPropIdx = source.indexOf("e.stopPropagation()");
+  assert.ok(stopPropIdx !== -1, "Upload button onClick must call e.stopPropagation()");
+
+  // Verify immediate reset before async work (value cleared at top of handler)
+  const handleFileSelectStart = source.indexOf("const handleFileSelect = async");
+  const resetLine = source.indexOf('event.currentTarget.value = ""');
+  assert.ok(handleFileSelectStart !== -1 && resetLine > handleFileSelectStart, "Input value must be reset immediately in handler");
+
+  // Verify inline error state (not alert) for size/format/read failures
+  assert.ok(source.includes("setUploadError({ state,"), "Errors must use setUploadError instead of alert()");
+  assert.ok(!source.includes('alert("Image must be under'), "Size guard must not use alert");
+
+  // Verify await/catch onAvatarChange so failures are visible
+  const tryIdx = source.indexOf("try {");
+  const catchIdx = source.indexOf("} catch (err) {");
+  assert.ok(tryIdx !== -1 && catchIdx > tryIdx, "onAvatarChange must be wrapped in try/catch for visible errors");
+
+  // Verify hidden input per slot with correct accept types
+  assert.ok(source.includes('accept="image/png,image/jpeg,image/gif,image/webp"'), "Hidden inputs must accept png/jpeg/gif/webp");
+});
+
+test("CompanionSettingsPanel renders inline error paragraph when uploadError is set", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="companion-upload-error"'), "Must render error with companion-upload-error class");
+  assert.ok(source.includes("role=\"alert\""), "Error paragraph must have role=alert for accessibility");
 });
