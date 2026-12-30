@@ -2134,7 +2134,18 @@ pub(super) fn compact_tool_error_detail(value: &Value, limit: usize) -> String {
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
 fn narration_is_unexecuted_filler(message: &str) -> bool {
     let lower = message.to_lowercase();
-    
+
+    // PC-8: A reply containing both "STEP_RECEIPT:" and a structured "STATUS:" (PASS/FAIL/BLOCKED)
+    // is a completed structured deliverable, even if the opening line still narrates
+    // ("Now I'll emit the final receipt:"). Check BEFORE the review-recap guard so receipts win;
+    // genuine unexecuted promises without a receipt stay flagged.
+    let upper = message.to_uppercase();
+    let has_receipt = message.contains("STEP_RECEIPT:");
+    let has_status = upper.contains("STATUS: PASS")
+        || upper.contains("STATUS: FAIL")
+        || upper.contains("STATUS: BLOCKED");
+    if has_receipt && has_status { return false; }
+
     // Sprint 3C-5f: Also catch "**Review:** ..." status recaps emitted right after a failed
     // tool call. These are premature completion attempts that should be nudged back into
     // executing the corrected call instead of finalizing as Runtime: completed.
@@ -7281,6 +7292,26 @@ All deliverables complete. Standing by."#;
         
         assert!(narration_is_unexecuted_filler(short_promise),
             "Short unexecuted promise should still be flagged as filler");
+    }
+
+    #[test]
+    fn test_step_receipt_reply_not_flagged_as_filler() {
+        // PC-8: A reply containing both "STEP_RECEIPT:" and a structured "STATUS:" (PASS/FAIL/BLOCKED)
+        // is a completed structured deliverable and should NOT be flagged as unexecuted filler,
+        // even if the opening line narrates ("Now I'll emit...").
+        let receipt_reply = r#"Perfect! Now I'll emit the final receipt:
+
+STEP_RECEIPT: PC-1
+STATUS: PASS
+BRANCH: pc/solo-intel-1"#;
+
+        assert!(!narration_is_unexecuted_filler(receipt_reply),
+            "STEP_RECEIPT reply with STATUS: PASS should NOT be flagged as filler");
+
+        // A short unexecuted promise without a receipt still gets flagged.
+        let promise_no_receipt = "Now I'll check the file and emit the receipt.";
+        assert!(narration_is_unexecuted_filler(promise_no_receipt),
+            "Unexecuted promise without STEP_RECEIPT should still be flagged");
     }
 
     #[test]
