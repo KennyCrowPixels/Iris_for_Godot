@@ -215,6 +215,64 @@ pub fn compact_command_output(text: &str, head_chars: usize, tail_chars: usize) 
     (format!("{head}\n... [truncated {omitted} chars] ...\n{tail}"), true)
 }
 
+/// Build an augmented PATH by prepending extra directories that aren't already present.
+/// Uses platform-native path separators (`;` on Windows, `:` on Unix).
+pub fn build_augmented_path(existing_path: &str, extra_dirs: &[PathBuf]) -> String {
+    let mut seen: std::collections::HashSet<PathBuf> = std::env::split_paths(existing_path)
+        .map(|p| p.to_path_buf())
+        .collect();
+
+    let mut new_entries: Vec<PathBuf> = Vec::new();
+    for dir in extra_dirs {
+        if !seen.contains(dir.as_path()) && dir.exists() {
+            seen.insert(dir.clone());
+            new_entries.push(dir.clone());
+        }
+    }
+
+    // Prepend new entries before existing ones.
+    let mut all: Vec<PathBuf> = new_entries;
+    all.extend(std::env::split_paths(existing_path));
+
+    let joined = std::env::join_paths(all.clone())
+        .map(|os| os.to_string_lossy().to_string());
+
+    joined.unwrap_or_else(|_| {
+        // Fallback if join_paths fails (shouldn't happen with valid paths).
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        all.iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(sep)
+    })
+}
+
+/// Detect standard CLI directories that should be prepended to PATH.
+/// Returns only directories that exist on disk (no recursive scans).
+fn detected_cli_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if cfg!(target_os = "macos") {
+        // Godot editor binaries.
+        dirs.push(PathBuf::from("/Applications/Godot.app/Contents/MacOS"));
+        dirs.push(PathBuf::from("/Applications/Godot_mono.app/Contents/MacOS"));
+        // Homebrew and Cargo.
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
+        }
+    } else if cfg!(target_os = "windows") {
+        // Godot editor installation directories.
+        dirs.push(PathBuf::from(r"C:\Program Files\Godot"));
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local_app_data).join("Programs").join("Godot"));
+        }
+    }
+
+    // Filter to only existing directories.
+    dirs.into_iter().filter(|p| p.exists()).collect()
+}
+
 /// Build the environment for the child process, prepending Homebrew and Cargo
 /// paths so non-interactive shells find `cargo`, `node`, etc.
 /// Step 4.2b: Windows-aware — uses USERPROFILE/HOMEPATH and semicolon PATH separator.
@@ -223,25 +281,17 @@ fn build_env() -> std::collections::HashMap<String, String> {
     if cfg!(target_os = "windows") {
         // Step 4.2b: Windows uses semicolon-separated PATH and USERPROFILE.
         if let Ok(path) = std::env::var("PATH") {
-            let cargo_bin = std::env::var("USERPROFILE")
-                .or_else(|_| std::env::var("HOMEPATH").map(|h| format!("{h}\\cargo\\bin")))
-                .unwrap_or_default();
-            let mut entries: Vec<String> = vec![];
-            if !cargo_bin.is_empty() {
-                entries.push(format!("{cargo_bin}\\cargo\\bin"));
-            }
-            entries.push(path);
-            env.insert("PATH".to_string(), entries.join(";"));
+            let extra_dirs = detected_cli_dirs();
+            env.insert("PATH".to_string(), build_augmented_path(&path, &extra_dirs));
         }
         // Preserve Windows console code page for UTF-8 output.
         env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
         if let Ok(profile) = std::env::var("USERPROFILE") { env.insert("USERPROFILE".to_string(), profile); }
     } else {
-        // Unix: prepend Homebrew and Cargo paths with colon separator.
+        // Unix: prepend detected CLI dirs (Homebrew, Cargo, Godot).
         if let Ok(path) = std::env::var("PATH") {
-            let mut entries: Vec<String> = vec!["/opt/homebrew/bin".to_string(), format!("{}/.cargo/bin", std::env::var("HOME").unwrap_or_default())];
-            entries.push(path);
-            env.insert("PATH".to_string(), entries.join(":"));
+            let extra_dirs = detected_cli_dirs();
+            env.insert("PATH".to_string(), build_augmented_path(&path, &extra_dirs));
         }
         if let Ok(home) = std::env::var("HOME") { env.insert("HOME".to_string(), home); }
         if let Ok(lang) = std::env::var("LANG") { env.insert("LANG".to_string(), lang); }
@@ -542,5 +592,39 @@ mod tests {
         assert!(!result.timed_out);
         assert!(!result.truncated);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_augmented_path_prepends_missing_dirs() {
+        use std::path::PathBuf;
+
+        // Create a temp dir to test with.
+        let tmp = std::env::temp_dir().join(format!("iris_test_augment_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let existing = "/usr/bin:/bin";
+        let extra = vec![tmp.clone()];
+        let result = build_augmented_path(existing, &extra);
+
+        // The temp dir should be prepended.
+        assert!(result.starts_with(&tmp.to_string_lossy().to_string()));
+        assert!(result.contains("/usr/bin"));
+        assert!(result.contains("/bin"));
+
+        // Running it again with the same extra dirs should not duplicate them.
+        let result2 = build_augmented_path(existing, &extra);
+        assert_eq!(result, result2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detected_cli_dirs_returns_existing_only() {
+        // Just ensure the function doesn't panic and returns a Vec.
+        let dirs = detected_cli_dirs();
+        // All returned paths should exist (filtered by the function).
+        for dir in &dirs {
+            assert!(dir.exists(), "detected_cli_dirs returned non-existent path: {:?}", dir);
+        }
     }
 }

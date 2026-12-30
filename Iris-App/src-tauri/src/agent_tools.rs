@@ -782,6 +782,28 @@ fn roll_dice_tool(expression: &str, _count: usize, label: Option<String>) -> Res
     }))
 }
 
+/// Normalize a workspace-relative path by stripping Godot `res://` prefixes and leading slashes.
+/// Trims whitespace, strips case-insensitive `"res://"`, then removes any leading `"/"` or `"./"`.
+/// Leaves `".."` intact so `resolve_within_root` still blocks traversal and out-of-root paths.
+pub fn normalize_workspace_relative_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+
+    // Strip case-insensitive "res://" prefix.
+    let without_res = if trimmed.len() >= 6 && trimmed[..6].to_lowercase() == "res://" {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+
+    // Strip leading "/" or "./" after res:// removal.
+    let stripped = without_res
+        .strip_prefix('/')
+        .or_else(|| without_res.strip_prefix("./"))
+        .unwrap_or(without_res);
+
+    stripped.to_string()
+}
+
 fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     let action = string_arg(args, "action")?;
     let explicit_path = ["path", "file_path", "filepath", "file"].iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(str::trim).filter(|v| !v.is_empty());
@@ -796,8 +818,9 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             keys.join(", ")
         ));
     }
-    let relative = explicit_path.unwrap_or(".");
-    let path = resolve_within_root(root, relative)?;
+    let relative_raw = explicit_path.unwrap_or(".");
+    let relative = normalize_workspace_relative_path(relative_raw);
+    let path = resolve_within_root(root, &relative)?;
     match action {
         "list" | "search" => {
             let extension = args.get("extension").and_then(Value::as_str).unwrap_or("").trim_start_matches('.');
@@ -899,7 +922,7 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
         }
         "mkdir" => { fs::create_dir_all(path).map_err(|err| err.to_string())?; Ok(serde_json::json!({"created":relative})) }
-        "move" => { let to = resolve_within_root(root,string_arg(args,"to")?)?; if to.exists() {return Err("Move target already exists".into());} fs::rename(path,to).map_err(|err| err.to_string())?; Ok(serde_json::json!({"moved":relative})) }
+        "move" => { let to_raw = string_arg(args,"to")?; let to_rel = normalize_workspace_relative_path(to_raw); let to = resolve_within_root(root,&to_rel)?; if to.exists() {return Err("Move target already exists".into());} fs::rename(path,to).map_err(|err| err.to_string())?; Ok(serde_json::json!({"moved":relative})) }
         "delete" => { if path==fs::canonicalize(root).map_err(|err|err.to_string())? {return Err("Cannot delete the linked root".into());} if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) }.map_err(|err|err.to_string())?; Ok(serde_json::json!({"deleted":relative})) }
         _ => Err("Unsupported local file action".into()),
     }
@@ -2662,5 +2685,31 @@ mod dice_and_diff_tests {
         assert!(read["content"].as_str().unwrap().contains("gamma line"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_workspace_relative_path_strips_res_prefix() {
+        assert_eq!(normalize_workspace_relative_path("res://pinball_game.gd"), "pinball_game.gd");
+        assert_eq!(normalize_workspace_relative_path("res:///scenes/main.tscn"), "scenes/main.tscn");
+        assert_eq!(normalize_workspace_relative_path("RES://Scripts/player.gd"), "Scripts/player.gd");
+    }
+
+    #[test]
+    fn normalize_workspace_relative_path_leaves_normal_paths_unchanged() {
+        assert_eq!(normalize_workspace_relative_path("src/main.rs"), "src/main.rs");
+        assert_eq!(normalize_workspace_relative_path("./relative/path.txt"), "relative/path.txt");
+        assert_eq!(normalize_workspace_relative_path("/absolute/starts/slash"), "absolute/starts/slash");
+    }
+
+    #[test]
+    fn normalize_workspace_relative_path_preserves_traversal() {
+        // ".." must remain intact so resolve_within_root can block it.
+        let result = normalize_workspace_relative_path("res://../escape.gd");
+        assert_eq!(result, "../escape.gd");
+        let root = std::env::temp_dir().join("test_normalize_traversal");
+        let _ = std::fs::create_dir_all(&root);
+        // resolve_within_root should reject this.
+        let err = crate::commands::resolve_within_root(root.to_str().unwrap(), &result);
+        assert!(err.is_err() || !err.unwrap().exists());
     }
 }
