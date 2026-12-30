@@ -21,6 +21,8 @@ mod self_edit_sandbox;
 mod local_command;
 mod roles;
 mod runtime_manager;
+// Wired into Companion macro tab in Phase C
+mod companion_store;
 mod project_map;
 // Wired into agent_executor.rs in Phase C
 mod vision_critique;
@@ -338,6 +340,10 @@ fn main() {
                     roles::list_roles,
                     roles::save_custom_role,
                     roles::delete_custom_role,
+                    companion_store::get_companion_profile,
+                    companion_store::save_companion_profile,
+                    companion_store::save_companion_avatar,
+                    companion_store::delete_companion_avatar,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
