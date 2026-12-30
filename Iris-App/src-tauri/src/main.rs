@@ -37,6 +37,8 @@ mod mcp_tool_selector;
 // Wired into controller_server.rs in Phase E
 mod peer_snapshot_builder;
 mod peer_mesh_registry;
+// Wired into controller_server.rs in Phase E
+mod peer_mesh_snapshot_merge;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
