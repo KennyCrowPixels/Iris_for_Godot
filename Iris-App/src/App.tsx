@@ -3461,6 +3461,10 @@ function App() {
   const rustDeltaQueueByTabRef = useRef<Record<number, string>>({});
   // MAC-6: track whether a tab is actively streaming text deltas (for ThinkingDots rule)
   const isStreamingTextByTabRef = useRef<Record<number, boolean>>({});
+  // MAC-UX-CHIPS-DOTS: latch that stays true once real non-empty assistant text has
+  // started streaming for a tab. Status/reasoning ticks must never flip ThinkingDots
+  // back on; only a fresh user turn (sendMessage / sendRustTurn) resets this latch.
+  const hasAssistantTextStartedByTabRef = useRef<Record<number, boolean>>({});
   const lastStreamDeltaAtByTabRef = useRef<Record<number, number>>({});
   const [isStreamingTextByTab, setIsStreamingTextByTab] = useState<Record<number, boolean>>({});
   // MAC-6: Duplicate Tab carry-over prefs (persisted in localStorage)
@@ -5856,6 +5860,9 @@ function App() {
           rustHadDeltaByTabRef.current[currentTabId] = true;
           // MAC-6: mark this tab as actively streaming text deltas
           isStreamingTextByTabRef.current[currentTabId] = true;
+          // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
+          // even if a later Status/ToolResult tick clears the streaming flag.
+          hasAssistantTextStartedByTabRef.current[currentTabId] = true;
           lastStreamDeltaAtByTabRef.current[currentTabId] = Date.now();
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: true }));
           queueRustDelta(currentTabId, String(incoming.payload || ""));
@@ -6805,6 +6812,10 @@ function App() {
       promptHistoryDraftRef.current = "";
 
       setInput("");
+      // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
+      // resets the assistant-text latch so ThinkingDots shows again for this turn.
+      hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+      setSuggestedPromptsVisible(false);
       queueMicrotask(() => { if (inputRef.current) inputRef.current.style.height = "auto"; });
       setPendingImages([]);
       // Downscale any oversized attachments before they hit the vision pipeline.
@@ -6851,6 +6862,10 @@ function App() {
 
     // Clear input and show user bubble immediately when send is pressed.
     setInput("");
+    // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
+    // resets the assistant-text latch so ThinkingDots shows again for this turn.
+    hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+    setSuggestedPromptsVisible(false);
     queueMicrotask(() => { if (inputRef.current) { inputRef.current.style.height = "auto"; }});
     const userDisplayText = text || `Attached ${pendingImages.length} image${pendingImages.length === 1 ? "" : "s"}.`;
     const userImageDataUrls = pendingImages.map((img) => img.dataUrl);
@@ -8983,6 +8998,9 @@ function App() {
           onFirstToken: (first) => {
             tokenCount += 1;
             streamedText += first;
+            // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
+            // even if a later status/reasoning tick would otherwise re-show it.
+            hasAssistantTextStartedByTabRef.current[requestTabId] = true;
             updateTabMessages(requestTabId, msgs => insertLLMBubble(msgs, first));
             if (hasImages && tokenCount === 1) {
               setThinkingProgress(requestTabId, `✍️ Writing response...`);
@@ -13186,7 +13204,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               );
             })}
-            {isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab] && (
+            {isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab] && (
               <div className="bubble llm thinking-dots-bubble">
                 <ThinkingDots />
               </div>
@@ -16978,7 +16996,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         )}
         {/* PC-5: Smart prompt suggestions bar above the chat input. */}
         <SuggestedPromptsBar
-          visible={suggestedPromptsVisible && currentTab?.type === "chat" && !isGenerating}
+          visible={currentTab?.type === "chat" && !isGenerating && (suggestedPromptsVisible || (!input.trim() && pendingImages.length === 0))}
           loading={suggestedPromptsLoading}
           items={suggestedPrompts}
           onSelect={handleSuggestedPromptSelect}

@@ -1273,7 +1273,7 @@ test("App.tsx renders the empty-state sentence inside a single inline flow", asy
 test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm check", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
-  assert.ok(source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule");
+  assert.ok(source.includes("hasAssistantTextStartedByTabRef.current[activeTab]") || source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule (or the MAC-UX-CHIPS-DOTS latch that supersedes it)");
 });
 
 // C-1: Companion macro tab & disk-backed avatar wiring
@@ -1464,4 +1464,37 @@ test("App.tsx has fallback to built-in beep when custom chime fails", async () =
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(source.includes('playBuiltInChime'), "Must have built-in chime fallback function");
   assert.ok(source.includes('.play().catch'), "Must catch playback errors and fallback");
+});
+
+// MAC-UX-CHIPS-DOTS: ThinkingDots gating + empty-tab starter chip tests
+test("MAC-UX-CHIPS-DOTS: App.tsx latches hasAssistantTextStartedByTabRef for ThinkingDots gating", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef'), "Must declare hasAssistantTextStartedByTabRef latch");
+  assert.ok(source.includes('isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab]'), "ThinkingDots gate must use the latch, not isStreamingTextByTab");
+});
+
+test("MAC-UX-CHIPS-DOTS: ThinkingDots stays visible until real assistant text latches (not status ticks)", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The latch must be set when a real Delta arrives (Rust engine) ...
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[currentTabId] = true'), "Delta handler must latch assistant text start");
+  // ... and when the first Ollama token arrives (legacy path).
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[requestTabId] = true'), "onFirstToken must latch assistant text start");
+  // Status/ToolResult ticks clear isStreamingTextByTab but must NOT touch the latch.
+  const statusTickBlock = source.slice(source.indexOf('case "Status":'), source.indexOf('case "AgentProgress":'));
+  assert.ok(!statusTickBlock.includes('hasAssistantTextStartedByTabRef'), "Status tick must not flip the assistant-text latch");
+});
+
+test("MAC-UX-CHIPS-DOTS: empty chat tab renders starter chips when composer is empty", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('visible={currentTab?.type === "chat" && !isGenerating && (suggestedPromptsVisible || (!input.trim() && pendingImages.length === 0))}'), "SuggestedPromptsBar must show starter chips on empty composer in chat tabs");
+});
+
+test("MAC-UX-CHIPS-DOTS: suggested prompts are only preempted on user submit or explicit dismiss/select", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Both send paths (Rust engine + legacy) must clear visibility and reset the latch.
+  const clearCount = (source.match(/setSuggestedPromptsVisible\(false\);\n/g) || []).length;
+  assert.ok(clearCount >= 2, "sendMessage paths must clear suggestedPromptsVisible on user submit");
+  // Dismiss/select handlers still hide chips explicitly.
+  assert.ok(source.includes('function handleSuggestedPromptSelect'), "Select handler must exist");
+  assert.ok(source.includes('function handleSuggestedPromptDismiss'), "Dismiss handler must exist");
 });
