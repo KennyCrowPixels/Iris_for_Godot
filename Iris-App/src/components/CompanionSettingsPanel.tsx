@@ -15,6 +15,8 @@ export type CompanionSettingsPanelProps = {
   onAvatarChange: (state: CompanionAvatarState, dataUrl: string | null) => void;
   completionSoundEnabled: boolean;
   onCompletionSoundChange: (enabled: boolean) => void;
+  customChimeDataUrl?: string | null;
+  onCustomChimeChange: (dataUrl: string | null) => void;
   savedHint?: string;
 };
 
@@ -53,11 +55,16 @@ export function CompanionSettingsPanel({
   onAvatarChange,
   completionSoundEnabled,
   onCompletionSoundChange,
+  customChimeDataUrl,
+  onCustomChimeChange,
   savedHint
 }: CompanionSettingsPanelProps) {
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const chimeInputRef = useRef<HTMLInputElement>(null);
   const [uploadingState, setUploadingState] = useState<CompanionAvatarState | null>(null);
   const [uploadError, setUploadError] = useState<{ state: CompanionAvatarState; message: string } | null>(null);
+  const [chimeError, setChimeError] = useState<string | null>(null);
+  const [uploadingChime, setUploadingChime] = useState(false);
 
   const handleFileSelect = async (state: CompanionAvatarState, event: React.ChangeEvent<HTMLInputElement>) => {
     // Reset input immediately so re-uploading the same file works
@@ -98,6 +105,59 @@ export function CompanionSettingsPanel({
 
   const handleClearAvatar = (state: CompanionAvatarState) => {
     onAvatarChange(state, null);
+  };
+
+  const validateAudioDuration = (file: File): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const audio = new Audio();
+      audio.onerror = () => resolve(false);
+      audio.onloadedmetadata = () => {
+        resolve(audio.duration <= 5.0);
+      };
+      audio.src = URL.createObjectURL(file);
+    });
+  };
+
+  const handleChimeUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+
+    if (!file) return;
+
+    setChimeError(null);
+
+    // Size guard: 1.5 MB max
+    if (file.size > 1_572_864) {
+      setChimeError("Sound file must be under 1.5 MB");
+      return;
+    }
+
+    // Duration guard: <= 5.0s
+    setUploadingChime(true);
+    const isValidDuration = await validateAudioDuration(file);
+    if (!isValidDuration) {
+      setChimeError("Sound must be 5 seconds or shorter");
+      setUploadingChime(false);
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      onCustomChimeChange(dataUrl);
+      setUploadingChime(false);
+    };
+    reader.onerror = () => {
+      setChimeError("Failed to read audio file");
+      setUploadingChime(false);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetChime = () => {
+    onCustomChimeChange(null);
+    setChimeError(null);
   };
 
   return (
@@ -201,6 +261,41 @@ export function CompanionSettingsPanel({
             <span>Play completion chime</span>
           </label>
         </div>
+
+        <div className="companion-field">
+          <label htmlFor="custom-chime-upload">Custom Chime Sound</label>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); chimeInputRef.current?.click(); }}
+              disabled={uploadingChime}
+            >
+              {uploadingChime ? "Uploading..." : "Upload sound"}
+            </button>
+            {customChimeDataUrl && (
+              <button type="button" onClick={handleResetChime}>
+                Reset to default beep
+              </button>
+            )}
+          </div>
+          <input
+            id="custom-chime-upload"
+            ref={chimeInputRef}
+            type="file"
+            accept="audio/wav,audio/mpeg,audio/ogg,audio/mp4,.wav,.mp3,.ogg,.m4a"
+            onChange={handleChimeUpload}
+            style={{ display: "none" }}
+          />
+          <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: "#888" }}>
+            Max 1.5 MB, 5 seconds or shorter. WAV, MP3, OGG, or M4A format.
+          </p>
+        </div>
+
+        {chimeError && (
+          <p className="companion-upload-error" role="alert">
+            {chimeError}
+          </p>
+        )}
 
         {uploadError && (
           <p className="companion-upload-error" role="alert">

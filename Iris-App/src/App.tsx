@@ -3409,6 +3409,7 @@ function App() {
   const [companionName, setCompanionName] = useState("Iris");
   const [companionPersonaPrompt, setCompanionPersonaPrompt] = useState("");
   const [companionCompletionSound, setCompanionCompletionSound] = useState(true);
+  const [companionCustomChime, setCompanionCustomChime] = useState<string | null>(null);
   const [companionAvatars, setCompanionAvatars] = useState<CompanionAvatarMap>({});
   const [companionSavedHint, setCompanionSavedHint] = useState<string | undefined>(undefined);
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
@@ -9854,6 +9855,32 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }
 
+  // MAC-UX-CHIME: Handle custom chime change - persist to localStorage
+  function handleCustomChimeChange(dataUrl: string | null) {
+    setCompanionCustomChime(dataUrl);
+    try {
+      if (dataUrl) {
+        localStorage.setItem("iris-companion-custom-chime", dataUrl);
+      } else {
+        localStorage.removeItem("iris-companion-custom-chime");
+      }
+    } catch {
+      // Silently ignore storage failures
+    }
+  }
+
+  // MAC-UX-CHIME: Load custom chime from localStorage on mount
+  useEffect(() => {
+    try {
+      const storedChime = localStorage.getItem("iris-companion-custom-chime");
+      if (storedChime) {
+        setCompanionCustomChime(storedChime);
+      }
+    } catch {
+      // Silently ignore storage errors
+    }
+  }, []);
+
   // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
   async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
     try {
@@ -10528,6 +10555,26 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   /** Subtle Web Audio chime when a generation finishes (no external audio file). */
   function playCompletionChime() {
     if (!completionSoundRef.current) return;
+    
+    // Try custom chime first if available
+    if (companionCustomChime) {
+      try {
+        const audio = new Audio(companionCustomChime);
+        audio.play().catch(() => {
+          // Fallback to built-in beep on playback failure
+          playBuiltInChime();
+        });
+        return;
+      } catch {
+        // Fall through to built-in chime
+      }
+    }
+    
+    playBuiltInChime();
+  }
+
+  /** Built-in Web Audio chime fallback. */
+  function playBuiltInChime() {
     try {
       const Ctor = window.AudioContext || (window as any).webkitAudioContext;
       if (!Ctor) return;
@@ -13603,6 +13650,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             onAvatarChange={(state, dataUrl) => handleCompanionAvatarChange(state, dataUrl)}
             completionSoundEnabled={companionCompletionSound}
             onCompletionSoundChange={setCompanionCompletionSound}
+            customChimeDataUrl={companionCustomChime}
+            onCustomChimeChange={handleCustomChimeChange}
             savedHint={companionSavedHint}
           />
         </div>
