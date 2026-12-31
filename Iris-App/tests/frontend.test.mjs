@@ -3,6 +3,83 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import ts from "typescript";
 
+// MAC-W1B-1: Stop/Pause 2500ms failsafe timer & Resume audit test.
+
+test("MAC-W1B-1: App.tsx arms a 2500ms stop fallback timer and clears it on Done/Error/new turn", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  
+  // Verify the ref is declared.
+  assert.ok(source.includes("stopFallbackTimerRef"), "Must declare stopFallbackTimerRef for failsafe timer.");
+  
+  // Verify armStopFallbackTimer function exists and sets a 2500ms timeout.
+  assert.ok(source.includes("function armStopFallbackTimer(tabId: number)"), "Must have armStopFallbackTimer helper.");
+  const armFnStart = source.indexOf("function armStopFallbackTimer");
+  const armFnChunk = source.slice(armFnStart, armFnStart + 900); // bounded read to find timeout.
+  assert.ok(armFnChunk.includes("}, 2500)"), "Failsafe timer must use exactly 2500ms.");
+  
+  // Verify the failsafe is armed in all three Stop/Pause paths when cancel returns true.
+  const stopHandlerStart = source.indexOf("function handleStop");
+  const pauseButtonStart = source.indexOf('aria-label="Pause and save progress"');
+  const runtimeControlStart = source.indexOf('async function runRuntimeControl(action: "pause" | "resume" | "reset_idle")');
+  
+  // handleStop path.
+  assert.ok(stopHandlerStart >= 0, "handleStop must exist.");
+  const stopChunk = source.slice(stopHandlerStart, stopHandlerStart + 1500);
+  assert.ok(stopChunk.includes("armStopFallbackTimer(tabId)"), "handleStop must arm failsafe when cancel returns true.");
+  
+  // Pause button path.
+  assert.ok(pauseButtonStart >= 0, 'Pause button with aria-label="Pause and save progress" must exist.');
+  const pauseChunk = source.slice(pauseButtonStart, pauseButtonStart + 1500);
+  assert.ok(pauseChunk.includes("armStopFallbackTimer(activeTab)"), "Pause button must arm failsafe when cancel returns true.");
+  
+  // runRuntimeControl path.
+  assert.ok(runtimeControlStart >= 0, "runRuntimeControl must exist.");
+  const runtimeChunk = source.slice(runtimeControlStart, runtimeControlStart + 1500);
+  assert.ok(runtimeChunk.includes("armStopFallbackTimer(tabId)"), "runRuntimeControl pause path must arm failsafe when cancel returns true.");
+  
+  // Verify timer is cleared on Done event.
+  const doneCaseStart = source.indexOf('case "Done":');
+  assert.ok(doneCaseStart >= 0, 'Done case handler must exist.');
+  const doneChunk = source.slice(doneCaseStart, doneCaseStart + 800);
+  assert.ok(doneChunk.includes("clearTimeout(stopFallbackTimerRef.current)"), "Done handler must clear stop fallback timer.");
+  
+  // Verify timer is cleared on Error event.
+  const errorCaseStart = source.indexOf('case "Error":');
+  assert.ok(errorCaseStart >= 0, 'Error case handler must exist.');
+  const errorChunk = source.slice(errorCaseStart, errorCaseStart + 800);
+  assert.ok(errorChunk.includes("clearTimeout(stopFallbackTimerRef.current)"), "Error handler must clear stop fallback timer.");
+  
+  // Verify timer is cleared when a new turn starts (sendRustTurn).
+  const sendRustTurnStart = source.indexOf("async function sendRustTurn");
+  assert.ok(sendRustTurnStart >= 0, "sendRustTurn must exist.");
+  const sendChunk = source.slice(sendRustTurnStart, sendRustTurnStart + 1500);
+  assert.ok(sendChunk.includes("clearTimeout(stopFallbackTimerRef.current)"), "New turn start must clear stop fallback timer.");
+  
+  // Verify the failsafe toast message exists.
+  assert.ok(source.includes('setRustEngineStatus("Force-stopped waiting on model stream — backend cancel requested.")'), "Failsafe must show correct status when it fires.");
+});
+
+test("MAC-W1B-1: Resume audit — sendRustTurn resumeTask parameter maps to UserTurnPayload.resume_task", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  
+  // Verify sendRustTurn accepts a resumeTask boolean parameter.
+  assert.ok(source.includes("resumeTask = false"), "sendRustTurn must accept optional resumeTask parameter.");
+  
+  // Verify the payload correctly maps resume_task to the UserTurnPayload type.
+  const payloadStart = source.indexOf("const payload: UserTurnPayload");
+  assert.ok(payloadStart >= 0, "UserTurnPayload construction must exist.");
+  const payloadChunk = source.slice(payloadStart, payloadStart + 500);
+  assert.ok(payloadChunk.includes("resume_task: resumeTask"), "Payload must map resumeTask to resume_task field.");
+  
+  // Verify Resume button calls sendRustTurn with resume=true (last parameter).
+  const resumeButtonStart = source.indexOf('aria-label="Resume saved task"');
+  assert.ok(resumeButtonStart >= 0, "Resume button must exist.");
+  const resumeChunk = source.slice(resumeButtonStart, resumeButtonStart + 500);
+  assert.ok(resumeChunk.includes("sendRustTurn(activeTab"), "Resume button must call sendRustTurn.");
+  // The last argument should be true (resumeTask parameter).
+  assert.ok(resumeChunk.includes(", true)"), "Resume button must pass resume=true as last argument.");
+});
+
 async function loadTypescript(relative) {
   const source = await readFile(new URL(relative, import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText;
