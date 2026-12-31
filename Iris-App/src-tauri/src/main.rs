@@ -49,6 +49,8 @@ mod peer_mesh_backoff;
 mod companion_chime_policy;
 // Standalone peer-mesh dispatch & role-handoff policy (PC-21)
 mod peer_mesh_routing;
+// Standalone peer-mesh Phase C/E capability compatibility helpers (PC-22)
+mod peer_mesh_capabilities;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
