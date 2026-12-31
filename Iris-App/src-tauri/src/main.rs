@@ -43,6 +43,8 @@ mod peer_mesh_snapshot_merge;
 mod peer_mesh_wire;
 // Standalone bridge diagnostics (PC-18)
 mod bridge_diagnostics;
+// Standalone peer-mesh backoff policy (PC-19)
+mod peer_mesh_backoff;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
