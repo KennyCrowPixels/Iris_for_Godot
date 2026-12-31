@@ -114,16 +114,23 @@ fn strip_data_uri_prefix(s: &str) -> &str {
 /// The model must reply with JSON:
 /// `{"verdict":"pass"|"defects","summary":"...","defects":["..."]}`
 /// and is explicitly forbidden from approving blank/all-black scenes,
-/// overlapping walls/sprites/UI, clipped text, or off-screen objects.
+/// overlapping walls/sprites/UI, clipped text, off-screen objects, objects
+/// pinned flush against walls/borders, HUD text mismatches, and wrong
+/// object/collectible counts.
 pub fn build_adversarial_critique_prompt(task_goal: &str, source_tool: &str) -> String {
     format!(
         "You are an adversarial visual QA reviewer. A screenshot was captured via `{source_tool}`.\n\
          Task goal: {task_goal}\n\n\
          Inspect the image ruthlessly. You MUST NOT approve any image that shows:\n\
-         - A blank or all-black scene (nothing rendered).\n\
+         - A blank, black, or empty frame (nothing rendered, e.g. \"all black\" or an \"empty screenshot\").\n\
          - Overlapping walls, sprites, or UI elements.\n\
-         - Clipped or cut-off text.\n\
-         - Objects rendered off-screen or outside the visible viewport.\n\n\
+         - Clipped or cut-off text, or unreadable HUD text.\n\
+         - Objects rendered off-screen or outside the visible viewport.\n\
+         - Objects pinned flush against walls or borders (e.g. stuck against a wall, pinned to the border, clipped by a wall).\n\n\
+         Additionally verify, pixel by pixel:\n\
+         - HUD text: quote the exact HUD text verbatim as rendered; flag any mismatch with the task goal.\n\
+         - Counts: count the exact number of key objects/collectibles visible and compare with the task goal.\n\
+         - Pixel grounding: describe ONLY pixels visible in the image. Never infer or assume features that are not shown.\n\n\
          Respond ONLY with a JSON object in exactly this shape:\n\
          {{\"verdict\":\"pass\"|\"defects\",\"summary\":\"...\",\"defects\":[\"...\"]}}\n\n\
          Use \"pass\" only if the image fully satisfies the task goal with zero visual defects.\n\
@@ -159,7 +166,9 @@ pub fn parse_visual_audit_report(raw: &str) -> VisualAuditReport {
             };
         }
     }
-    // Prose fallback.
+    // Prose fallback: safe phrase matching only (bare keywords like "wall",
+    // "border" or "empty" would false-positive on clean-scene descriptions
+    // such as "border looks clean").
     let lower = raw.to_lowercase();
     let defect_words = [
         "overlap",
@@ -169,6 +178,14 @@ pub fn parse_visual_audit_report(raw: &str) -> VisualAuditReport {
         "clipped",
         "broken",
         "off-screen",
+        // Pinning / flush-against-wall phrases.
+        "stuck against",
+        "pinned to",
+        "flush against",
+        // Empty / unreadable frames.
+        "all black",
+        "empty screenshot",
+        "unreadable",
     ];
     let found: Vec<String> = defect_words
         .iter()
@@ -352,10 +369,41 @@ mod tests {
         let prompt = build_adversarial_critique_prompt("verify menu renders", "get_editor_screenshot");
         assert!(prompt.contains("get_editor_screenshot"));
         assert!(prompt.contains("verify menu renders"));
-        assert!(prompt.contains("all-black"));
+        assert!(prompt.contains("blank"));
+        assert!(prompt.contains("all black"));
         assert!(prompt.contains("Overlapping"));
         assert!(prompt.contains("Clipped"));
         assert!(prompt.contains("off-screen"));
         assert!(prompt.contains("\"verdict\":\"pass\"|\"defects\""));
+    }
+
+    #[test]
+    fn adversarial_prompt_requires_pixel_grounding_and_pin_checks() {
+        let prompt = build_adversarial_critique_prompt("collect 3 diamonds", "capture_desktop_screenshot");
+        // Wall/border pinning checks.
+        assert!(prompt.contains("pinned flush against walls or borders"));
+        assert!(prompt.contains("stuck against"));
+        assert!(prompt.contains("pinned to the border"));
+        // Exact counts of key objects/collectibles.
+        assert!(prompt.contains("exact number of key objects/collectibles"));
+        // Verbatim HUD text.
+        assert!(prompt.contains("verbatim"));
+        // Pixel grounding: only describe visible pixels.
+        assert!(prompt.contains("ONLY pixels visible in the image"));
+        assert!(prompt.contains("Never infer"));
+    }
+
+    #[test]
+    fn prose_fallback_flags_pinning_but_not_clean_border() {
+        let bad = parse_visual_audit_report(
+            "The red diamond is stuck against the right border of the viewport.",
+        );
+        assert!(!bad.passed, "pinning phrase must force passed=false");
+        assert!(bad.defects.contains(&"stuck against".to_string()));
+
+        let good = parse_visual_audit_report(
+            "The border looks clean and the gray frame is fully visible.",
+        );
+        assert!(good.passed, "clean-scene prose must pass");
     }
 }

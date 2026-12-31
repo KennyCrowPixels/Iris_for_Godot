@@ -43,9 +43,15 @@ const ERROR_MARKERS: &[&str] = &[
     "panicked at",
 ];
 
-/// Fatal runtime script error markers (Godot smoke checks): even with
-/// exit code 0, their presence means the check did not actually pass.
-const FATAL_MARKERS: &[&str] = &["SCRIPT ERROR", "Parse Error:"];
+/// Fatal markers: even with exit code 0, their presence means the check did
+/// not actually pass. Covers Godot runtime script errors and shells that
+/// could not find the requested program at all.
+const FATAL_MARKERS: &[&str] = &[
+    "SCRIPT ERROR",
+    "Parse Error:",
+    "command not found",
+    "not recognized as an internal or external command",
+];
 
 /// Default cap on extracted key errors when the caller passes `0`.
 const DEFAULT_MAX_ERRORS: usize = 10;
@@ -227,7 +233,15 @@ pub fn parse_verify_output(
     let summary = if passed {
         format!("{label}: PASS (exit {exit_code})")
     } else if fatal {
-        format!("{label}: FAIL (exit {exit_code}, fatal script error in output)")
+        format!(
+            "{label}: FAIL (exit {exit_code}, fatal marker in output: {})",
+            FATAL_MARKERS
+                .iter()
+                .filter(|m| combined.contains(**m))
+                .map(|m| m.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     } else {
         format!("{label}: FAIL (exit {exit_code})")
     };
@@ -239,6 +253,25 @@ pub fn parse_verify_output(
         summary,
         key_errors,
     }
+}
+
+/// Guards against phantom step receipts: a reply that claims
+/// `STEP_RECEIPT:` + `STATUS: PASS` without any mutating or verifying tool
+/// call cannot be honest. Returns `Some(reason)` when the receipt is
+/// suspected phantom, `None` when the reply is clean or backed by evidence.
+pub fn validate_step_receipt_evidence(
+    reply: &str,
+    mutating_or_verify_calls: usize,
+) -> Option<String> {
+    let upper = reply.to_uppercase();
+    let claims_receipt = upper.contains("STEP_RECEIPT:");
+    let claims_pass = upper.contains("STATUS: PASS");
+    if claims_receipt && claims_pass && mutating_or_verify_calls == 0 {
+        return Some(
+            "reply claims STEP_RECEIPT STATUS: PASS but made 0 mutating/verify calls".to_string(),
+        );
+    }
+    None
 }
 
 /// Format a report as a single review-outcome string suitable for feeding
@@ -355,5 +388,38 @@ mod tests {
 
         let capped = parse_verify_output("Rust cargo test", 101, &stdout, "", 3);
         assert_eq!(capped.key_errors.len(), 3);
+    }
+
+    #[test]
+    fn missing_command_fails_despite_any_exit_code() {
+        let posix = parse_verify_output(
+            "Python pytest",
+            0,
+            "bash: pytest: command not found\n",
+            "",
+            10,
+        );
+        assert!(!posix.passed, "command not found must fail even at exit 0");
+
+        let windows = parse_verify_output(
+            "npm test",
+            1,
+            "",
+            "'npm' is not recognized as an internal or external command",
+            10,
+        );
+        assert!(!windows.passed, "cmd.exe missing-program marker must fail");
+    }
+
+    #[test]
+    fn receipt_guard_flags_phantom_and_allows_evidenced() {
+        let phantom = "STEP_RECEIPT: PC-W1C\nSTATUS: PASS\nFILES: a.rs\n";
+        let flagged = validate_step_receipt_evidence(phantom, 0);
+        assert!(flagged.is_some(), "receipt with 0 tool calls must be flagged");
+
+        assert!(validate_step_receipt_evidence(phantom, 1).is_none());
+        assert!(validate_step_receipt_evidence(phantom, 3).is_none());
+        // No receipt claimed: nothing to guard.
+        assert!(validate_step_receipt_evidence("just a normal reply", 0).is_none());
     }
 }
