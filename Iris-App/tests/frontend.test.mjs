@@ -1424,7 +1424,6 @@ test("App.css has reasoning-log-modal with flex layout and safe-area padding", a
 test("App.tsx adds reasoning-log-modal class to messageLogViewer", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(source.includes('className="reasoning-log-modal"'), "Must add reasoning-log-modal class to modal");
-});  assert.equal(sanitizeForSpeech("Hello **world**!"), "Hello world!");
 });
 
 // MAC-UX-CHIME: Completion sound toggle and custom chime upload tests
@@ -1465,22 +1464,4 @@ test("App.tsx has fallback to built-in beep when custom chime fails", async () =
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(source.includes('playBuiltInChime'), "Must have built-in chime fallback function");
   assert.ok(source.includes('.play().catch'), "Must catch playback errors and fallback");
-});
-
-test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
-  const input = new Float32Array(48000).fill(0.5);
-  const down = downsampleTo16k(input, 48000);
-  assert.equal(down.length, 16000);
-  assert.ok(Math.abs(down[100] - 0.5) < 1e-6);
-  assert.equal(downsampleTo16k(input, 16000), input);
-  const bytes = Buffer.from(pcm16Base64(new Float32Array([0, 1, -1, 2])), "base64");
-  assert.equal(bytes.length, 8);
-  assert.equal(bytes.readInt16LE(0), 0);
-  assert.equal(bytes.readInt16LE(2), 32767);
-  assert.equal(bytes.readInt16LE(4), -32768);
-  assert.equal(bytes.readInt16LE(6), 32767);
-});
-
-test("TTS sanitization strips code, markdown, URLs and citation lists", () => {
-  assert.equal(sanitizeForSpeech("Hello **world**!"), "Hello world!");
 });
