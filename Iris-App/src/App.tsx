@@ -3645,6 +3645,8 @@ function App() {
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
   const [suggestedPromptsVisible, setSuggestedPromptsVisible] = useState(false);
+  // PC-V1-SUGGEST-UI: epoch counter to drop stale suggestion responses.
+  const suggestionEpochRef = useRef(0);
   const [memoryDebug, setMemoryDebug] = useState<MemoryDebugState>({
     lastResolver: "none",
     plannerPath: "legacy",
@@ -6723,10 +6725,18 @@ function App() {
   // PC-5: Trigger smart prompt suggestions after a turn completes or when opening an empty chat.
   async function triggerSuggestedPrompts() {
     if (currentTab?.type !== "chat" || isGenerating) return;
-    
+
+    // PC-V1-SUGGEST-UI: capture the originating tab and a generation epoch so a
+    // late response can't clobber suggestions if the user switches tabs or
+    // starts a new turn while the LLM call is in flight.
+    const requestTabId = activeTab;
+    const generationEpoch = (suggestionEpochRef.current += 1);
+    const isStale = () =>
+      generationEpoch !== suggestionEpochRef.current || activeTab !== requestTabId;
+
     setSuggestedPromptsLoading(true);
     setSuggestedPromptsVisible(true);
-    
+
     try {
       // Determine project context for the suggestion.
       // Note: Tab type doesn't have associatedProjectId, so we'll use a default project if available.
@@ -6750,19 +6760,32 @@ function App() {
         : undefined;
       
       const suggestions = await invoke<SuggestedPromptItem[]>("generate_suggested_prompts", {
-        tabId: activeTab,
+        tabId: requestTabId,
         projectRoot,
         projectName,
         isEmptyChat,
         lastTurnSummary,
       });
-      
-      setSuggestedPrompts(suggestions);
+
+      // PC-V1-SUGGEST-UI: drop stale responses (tab switch / new generation started).
+      if (isStale()) return;
+      // PC-V1-SUGGEST-UI: only populate + show when items actually came back;
+      // empty-chat starter chips remain available via the render-site fallback.
+      if (suggestions.length > 0) {
+        setSuggestedPrompts(suggestions);
+        setSuggestedPromptsVisible(true);
+      } else {
+        setSuggestedPrompts([]);
+        setSuggestedPromptsVisible(false);
+      }
     } catch (error) {
       console.error("Failed to generate suggested prompts:", error);
-      setSuggestedPrompts([]);
+      if (!isStale()) {
+        setSuggestedPrompts([]);
+        setSuggestedPromptsVisible(false);
+      }
     } finally {
-      setSuggestedPromptsLoading(false);
+      if (!isStale()) setSuggestedPromptsLoading(false);
     }
   }
 
