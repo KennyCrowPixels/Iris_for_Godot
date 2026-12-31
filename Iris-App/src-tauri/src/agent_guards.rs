@@ -22,7 +22,7 @@ pub fn is_mutation_tool_call(tool: &str, args: &Value) -> bool {
         "read_file" | "search_files" | "list_files" => false,
         "project_files" => matches!(
             args.get("action").and_then(Value::as_str),
-            Some("write" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create")
+            Some("write" | "append" | "replace" | "apply_diff" | "delete" | "move" | "mkdir" | "create")
         ),
         "call_project_tool" => {
             match args.get("effect").and_then(Value::as_str) {
@@ -37,6 +37,191 @@ pub fn is_mutation_tool_call(tool: &str, args: &Value) -> bool {
             Some("create" | "cleanup")
         ),
         "ssh_action" | "desktop_action" | "clone_repository" => true,
+        _ => false,
+    }
+}
+/// PC-W1E: strip repeated leading shell boilerplate segments so trace labels show the real
+/// command. Handles macOS/zsh chains (`export PATH=... &&`, `cd <dir> &&`) and Windows
+/// PowerShell 5.1 chains (`Set-Location <dir>;`). Leading/trailing whitespace is trimmed.
+#[allow(dead_code)]
+pub fn strip_shell_boilerplate_prefix(cmd: &str) -> &str {
+    let mut rest = cmd.trim();
+    loop {
+        let trimmed = rest.trim_start();
+        // PowerShell: "Set-Location <dir>;" (case-insensitive command name).
+        if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("set-location") {
+            if let Some(idx) = trimmed.find(';') {
+                rest = &trimmed[idx + 1..];
+                continue;
+            }
+        }
+        // zsh/bash chains: "<segment> &&" or "<segment> ||".
+        if let Some(idx) = find_chain_separator(trimmed) {
+            let segment = trimmed[..idx].trim();
+            let lower = segment.to_lowercase();
+            let is_boilerplate = lower.starts_with("export ")
+                || lower.starts_with("cd ")
+                || lower == "cd"
+                || lower.starts_with("set-location ");
+            if is_boilerplate {
+                rest = &trimmed[idx + 2..];
+                continue;
+            }
+        }
+        break;
+    }
+    rest.trim()
+}
+
+/// Find the byte index of the first unquoted `&&` or `||` separator.
+fn find_chain_separator(cmd: &str) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double && idx + 1 < bytes.len() {
+            if (b == b'&' && bytes[idx + 1] == b'&') || (b == b'|' && bytes[idx + 1] == b'|') {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// PC-W1E: true when the command is a clearly read-only inspection probe (grep, rg,
+/// sed -n, head, tail, wc, cat, ls, find, git status/diff/log, Select-String,
+/// Get-Content, Test-Path, Get-ChildItem) and NOT a mutating/verify/build command
+/// (cargo, npm, node, git add/commit/push/checkout/merge, rm, mv, cp, python,
+/// sed -i, or any unquoted output redirect `>` / `>>` / Set-Content / Out-File).
+#[allow(dead_code)]
+pub fn is_readonly_shell_command(cmd: &str) -> bool {
+    let cmd = strip_shell_boilerplate_prefix(cmd);
+    if cmd.is_empty() {
+        return false;
+    }
+    // Any unquoted output redirect disqualifies read-only.
+    if has_unquoted_redirect(cmd) {
+        return false;
+    }
+    let lower = cmd.to_lowercase();
+    for write_cmd in ["set-content", "out-file", "add-content", "new-item", "remove-item", "copy-item", "move-item"] {
+        if lower.starts_with(write_cmd) {
+            return false;
+        }
+    }
+    // Split into segments on ';' (PowerShell) and '&&'/'||' (zsh/bash); every segment
+    // must be a recognized read-only probe.
+    let segments = split_segments(cmd);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|segment| segment_is_readonly(segment.trim()))
+}
+
+/// Split a command into segments on unquoted ';' / '&&' / '||' separators.
+fn split_segments(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b';' {
+                segments.push(&cmd[start..idx]);
+                start = idx + 1;
+            } else if idx + 1 < bytes.len() && ((b == b'&' && bytes[idx + 1] == b'&') || (b == b'|' && bytes[idx + 1] == b'|')) {
+                segments.push(&cmd[start..idx]);
+                start = idx + 2;
+                idx += 1;
+            }
+        }
+        idx += 1;
+    }
+    segments.push(&cmd[start..]);
+    segments.retain(|segment| !segment.trim().is_empty());
+    segments
+}
+
+/// True when the command contains an unquoted `>` redirect character.
+fn has_unquoted_redirect(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'>' && !in_single && !in_double {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Classify a single command segment (no separators) as a read-only inspection probe.
+fn segment_is_readonly(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let mut parts = segment.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let first_lower = first.to_lowercase();
+    match first_lower.as_str() {
+        "grep" | "rg" | "head" | "tail" | "wc" | "cat" | "ls" | "find" | "select-string" | "get-content" | "test-path" | "get-childitem" | "dir" | "echo" | "write-output" => true,
+        "sed" => {
+            // `sed -n` is read-only; `sed -i` (in-place edit) is mutating.
+            let mut sed_iter = parts.clone();
+            while let Some(flag) = sed_iter.next() {
+                if flag.starts_with('-') {
+                    if flag.contains('i') {
+                        return false;
+                    }
+                    if flag.contains('n') {
+                        return true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            false
+        }
+        "git" => {
+            let sub = parts.next().unwrap_or("").to_lowercase();
+            matches!(sub.as_str(), "status" | "diff" | "log" | "show" | "branch")
+        }
         _ => false,
     }
 }
@@ -1905,5 +2090,79 @@ mod pcw1b_budget_tests {
             .expect("At cap must return a nudge");
         assert!(nudge.contains("24/24"));
         assert!(check_readonly_inspection_budget(30, DEFAULT_READONLY_INSPECTION_CAP).is_some());
+    }
+
+    // ---- PC-W1E: mutation entry + shell-probe & trace helpers ----
+
+    #[test]
+    fn pc_w1e_append_write_and_edit_are_mutations() {
+        assert!(is_mutation_tool_call("project_files", &json!({"action": "append"})));
+        assert!(is_mutation_tool_call("write_file", &json!({"path": "a.txt", "content": "x"})));
+        assert!(is_mutation_tool_call("edit_file", &json!({"path": "a.txt"})));
+        // Non-mutation actions stay read-only.
+        assert!(!is_mutation_tool_call("project_files", &json!({"action": "read"})));
+        assert!(!is_mutation_tool_call("project_files", &json!({"action": "list"})));
+    }
+
+    #[test]
+    fn pc_w1e_strip_shell_boilerplate_macos_chain() {
+        assert_eq!(
+            strip_shell_boilerplate_prefix("export PATH=\"/opt/homebrew/bin:$PATH\" && cd /repo && tail -n 60 foo"),
+            "tail -n 60 foo"
+        );
+    }
+
+    #[test]
+    fn pc_w1e_strip_shell_boilerplate_windows_chain() {
+        assert_eq!(
+            strip_shell_boilerplate_prefix("Set-Location D:\\repo; Select-String -Pattern foo bar.txt"),
+            "Select-String -Pattern foo bar.txt"
+        );
+    }
+
+    #[test]
+    fn pc_w1e_readonly_shell_command_positive_cases() {
+        assert!(is_readonly_shell_command("grep -n foo src/main.rs"));
+        assert!(is_readonly_shell_command("rg foo"));
+        assert!(is_readonly_shell_command("sed -n '1,20p' file.rs"));
+        assert!(is_readonly_shell_command("head -n 5 a.txt"));
+        assert!(is_readonly_shell_command("tail -n 60 log.txt"));
+        assert!(is_readonly_shell_command("wc -l a.txt"));
+        assert!(is_readonly_shell_command("cat a.txt"));
+        assert!(is_readonly_shell_command("ls"));
+        assert!(is_readonly_shell_command("find . -name '*.rs'"));
+        assert!(is_readonly_shell_command("git status"));
+        assert!(is_readonly_shell_command("git diff"));
+        assert!(is_readonly_shell_command("git log -n 3 --oneline"));
+        assert!(is_readonly_shell_command("Select-String -Pattern foo bar.txt"));
+        assert!(is_readonly_shell_command("Get-Content a.txt"));
+        assert!(is_readonly_shell_command("Test-Path a.txt"));
+        assert!(is_readonly_shell_command("Get-ChildItem"));
+        // Boilerplate-wrapped probes still classify as read-only.
+        assert!(is_readonly_shell_command("export PATH=\"/opt/homebrew/bin:$PATH\" && cd /repo && tail -n 60 foo"));
+        assert!(is_readonly_shell_command("Set-Location D:\\repo; Select-String -Pattern foo bar.txt"));
+    }
+
+    #[test]
+    fn pc_w1e_readonly_shell_command_negative_cases() {
+        assert!(!is_readonly_shell_command("cargo test"));
+        assert!(!is_readonly_shell_command("cargo check"));
+        assert!(!is_readonly_shell_command("npm run build"));
+        assert!(!is_readonly_shell_command("node script.js"));
+        assert!(!is_readonly_shell_command("git add ."));
+        assert!(!is_readonly_shell_command("git commit -m msg"));
+        assert!(!is_readonly_shell_command("git push origin main"));
+        assert!(!is_readonly_shell_command("git checkout pc/wave1-stability"));
+        assert!(!is_readonly_shell_command("git merge feature"));
+        assert!(!is_readonly_shell_command("rm -rf build"));
+        assert!(!is_readonly_shell_command("mv a.txt b.txt"));
+        assert!(!is_readonly_shell_command("cp a.txt b.txt"));
+        assert!(!is_readonly_shell_command("python script.py"));
+        assert!(!is_readonly_shell_command("sed -i 's/a/b/' file.txt"));
+        assert!(!is_readonly_shell_command("echo hi > out.txt"));
+        assert!(!is_readonly_shell_command("echo hi >> out.txt"));
+        assert!(!is_readonly_shell_command("Set-Content a.txt 'x'"));
+        assert!(!is_readonly_shell_command("Out-File a.txt"));
+        assert!(!is_readonly_shell_command(""));
     }
 }
