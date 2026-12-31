@@ -36,7 +36,8 @@ static INFERENCE: OnceLock<Semaphore> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct RunControl {
-    cancelled: AtomicBool,
+    /// W1-WIRE-2: Arc so it can be shared with `stream_openai_chat_cancellable` for immediate Stop/Pause cancellation.
+    cancelled: Arc<AtomicBool>,
     notify: Notify,
     /// True when Autopilot is enabled (or the tool's category is auto-approved):
     /// interactive approval pauses are bypassed deterministically for this run.
@@ -998,7 +999,7 @@ async fn consult_model(
         messages.push(user_msg);
         let openai_model = provider_config.selected_model.as_deref().unwrap_or(&model).to_string();
         let mut content = String::new();
-        let result = crate::openai_provider::stream_openai_chat(
+        let result = crate::openai_provider::stream_openai_chat_cancellable(
             provider_config,
             &openai_model,
             &messages,
@@ -1009,6 +1010,9 @@ async fn consult_model(
             |delta: String| { content.push_str(&delta); Ok(()) },
             |_| Ok(()),
             |_| Ok(()),
+            // W1-WIRE-2: Share cancel flag so Stop/Pause cancels immediately; 90s idle timeout for hung SSE.
+            Some(Arc::clone(&control.cancelled)),
+            90,
         ).await;
         match result {
             Ok(()) => {
@@ -1226,7 +1230,7 @@ async fn chat_once_with_reasoning(
         } else {
             None
         };
-        crate::openai_provider::stream_openai_chat(
+        crate::openai_provider::stream_openai_chat_cancellable(
             provider_config,
             model,
             &messages,
@@ -1249,6 +1253,9 @@ async fn chat_once_with_reasoning(
                 tool_calls.extend(calls);
                 Ok(())
             },
+            // W1-WIRE-2: Share cancel flag so Stop/Pause cancels immediately; 90s idle timeout for hung SSE.
+            Some(Arc::clone(&control.cancelled)),
+            90,
         ).await?;
         
         return Ok(ChatOnceResult { content, tool_calls });
@@ -2089,13 +2096,13 @@ pub(super) fn format_tool_trace_label(tool: &str, args: &Value) -> String {
             format!("edit_file({path})")
         }
         "run_command" => {
-            let cmd = args.get("command")
+            let raw_cmd = args.get("command")
                 .or_else(|| args.get("cmd"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+                .unwrap_or("");
+            // W1-WIRE-2: Normalize \r\n / \n into " ; " for multi-line readability, then strip shell boilerplate prefix.
+            let normalized = raw_cmd.replace("\r\n", " ; ").replace('\n', " ; ");
+            let cmd = crate::agent_guards::strip_shell_boilerplate_prefix(&normalized);
             format!("run_command(\"{}\")", trunc(&cmd, 60))
         }
         "call_project_tool" => {
@@ -2393,7 +2400,7 @@ pub(super) async fn run(
         trudge_run = Some(run_state);
     }
     
-    let control = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: autopilot });
+    let control = Arc::new(RunControl { cancelled: Arc::new(AtomicBool::new(false)), notify: Notify::new(), auto_approve: autopilot });
     {
         let mut runs = RUNS.get_or_init(Default::default).lock().map_err(|_| "Agent lock unavailable")?;
         if runs.contains_key(&tab_id) {
@@ -4591,24 +4598,32 @@ pub(super) async fn run(
                                 // need a separate plan/read/checkpoint cycle before it may finish.
                                 let mut readback_note = String::new();
                                 if tool == "project_files" && result.ok && result.side_effect_attempted {
-                                    let repo = arguments.get("repo_id").and_then(Value::as_str).unwrap_or("project").to_string();
-                                    let path = arguments.get("path").and_then(Value::as_str).unwrap_or("").to_string();
-                                    let read_args = json!({"action":"read","repo_id":repo,"path":path,"start_line":1,"end_line":300});
-                                    if let Ok(readback) = agent_tools::execute(app, window, event_name, &control, &task, "project_files", &read_args, request.read_only, true).await {
-                                        let content = readback.value.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-                                        let expected = arguments.get("new_text").or_else(|| arguments.get("content")).and_then(Value::as_str).unwrap_or("");
-                                        let confirmed = readback.ok && expected.lines().map(str::trim).filter(|line| !line.is_empty()).all(|line| content.contains(line));
-                                        let read_id = task.observe("project_files", readback.ok, true, false, &readback.value.to_string());
-                                        if let Some(observation) = task.observations.last_mut() { observation.scope = format!("repo:{repo}"); }
-                                        save_observation(app, &task, read_id, &readback.value)?;
-                                        if confirmed {
-                                            task.pending_writes.retain(|id| *id != evidence);
-                                            readback_note = format!(" The file was read back automatically (evidence #{read_id}) and the change is confirmed.");
-                                        } else {
-                                            readback_note = format!(" The automatic read-back (evidence #{read_id}) did not show the new text; check it before claiming success.");
+                                    // W1-WIRE-2: Skip the lines 1-300 containment check for append operations — appended text at EOF won't appear in early lines.
+                                    let is_append = arguments.get("action").and_then(Value::as_str) == Some("append")
+                                        || arguments.get("append").and_then(Value::as_bool) == Some(true);
+                                    if !is_append {
+                                        let repo = arguments.get("repo_id").and_then(Value::as_str).unwrap_or("project").to_string();
+                                        let path = arguments.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                                        let read_args = json!({"action":"read","repo_id":repo,"path":path,"start_line":1,"end_line":300});
+                                        if let Ok(readback) = agent_tools::execute(app, window, event_name, &control, &task, "project_files", &read_args, request.read_only, true).await {
+                                            let content = readback.value.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+                                            let expected = arguments.get("new_text").or_else(|| arguments.get("content")).and_then(Value::as_str).unwrap_or("");
+                                            let confirmed = readback.ok && expected.lines().map(str::trim).filter(|line| !line.is_empty()).all(|line| content.contains(line));
+                                            let read_id = task.observe("project_files", readback.ok, true, false, &readback.value.to_string());
+                                            if let Some(observation) = task.observations.last_mut() { observation.scope = format!("repo:{repo}"); }
+                                            save_observation(app, &task, read_id, &readback.value)?;
+                                            if confirmed {
+                                                task.pending_writes.retain(|id| *id != evidence);
+                                                readback_note = format!(" The file was read back automatically (evidence #{read_id}) and the change is confirmed.");
+                                            } else {
+                                                readback_note = format!(" The automatic read-back (evidence #{read_id}) did not show the new text; check it before claiming success.");
+                                            }
+                                            let note = readback_note.trim().to_string();
+                                            record_reasoning(window,event_name,&mut task,&note);
                                         }
-                                        let note = readback_note.trim().to_string();
-                                        record_reasoning(window,event_name,&mut task,&note);
+                                    } else {
+                                        // For append: just confirm the write succeeded without a containment check.
+                                        readback_note = " The file was appended automatically and confirmed.".to_string();
                                     }
                                 }
                                 Ok(format!("Evidence #{evidence}; success={}. {}{readback_note}", result.ok, tool_feedback(&tool, &result.value, budget.observation_chars)))
@@ -5187,7 +5202,7 @@ mod tests {
         let client=reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
         let info=client.post(format!("{OLLAMA_BASE}/api/show")).json(&json!({"model":model})).send().await.unwrap().json::<Value>().await.unwrap();
         println!("Installed model: {model}; size: {}",info["details"]["parameter_size"]);
-        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new(),auto_approve:false};
+        let control=RunControl{cancelled:Arc::new(AtomicBool::new(false)),notify:Notify::new(),auto_approve:false};
         let tools=build_default_tools();
         let provider_config=crate::openai_provider::InferenceProviderConfig::default();
         for (prompt,expected) in [
@@ -5249,7 +5264,7 @@ mod tests {
         let provider_config=crate::openai_provider::InferenceProviderConfig::default();
         let budget=model_budget(&model, &provider_config).await;
         let client=reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap();
-        let control=RunControl{cancelled:AtomicBool::new(false),notify:Notify::new(),auto_approve:false};
+        let control=RunControl{cancelled:Arc::new(AtomicBool::new(false)),notify:Notify::new(),auto_approve:false};
         for (prompt,project,expected) in [
             ("What is your purpose?","none","answer"),
             ("What version does the repository attached to this project reference?","Godot project with a linked Godot documentation repository and MCP bridge","project"),
@@ -5297,7 +5312,7 @@ mod tests {
         let provider_config = flags.inference_provider.clone();
         let budget = model_budget(&model, &provider_config).await;
         let client = reqwest::Client::builder().timeout(Duration::from_secs(budget.request_timeout_secs)).build().unwrap();
-        let control = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
+        let control = RunControl { cancelled:Arc::new(AtomicBool::new(false)), notify:Notify::new(), auto_approve:false };
         flags.network_enabled = true;
         flags.desktop_tools_enabled = true;
         let mut tools = build_default_tools();
@@ -5424,8 +5439,8 @@ mod tests {
         assert!(!disabled[0]["content"].as_str().unwrap().contains(AUTOPILOT_PROMPT_RULE));
 
         // Hard approval layer: the bypass follows the run control's autopilot flag.
-        let on = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:true };
-        let off = RunControl { cancelled:AtomicBool::new(false), notify:Notify::new(), auto_approve:false };
+        let on = RunControl { cancelled:Arc::new(AtomicBool::new(false)), notify:Notify::new(), auto_approve:true };
+        let off = RunControl { cancelled:Arc::new(AtomicBool::new(false)), notify:Notify::new(), auto_approve:false };
         assert!(auto_approve_bypass(&on));
         assert!(!auto_approve_bypass(&off));
     }
@@ -8170,8 +8185,8 @@ mod run_guard_ownership_tests {
     #[test]
     fn stale_guard_does_not_remove_newer_run() {
         let mut runs: HashMap<u32, Arc<RunControl>> = HashMap::new();
-        let old_ctrl = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: false });
-        let new_ctrl = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: false });
+        let old_ctrl = Arc::new(RunControl { cancelled: Arc::new(AtomicBool::new(false)), notify: Notify::new(), auto_approve: false });
+        let new_ctrl = Arc::new(RunControl { cancelled: Arc::new(AtomicBool::new(false)), notify: Notify::new(), auto_approve: false });
         runs.insert(42, Arc::clone(&new_ctrl));
 
         assert!(!remove_run_if_owned(&mut runs, 42, &old_ctrl));

@@ -935,7 +935,8 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
         "apply_diff" => {
             // Surgical multi-hunk SEARCH/REPLACE diff editing.
             let original = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-            let diff = string_arg(args,"diff")?;
+            // W1-WIRE-2: Accept "content" as fallback for "diff" so edit_file calls passing content with SEARCH/REPLACE blocks work on try #1.
+            let diff = args.get("diff").or_else(|| args.get("content")).and_then(Value::as_str).filter(|v| !v.trim().is_empty()).ok_or("'diff' or 'content' is required")?;
             let modified = apply_multi_hunk_diff(&original, diff)?;
             atomic_write_text(&path,&modified)?;
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
