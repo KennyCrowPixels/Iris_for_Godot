@@ -1761,3 +1761,149 @@ mod pc2_search_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// PC-W1B: Per-tool failure cap & read-only inspection budget helpers.
+// Self-contained; intentionally NOT wired into agent_executor.rs yet (Round 2).
+// ---------------------------------------------------------------------------
+
+/// Default number of consecutive failures/empty-results tolerated per tool
+/// before the failure budget trips and demands a pivot.
+#[allow(dead_code)]
+pub const DEFAULT_TOOL_FAILURE_CAP: usize = 3;
+
+/// Default cap on read-only inspection calls (reads/lists/searches) before the
+/// agent should synthesize from what it already knows instead of inspecting more.
+#[allow(dead_code)]
+pub const DEFAULT_READONLY_INSPECTION_CAP: usize = 24;
+
+/// Tracks consecutive failures/empty-results per tool NAME, independent of the
+/// arguments used. Retrying the same tool with slightly varying arguments still
+/// counts against the same key, so argument churn cannot reset the counter.
+///
+/// Keys should be the inner tool name when relevant (e.g.
+/// `"execute_editor_script"`, `"get_running_scene_screenshot"`), or the outer
+/// tool name otherwise (e.g. `"read_file"`). A successful call resets that
+/// tool's strike counter to zero.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct ToolFailureBudget {
+    strikes: HashMap<String, usize>,
+    cap: usize,
+}
+
+#[allow(dead_code)]
+impl ToolFailureBudget {
+    /// Create a budget with the default cap ([`DEFAULT_TOOL_FAILURE_CAP`]).
+    pub fn new() -> Self {
+        Self {
+            strikes: HashMap::new(),
+            cap: DEFAULT_TOOL_FAILURE_CAP,
+        }
+    }
+
+    /// Create a budget with an explicit cap (useful for tests/tuning).
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            strikes: HashMap::new(),
+            cap,
+        }
+    }
+
+    /// Current consecutive-failure count for `tool` (0 if unseen).
+    pub fn strikes(&self, tool: &str) -> usize {
+        self.strikes.get(tool).copied().unwrap_or(0)
+    }
+
+    /// Record a failure/empty-result for `tool`. Returns `Some(pivot directive)`
+    /// once the strike count reaches the cap; `None` while still under it.
+    /// The counter keeps incrementing beyond the cap so repeated calls keep
+    /// returning the directive.
+    pub fn record_failure(&mut self, tool: &str) -> Option<String> {
+        let count = self.strikes.entry(tool.to_string()).or_insert(0);
+        *count += 1;
+        if *count >= self.cap {
+            Some(format!(
+                "Tool '{tool}' failed {} times with varying arguments; stop retrying it and fall back to static/CLI verification.",
+                *count
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Record a success for `tool`, resetting its strike counter to zero.
+    pub fn record_success(&mut self, tool: &str) {
+        self.strikes.insert(tool.to_string(), 0);
+    }
+}
+
+/// Read-only inspection budget check. Returns `None` while `read_only_calls` is
+/// below `max_calls`, and a `Some(nudge)` early-synthesis directive at or above
+/// the cap. Pure function; the caller maintains the running count.
+#[allow(dead_code)]
+pub fn check_readonly_inspection_budget(read_only_calls: usize, max_calls: usize) -> Option<String> {
+    if read_only_calls >= max_calls {
+        Some(format!(
+            "Read-only inspection budget reached ({read_only_calls}/{max_calls} calls); stop inspecting and synthesize an answer from the observations gathered so far."
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod pcw1b_budget_tests {
+    use super::*;
+
+    #[test]
+    fn varying_arg_retries_trip_cap_on_third_strike() {
+        let mut budget = ToolFailureBudget::new();
+        // Same tool name, varying arguments each time: still one strike key.
+        assert!(budget.record_failure("execute_editor_script").is_none());
+        assert!(budget.record_failure("execute_editor_script").is_none());
+        let directive = budget
+            .record_failure("execute_editor_script")
+            .expect("Third failure must trip the per-tool cap");
+        assert!(
+            directive.contains("Tool 'execute_editor_script' failed 3 times"),
+            "Directive must name the tool and strike count: {directive}"
+        );
+        assert!(directive.contains("stop retrying"));
+        assert_eq!(budget.strikes("execute_editor_script"), 3);
+    }
+
+    #[test]
+    fn success_resets_tool_strike_counter() {
+        let mut budget = ToolFailureBudget::new();
+        assert!(budget.record_failure("get_running_scene_screenshot").is_none());
+        assert!(budget.record_failure("get_running_scene_screenshot").is_none());
+        budget.record_success("get_running_scene_screenshot");
+        assert_eq!(budget.strikes("get_running_scene_screenshot"), 0);
+        // After reset, two more failures must NOT trip the cap again.
+        assert!(budget.record_failure("get_running_scene_screenshot").is_none());
+        assert!(budget.record_failure("get_running_scene_screenshot").is_none());
+    }
+
+    #[test]
+    fn failure_budget_tracks_tools_independently() {
+        let mut budget = ToolFailureBudget::new();
+        assert!(budget.record_failure("execute_editor_script").is_none());
+        assert!(budget.record_failure("read_file").is_none());
+        assert!(budget.record_failure("execute_editor_script").is_none());
+        assert!(budget.record_failure("read_file").is_none());
+        assert!(budget.record_failure("execute_editor_script").is_some());
+        // read_file has now also accumulated 3 strikes, so it trips too.
+        assert!(budget.record_failure("read_file").is_some());
+    }
+
+    #[test]
+    fn readonly_budget_none_below_cap_and_nudge_at_cap() {
+        assert!(check_readonly_inspection_budget(0, DEFAULT_READONLY_INSPECTION_CAP).is_none());
+        assert!(check_readonly_inspection_budget(23, DEFAULT_READONLY_INSPECTION_CAP).is_none());
+        let nudge = check_readonly_inspection_budget(24, DEFAULT_READONLY_INSPECTION_CAP)
+            .expect("At cap must return a nudge");
+        assert!(nudge.contains("24/24"));
+        assert!(check_readonly_inspection_budget(30, DEFAULT_READONLY_INSPECTION_CAP).is_some());
+    }
+}
