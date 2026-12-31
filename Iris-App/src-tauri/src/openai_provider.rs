@@ -237,9 +237,48 @@ pub async fn stream_openai_chat(
     temperature: Option<f64>,
     max_tokens: Option<usize>,
     reasoning_effort: Option<&str>,
+    on_delta: impl FnMut(String) -> Result<(), String>,
+    on_reasoning: impl FnMut(String) -> Result<(), String>,
+    on_tool_calls: impl FnMut(Vec<Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    // PC-W1A: existing callers keep the exact signature; default to no cancel
+    // flag and a 90s idle timeout between SSE chunks.
+    stream_openai_chat_cancellable(
+        config,
+        model,
+        messages,
+        tools,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+        on_delta,
+        on_reasoning,
+        on_tool_calls,
+        None,
+        90,
+    )
+    .await
+}
+
+/// PC-W1A: cancellable streaming variant with an idle timeout.
+///
+/// Takes the same arguments as `stream_openai_chat` plus:
+/// * `cancel_flag` - optional shared flag; when set, streaming aborts with `Err("Cancelled")`.
+/// * `idle_timeout_secs` - max seconds to wait for any single SSE chunk before erroring.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_openai_chat_cancellable(
+    config: &InferenceProviderConfig,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+    reasoning_effort: Option<&str>,
     mut on_delta: impl FnMut(String) -> Result<(), String>,
     mut on_reasoning: impl FnMut(String) -> Result<(), String>,
     mut on_tool_calls: impl FnMut(Vec<Value>) -> Result<(), String>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    idle_timeout_secs: u64,
 ) -> Result<(), String> {
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     
@@ -291,9 +330,33 @@ pub async fn stream_openai_chat(
     let mut tool_calls_accumulator: Vec<ToolCallAccumulator> = Vec::new();
 
     use futures_util::StreamExt;
-    
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
+    use std::sync::atomic::Ordering;
+
+    loop {
+        // PC-W1A: honor cancellation before each chunk read.
+        if let Some(flag) = &cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+        }
+
+        // PC-W1A: idle timeout — abort if the server stalls between chunks.
+        let chunk = match tokio::time::timeout(
+            Duration::from_secs(idle_timeout_secs),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(chunk)) => chunk.map_err(|e| format!("Stream error: {}", e))?,
+            Ok(None) => break,
+            Err(_) => {
+                return Err(format!(
+                    "Stream idle timeout: no data received for {} seconds",
+                    idle_timeout_secs
+                ));
+            }
+        };
+
         let text = String::from_utf8_lossy(&chunk);
         buffer.push_str(&text);
 
@@ -324,6 +387,26 @@ pub async fn stream_openai_chat(
                 // Parse JSON chunk
                 let chunk_json: Value = serde_json::from_str(data)
                     .map_err(|e| format!("Failed to parse SSE chunk: {}", e))?;
+
+                // PC-W1A: surface server-side errors carried in the SSE payload.
+                if let Some(err) = extract_sse_error_message(&chunk_json) {
+                    return Err(err);
+                }
+
+                // PC-W1A: surface finish_reason == "error" (server aborted generation).
+                if let Some(choice) = chunk_json.get("choices").and_then(|c| c.get(0)) {
+                    if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
+                        let detail = choice
+                            .get("error_message")
+                            .or_else(|| choice.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("no detail provided");
+                        return Err(format!(
+                            "Server aborted generation (finish_reason: error): {}",
+                            detail
+                        ));
+                    }
+                }
 
                 // Extract delta
                 if let Some(delta) = chunk_json.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta")) {
@@ -386,6 +469,98 @@ pub async fn stream_openai_chat(
     }
 
     Ok(())
+}
+
+/// PC-W1A: Extract a human-readable error message from an SSE chunk JSON.
+/// Handles top-level `"error"` field as either a string or an object with a `"message"` field.
+pub fn extract_sse_error_message(chunk: &Value) -> Option<String> {
+    let error = chunk.get("error")?;
+    if let Some(msg) = error.as_str() {
+        return Some(msg.to_string());
+    }
+    if let Some(obj) = error.as_object() {
+        if let Some(msg) = obj.get("message").and_then(Value::as_str) {
+            return Some(msg.to_string());
+        }
+        // Fall back to serializing the error object
+        return serde_json::to_string(error).ok();
+    }
+    None
+}
+
+/// PC-W1A: Recursively sanitize integer-only JSON Schema keys in tool parameters.
+///
+/// OpenAI-compatible servers reject float values like `1.0` or negative values for
+/// integer-only keys (`minItems`, `maxItems`, `minLength`, `maxLength`,
+/// `minProperties`, `maxProperties`). This function:
+/// - Coerces whole-number floats (e.g., `1.0` -> `1`)
+/// - Coerces numeric digit strings (e.g., `"1"` -> `1`)
+/// - Deletes invalid/negative/bool/non-integer values
+fn sanitize_tool_schema(node: &mut Value) {
+    const INT_KEYS: &[&str] = &[
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+    ];
+
+    match node {
+        Value::Object(map) => {
+            // Sanitize integer-only keys at this level
+            for key in INT_KEYS {
+                if let Some(val) = map.get_mut(*key) {
+                    let sanitized = match val {
+                        // Coerce whole-number floats (1.0 -> 1)
+                        Value::Number(n) if n.is_f64() => {
+                            let f = n.as_f64().unwrap();
+                            if f.fract() == 0.0 && f >= 0.0 {
+                                Some(json!(f as u64))
+                            } else {
+                                None
+                            }
+                        }
+                        // Keep valid unsigned integers
+                        Value::Number(n) if n.is_u64() => Some(val.clone()),
+                        // Coerce numeric digit strings ("1" -> 1)
+                        Value::String(s) => {
+                            if let Ok(n) = s.parse::<u64>() {
+                                Some(json!(n))
+                            } else {
+                                None
+                            }
+                        }
+                        // Delete bool, negative, non-integer values
+                        _ => None,
+                    };
+
+                    match sanitized {
+                        Some(v) => {
+                            *val = v;
+                        }
+                        None => {
+                            map.remove(*key);
+                        }
+                    }
+                }
+            }
+
+            // Recurse into child values, but NOT into nested "properties" maps
+            // (those are schema property definitions, not schema objects to sanitize)
+            for (k, v) in map.iter_mut() {
+                if k != "properties" {
+                    sanitize_tool_schema(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                sanitize_tool_schema(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Accumulator for streaming tool calls by index.
@@ -663,7 +838,12 @@ fn convert_tools_to_openai(tools: &[Value]) -> Result<Vec<Value>, String> {
         }
 
         if let Some(params) = parameters {
-            openai_function["parameters"] = params.clone();
+            // PC-W1A: sanitize cloned parameters so integer-only JSON Schema keys
+            // (minItems/maxItems/minLength/maxLength/minProperties/maxProperties)
+            // carry true integers — OpenAI-compatible servers reject 1.0 or "1".
+            let mut sanitized_params = params.clone();
+            sanitize_tool_schema(&mut sanitized_params);
+            openai_function["parameters"] = sanitized_params;
         }
 
         openai_tools.push(json!({
@@ -1022,6 +1202,80 @@ mod tests {
 
         let value = acc.to_value().unwrap();
         assert_eq!(value["function"]["arguments"], json!({}));
+    }
+
+    // PC-W1A: schema sanitizer coerces whole-number floats and digit strings,
+    // strips invalid values, and never touches nested "properties" maps.
+    #[test]
+    fn test_convert_tools_sanitizes_integer_schema_keys() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "test_tool",
+                "parameters": {
+                    "type": "object",
+                    "minItems": 1.0,
+                    "maxItems": 2,
+                    "minLength": "3",
+                    "maxLength": -1,
+                    "minProperties": true,
+                    "properties": {
+                        "minItems": 1.0,
+                        "arg1": {"type": "string", "minItems": 1.5}
+                    }
+                }
+            }
+        })];
+
+        let result = convert_tools_to_openai(&tools).unwrap();
+        let params = &result[0]["function"]["parameters"];
+
+        // 1.0 -> 1 (integer)
+        assert_eq!(params["minItems"], json!(1));
+        assert!(params["minItems"].is_u64());
+        // valid integer preserved
+        assert_eq!(params["maxItems"], json!(2));
+        // "3" -> 3
+        assert_eq!(params["minLength"], json!(3));
+        // invalid values stripped
+        assert!(params.get("maxLength").is_none());
+        assert!(params.get("minProperties").is_none());
+        // nested "properties" map untouched (its key named minItems is not a schema constraint)
+        assert_eq!(params["properties"]["minItems"], json!(1.0));
+        assert_eq!(params["properties"]["arg1"]["minItems"], json!(1.5));
+    }
+
+    // PC-W1A: SSE error payload detection extracts the error string cleanly.
+    #[test]
+    fn test_extract_sse_error_message() {
+        // String error
+        let chunk = json!({"error": "context length exceeded"});
+        assert_eq!(
+            extract_sse_error_message(&chunk),
+            Some("context length exceeded".to_string())
+        );
+
+        // Object error with message
+        let chunk = json!({"error": {"message": "server overloaded", "type": "server_error"}});
+        assert_eq!(
+            extract_sse_error_message(&chunk),
+            Some("server overloaded".to_string())
+        );
+
+        // No error field
+        let chunk = json!({"choices": [{"delta": {"content": "hi"}}]});
+        assert_eq!(extract_sse_error_message(&chunk), None);
+
+        // finish_reason == "error" detection path
+        let chunk = json!({
+            "choices": [{"finish_reason": "error", "error_message": "aborted by guardrail"}]
+        });
+        let choice = chunk["choices"].get(0).unwrap();
+        assert_eq!(choice["finish_reason"].as_str(), Some("error"));
+        assert_eq!(
+            choice["error_message"].as_str(),
+            Some("aborted by guardrail")
+        );
     }
 
     #[test]

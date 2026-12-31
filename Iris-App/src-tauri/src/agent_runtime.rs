@@ -97,6 +97,21 @@ impl ModelBudget {
     pub fn input_char_budget(&self) -> usize {
         self.context_tokens.saturating_sub(self.output_tokens + 256) * 3
     }
+
+    /// Apply a user/configured context window (e.g. Basalt-Ada's 98K on the RTX 4060 PC).
+    /// Values below 4096 are ignored so the budget stays sane; large windows are clamped to
+    /// 262_144. When the context reaches 65_536+ the output budget is raised to at least
+    /// 8192 so long PC turns are not capped at the old 4096 limit.
+    #[allow(dead_code)]
+    pub fn with_configured_context(mut self, configured_ctx: usize) -> Self {
+        if configured_ctx >= 4096 {
+            self.context_tokens = configured_ctx.clamp(4096, 262_144);
+            if self.context_tokens >= 65_536 {
+                self.output_tokens = self.output_tokens.max(8192);
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -622,6 +637,25 @@ mod tests {
         let capped = ModelBudget::for_capacity(64, 7.0, 16384);
         assert_eq!(capped.context_tokens, 16384);
         assert!(capped.input_char_budget() > 0);
+    }
+
+    #[test]
+    fn configured_context_raises_98k_budget_with_large_output() {
+        let budget = ModelBudget::for_capacity(16, 7.0, 8192)
+            .with_configured_context(98_304);
+        assert_eq!(budget.context_tokens, 98_304);
+        assert!(budget.output_tokens >= 8192);
+    }
+
+    #[test]
+    fn configured_context_ignores_tiny_values() {
+        let base = ModelBudget::for_capacity(16, 7.0, 8192);
+        let zero = base.clone().with_configured_context(0);
+        let tiny = base.clone().with_configured_context(512);
+        assert_eq!(zero.context_tokens, base.context_tokens);
+        assert_eq!(tiny.context_tokens, base.context_tokens);
+        assert_eq!(zero.output_tokens, base.output_tokens);
+        assert_eq!(tiny.output_tokens, base.output_tokens);
     }
 
     #[test]
