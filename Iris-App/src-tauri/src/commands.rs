@@ -12727,6 +12727,87 @@ mod role_wiring_tests {
     }
 }
 
+/// PC-V1-SUGGEST-RUST helper: one short-timeout LLM call for suggestions.
+/// Supports Ollama `/api/chat` (with `think: false`) and OpenAI-compatible
+/// `base_url` providers. Returns the raw assistant text or an error string;
+/// the caller fails soft. No MutexGuard is held across `.await`.
+async fn run_suggestion_llm_call(
+    app: &tauri::AppHandle,
+    provider_config: &crate::openai_provider::InferenceProviderConfig,
+    model: &str,
+    prompt: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let messages = vec![serde_json::json!({ "role": "user", "content": prompt })];
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(18)) // short timeout: suggestions must never stall the chat turn
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
+    let (url, request_body) =
+        if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+            (
+                format!("{}/chat/completions", provider_config.base_url.trim_end_matches('/')),
+                serde_json::json!({
+                    "model": model,
+                    "messages": messages,
+                    "max_tokens": 256,
+                    "temperature": 0.7,
+                    "stream": false
+                }),
+            )
+        } else {
+            (
+                format!("{}/api/chat", ollama_base_url(app)),
+                serde_json::json!({
+                    "model": model,
+                    "messages": messages,
+                    "options": { "num_predict": 256, "temperature": 0.7, "think": false },
+                    "stream": false
+                }),
+            )
+        };
+
+    let mut request = client.post(&url).json(&request_body);
+    if let Some(key) = provider_config.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+
+    // Poll the cancel flag while awaiting so a preempted tab stops promptly.
+    let response = tokio::select! {
+        res = request.send() => res.map_err(|e| format!("Failed to send request: {}", e))?,
+        _ = tokio::time::sleep(Duration::from_secs(18)) => {
+            return Err("suggestion request timed out".to_string());
+        }
+    };
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("suggestion call cancelled".to_string());
+    }
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} from suggestion endpoint", response.status()));
+    }
+
+    let body: Value = response.json().await.map_err(|e| format!("Failed to parse response: {}", e))?;
+
+    let raw = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+        body.get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or("")
+    } else {
+        body.get("message")
+            .and_then(|msg| msg.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or("")
+    };
+
+    Ok(raw.to_string())
+}
+
 // PC-5: Smart prompt suggestions command.
 #[tauri::command]
 pub async fn generate_suggested_prompts(
@@ -12784,75 +12865,11 @@ pub async fn generate_suggested_prompts(
     let provider_config = setup_flags.inference_provider.clone();
     let model = resolve_organizer_model(&model_config);
     
-    // Build messages for OpenAI-compatible provider.
-    let messages = vec![
-        serde_json::json!({
-            "role": "user",
-            "content": prompt
-        })
-    ];
-    
-    // Send request with 15s timeout, concise output token cap, think: false.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
-    
-    let url = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
-        format!("{}/chat/completions", provider_config.base_url.trim_end_matches('/'))
-    } else {
-        format!("{}/api/chat", ollama_base_url(&app))
-    };
-    
-    let request_body = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
-        serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "max_tokens": 256,
-            "temperature": 0.7,
-            "stream": false
-        })
-    } else {
-        serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "options": {
-                "num_predict": 256,
-                "temperature": 0.7,
-                "think": false
-            },
-            "stream": false
-        })
-    };
-    
-    let mut request = client.post(&url).json(&request_body);
-    if let Some(ref key) = provider_config.api_key {
-        if !key.trim().is_empty() {
-            request = request.bearer_auth(key);
-        }
-    }
-    
-    let response = request.send().await.map_err(|e| format!("Failed to send request: {}", e))?;
-    
-    if !response.status().is_success() {
-        return Ok(vec![]); // Fail-soft on HTTP errors.
-    }
-    
-    let body: serde_json::Value = response.json().await.map_err(|e| format!("Failed to parse response: {}", e))?;
-    
-    // Extract content from response.
-    let raw = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
-        body.get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|choice| choice.get("message"))
-            .and_then(|msg| msg.get("content"))
-            .and_then(|content| content.as_str())
-            .unwrap_or("")
-    } else {
-        body.get("message")
-            .and_then(|msg| msg.get("content"))
-            .and_then(|content| content.as_str())
-            .unwrap_or("")
+    // Fail-soft: any timeout, HTTP/network error, or cancellation returns Ok(vec![])
+    // so the chat turn is never stalled or panicked by background suggestions.
+    let raw = match run_suggestion_llm_call(&app, &provider_config, &model, &prompt, &cancel_flag).await {
+        Ok(text) => text,
+        Err(_) => return Ok(vec![]),
     };
     
     // Check if the tab was cancelled before parsing.
@@ -12861,7 +12878,7 @@ pub async fn generate_suggested_prompts(
     }
     
     // Parse suggestions using existing parser.
-    let suggestions = crate::prompt_suggestions::parse_suggestions_response(raw, 3);
+    let suggestions = crate::prompt_suggestions::parse_suggestions_response(&raw, 3);
     
     // Emit suggested_prompts_update event if we have suggestions.
     if !suggestions.is_empty() {
