@@ -1492,7 +1492,7 @@ test("MAC-UX-CHIPS-DOTS: empty chat tab renders starter chips when composer is e
 test("MAC-UX-CHIPS-DOTS: suggested prompts are only preempted on user submit or explicit dismiss/select", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   // Both send paths (Rust engine + legacy) must clear visibility and reset the latch.
-  const clearCount = (source.match(/setSuggestedPromptsVisible\(false\);\n/g) || []).length;
+  const clearCount = (source.match(/setSuggestedPromptsVisible\(false\);\r?\n/g) || []).length;
   assert.ok(clearCount >= 2, "sendMessage paths must clear suggestedPromptsVisible on user submit");
   // Dismiss/select handlers still hide chips explicitly.
   assert.ok(source.includes('function handleSuggestedPromptSelect'), "Select handler must exist");
