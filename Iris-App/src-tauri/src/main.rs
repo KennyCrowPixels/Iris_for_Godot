@@ -51,6 +51,8 @@ mod companion_chime_policy;
 mod peer_mesh_routing;
 // Standalone peer-mesh Phase C/E capability compatibility helpers (PC-22)
 mod peer_mesh_capabilities;
+// Standalone peer-mesh health rollup summary helper (PC-23)
+mod peer_mesh_health_rollup;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
