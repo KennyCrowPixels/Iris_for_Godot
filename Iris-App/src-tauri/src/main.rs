@@ -45,6 +45,8 @@ mod peer_mesh_wire;
 mod bridge_diagnostics;
 // Standalone peer-mesh backoff policy (PC-19)
 mod peer_mesh_backoff;
+// Standalone companion chime policy (PC-20)
+mod companion_chime_policy;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
