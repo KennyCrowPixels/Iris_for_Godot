@@ -12777,18 +12777,99 @@ pub async fn generate_suggested_prompts(
     // Build the suggestion prompt.
     let prompt = crate::prompt_suggestions::build_suggestion_prompt(&ctx);
     
-    // For now, return an empty list. Full LLM integration would require:
-    // 1. Calling the configured LLM with the prompt
-    // 2. Streaming the response and parsing NDJSON lines
-    // 3. Checking the cancel_flag before emitting each suggestion
-    // 4. Emitting suggested_prompts_update events if streaming
-    // This is a placeholder for the suggestion infrastructure.
+    // PC-V1-SUGGEST-RUST: Wire LLM call for suggested prompts.
+    // Resolve active model and provider config using existing repo helpers.
+    let model_config = read_model_config(&app);
+    let setup_flags = read_setup_flags(&app);
+    let provider_config = setup_flags.inference_provider.clone();
+    let model = resolve_organizer_model(&model_config);
     
-    // Check if the tab was cancelled before proceeding.
+    // Build messages for OpenAI-compatible provider.
+    let messages = vec![
+        serde_json::json!({
+            "role": "user",
+            "content": prompt
+        })
+    ];
+    
+    // Send request with 15s timeout, concise output token cap, think: false.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+    
+    let url = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+        format!("{}/chat/completions", provider_config.base_url.trim_end_matches('/'))
+    } else {
+        format!("{}/api/chat", ollama_base_url(&app))
+    };
+    
+    let request_body = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+        serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": 256,
+            "temperature": 0.7,
+            "stream": false
+        })
+    } else {
+        serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "options": {
+                "num_predict": 256,
+                "temperature": 0.7,
+                "think": false
+            },
+            "stream": false
+        })
+    };
+    
+    let mut request = client.post(&url).json(&request_body);
+    if let Some(ref key) = provider_config.api_key {
+        if !key.trim().is_empty() {
+            request = request.bearer_auth(key);
+        }
+    }
+    
+    let response = request.send().await.map_err(|e| format!("Failed to send request: {}", e))?;
+    
+    if !response.status().is_success() {
+        return Ok(vec![]); // Fail-soft on HTTP errors.
+    }
+    
+    let body: serde_json::Value = response.json().await.map_err(|e| format!("Failed to parse response: {}", e))?;
+    
+    // Extract content from response.
+    let raw = if provider_config.kind == crate::openai_provider::ProviderKind::OpenAiCompatible {
+        body.get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or("")
+    } else {
+        body.get("message")
+            .and_then(|msg| msg.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or("")
+    };
+    
+    // Check if the tab was cancelled before parsing.
     if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(vec![]);
     }
     
-    // Return empty list for now - full implementation would parse LLM response.
-    Ok(vec![])
+    // Parse suggestions using existing parser.
+    let suggestions = crate::prompt_suggestions::parse_suggestions_response(raw, 3);
+    
+    // Emit suggested_prompts_update event if we have suggestions.
+    if !suggestions.is_empty() {
+        let _ = window.emit("suggested_prompts_update", serde_json::json!({
+            "tabId": tab_id,
+            "suggestions": suggestions
+        }));
+    }
+    
+    Ok(suggestions)
 }
