@@ -15625,6 +15625,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 >
                   {bridgesSaving ? "Saving…" : (mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
                 </button>
+                {(mcpDirty || sshDirty) && (
+                  <span style={{ marginLeft: 8, fontSize: 12, color: isLightMode ? "#7e2a2a" : "#ff9f9f", fontWeight: 500 }}>
+                    Unsaved bridge changes
+                  </span>
+                )}
               </div>
 
               <div style={{ marginBottom: 10, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
@@ -15721,6 +15726,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <div style={{ marginTop: 4, fontSize: 11, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
                         Detected format: {parseMcpTarget(mcp.target).type === "stdio" ? "Stdio command" : "Network URL"}
                       </div>
+                      {parseMcpTarget(mcp.target).type === "stdio" && !mcp.target.trim() && (
+                        <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#7e2a2a" : "#ff9f9f", fontWeight: 500 }}>
+                          Stdio command required — enter the full launch command (e.g., uv run ...)
+                        </div>
+                      )}
                     </div>
 
                     <div>

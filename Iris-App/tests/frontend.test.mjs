@@ -1627,3 +1627,14 @@ test("PC-V1-COMPANION-WIRE: App.tsx passes isWriting into deriveCompanionState a
   const bumpCount = (source.match(/suggestionEpochRef\.current \+= 1;/g) || []).length;
   assert.ok(bumpCount >= 4, "epoch must bump on both submit paths, select, and dismiss (found " + bumpCount + ")");
 });
+
+// ---- MAC-W1B-2: Bridge UI warnings for blank stdio command & unsaved changes indicator ----
+test("MAC-W1B-2: App.tsx warns when stdio bridge target is blank/empty", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('Stdio command required — enter the full launch command (e.g., uv run ...)'), "App.tsx must show warning for blank stdio bridge target");
+});
+
+test("MAC-W1B-2: App.tsx shows unsaved bridge changes indicator next to Save button", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('Unsaved bridge changes'), "App.tsx must show unsaved bridge changes indicator when dirty");
+});
