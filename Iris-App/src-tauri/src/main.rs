@@ -36,6 +36,23 @@ mod verify_gate;
 mod mcp_tool_selector;
 // Wired into controller_server.rs in Phase E
 mod peer_snapshot_builder;
+mod peer_mesh_registry;
+// Wired into controller_server.rs in Phase E
+mod peer_mesh_snapshot_merge;
+// Wired into controller_server.rs in Phase E
+mod peer_mesh_wire;
+// Standalone bridge diagnostics (PC-18)
+mod bridge_diagnostics;
+// Standalone peer-mesh backoff policy (PC-19)
+mod peer_mesh_backoff;
+// Standalone companion chime policy (PC-20)
+mod companion_chime_policy;
+// Standalone peer-mesh dispatch & role-handoff policy (PC-21)
+mod peer_mesh_routing;
+// Standalone peer-mesh Phase C/E capability compatibility helpers (PC-22)
+mod peer_mesh_capabilities;
+// Standalone peer-mesh health rollup summary helper (PC-23)
+mod peer_mesh_health_rollup;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
