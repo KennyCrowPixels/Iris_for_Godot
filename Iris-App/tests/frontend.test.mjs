@@ -1498,3 +1498,41 @@ test("MAC-UX-CHIPS-DOTS: suggested prompts are only preempted on user submit or 
   assert.ok(source.includes('function handleSuggestedPromptSelect'), "Select handler must exist");
   assert.ok(source.includes('function handleSuggestedPromptDismiss'), "Dismiss handler must exist");
 });
+
+// ---- PC-V1-COMPANION-WIRE: writing/searching/verifying wiring & stale-tab guard ----
+const { deriveCompanionState, companionStateLabel } = await loadTypescript("../src/components/CompanionPanel.tsx");
+
+test("PC-V1-COMPANION-WIRE: isRunning && isWriting returns 'writing' even when latest log says assessment/thinking", () => {
+  const latestEntry = { text: "Assessing the current state of the task", ts: Date.now() };
+  assert.equal(deriveCompanionState({ latestEntry, isRunning: true, isWriting: true }), "writing");
+  assert.equal(deriveCompanionState({ latestEntry, isRunning: true }), "thinking");
+  // paused still outranks writing
+  assert.equal(deriveCompanionState({ latestEntry, isRunning: true, isPaused: true, isWriting: true }), "paused");
+});
+
+test("PC-V1-COMPANION-WIRE: searching and verifying patterns route properly while running", () => {
+  assert.equal(deriveCompanionState({ latestEntry: { text: "Searching files for the config", ts: Date.now() }, isRunning: true }), "searching");
+  assert.equal(deriveCompanionState({ latestEntry: { text: "Running cargo test to verify", ts: Date.now() }, isRunning: true }), "verifying");
+  // isWriting still outranks verify/search text patterns
+  assert.equal(deriveCompanionState({ latestEntry: { text: "Searching files", ts: Date.now() }, isRunning: true, isWriting: true }), "writing");
+});
+
+test("PC-V1-COMPANION-WIRE: companionStateLabel returns non-empty pool strings deterministically", () => {
+  for (const state of ["writing", "searching", "verifying", "thinking"]) {
+    const label = companionStateLabel(state);
+    assert.ok(typeof label === "string" && label.length > 0, "label must be non-empty for " + state);
+    assert.equal(label, companionStateLabel(state), "default seed must be stable");
+  }
+  // deterministic rotation: same seed => same label, and seed wraps modulo pool length
+  assert.equal(companionStateLabel("writing", 4), companionStateLabel("writing", 1));
+  assert.equal(companionStateLabel("writing", 0), companionStateLabel("writing"));
+});
+
+test("PC-V1-COMPANION-WIRE: App.tsx passes isWriting into deriveCompanionState and guards isStale via activeTabRef", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("isWriting: Boolean(isStreamingTextByTab[activeTab] || hasAssistantTextStartedByTabRef.current[activeTab])"), "App.tsx must pass isWriting into deriveCompanionState");
+  assert.ok(source.includes("activeTabRef.current !== requestTabId"), "isStale must compare activeTabRef.current against requestTabId");
+  assert.ok(!source.includes("|| activeTab !== requestTabId;"), "stale closure comparison against raw activeTab must be removed");
+  const bumpCount = (source.match(/suggestionEpochRef\.current \+= 1;/g) || []).length;
+  assert.ok(bumpCount >= 4, "epoch must bump on both submit paths, select, and dismiss (found " + bumpCount + ")");
+});

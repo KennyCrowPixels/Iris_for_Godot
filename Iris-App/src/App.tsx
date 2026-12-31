@@ -6731,8 +6731,10 @@ function App() {
     // starts a new turn while the LLM call is in flight.
     const requestTabId = activeTab;
     const generationEpoch = (suggestionEpochRef.current += 1);
+    // PC-V1-COMPANION-WIRE: read the tab through the ref so a stale closure can't
+    // compare an outdated `activeTab` snapshot; the ref tracks live tab switches.
     const isStale = () =>
-      generationEpoch !== suggestionEpochRef.current || activeTab !== requestTabId;
+      generationEpoch !== suggestionEpochRef.current || activeTabRef.current !== requestTabId;
 
     setSuggestedPromptsLoading(true);
     setSuggestedPromptsVisible(true);
@@ -6792,6 +6794,9 @@ function App() {
   // PC-5: Handle selecting a suggested prompt - populate the composer input.
   function handleSuggestedPromptSelect(prompt: string) {
     setInput(prompt);
+    // PC-V1-COMPANION-WIRE: invalidate any in-flight suggestion request so a late
+    // response can't repopulate chips after the user already acted.
+    suggestionEpochRef.current += 1;
     setSuggestedPromptsVisible(false);
     // Focus the input field.
     setTimeout(() => {
@@ -6801,6 +6806,9 @@ function App() {
 
   // PC-5: Handle dismissing suggested prompts.
   function handleSuggestedPromptDismiss() {
+    // PC-V1-COMPANION-WIRE: bump the epoch so an in-flight suggestion request
+    // becomes stale and can't re-show chips after an explicit dismiss.
+    suggestionEpochRef.current += 1;
     setSuggestedPromptsVisible(false);
   }
 
@@ -6838,6 +6846,8 @@ function App() {
       // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
       // resets the assistant-text latch so ThinkingDots shows again for this turn.
       hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+      // PC-V1-COMPANION-WIRE: a fresh submit invalidates in-flight suggestion calls.
+      suggestionEpochRef.current += 1;
       setSuggestedPromptsVisible(false);
       queueMicrotask(() => { if (inputRef.current) inputRef.current.style.height = "auto"; });
       setPendingImages([]);
@@ -6888,6 +6898,8 @@ function App() {
     // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
     // resets the assistant-text latch so ThinkingDots shows again for this turn.
     hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+    // PC-V1-COMPANION-WIRE: a fresh submit invalidates in-flight suggestion calls.
+    suggestionEpochRef.current += 1;
     setSuggestedPromptsVisible(false);
     queueMicrotask(() => { if (inputRef.current) { inputRef.current.style.height = "auto"; }});
     const userDisplayText = text || `Attached ${pendingImages.length} image${pendingImages.length === 1 ? "" : "s"}.`;
@@ -13526,6 +13538,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 latestEntry: (workLogByTab[activeTab] || [])[((workLogByTab[activeTab] || []).length - 1)] || null,
                 isRunning: isGenerating && respondingTab === activeTab,
                 isPaused: false,
+                // PC-V1-COMPANION-WIRE: streaming/started assistant text on this tab
+                // means the model is actively writing, which outranks log-text patterns.
+                isWriting: Boolean(isStreamingTextByTab[activeTab] || hasAssistantTextStartedByTabRef.current[activeTab]),
               })}
               entries={workLogByTab[activeTab] || []}
               durations={(workLogByTab[activeTab] || []).map((entry, entryIdx, arr) => {
