@@ -3505,6 +3505,28 @@ function App() {
   const autonomousRunningTaskRef = useRef<string | null>(null);
   const autonomousRunnerRef = useRef(runAutonomousTask);
   const isGeneratingRef = useRef<boolean>(isGenerating);
+  // MAC-W1B-1: Unbreakable Stop/Pause failsafe — a single timer that force-resets stuck UI.
+  const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function armStopFallbackTimer(tabId: number) {
+    if (stopFallbackTimerRef.current) clearTimeout(stopFallbackTimerRef.current);
+    stopFallbackTimerRef.current = setTimeout(() => {
+      // If UI is still stuck in isGenerating for this tab, force-reset everything.
+      if (isGenerating && respondingTab === tabId) {
+        setIsGenerating(false);
+        setRespondingTab(null);
+        setIrisStatus("idle");
+        setThinkingStep("");
+        activeRustRequestRef.current = null;
+        // Clear streaming text for this tab too.
+        const nextStreaming = { ...isStreamingTextByTab };
+        delete nextStreaming[tabId];
+        setIsStreamingTextByTab(nextStreaming);
+        setRustEngineStatus("Force-stopped waiting on model stream — backend cancel requested.");
+      }
+    }, 2500);
+  }
+
   const tabsRef = useRef<Tab[]>(tabs);
   const activeTabRef = useRef<number>(activeTab);
   const inputValueRef = useRef<string>(input);
@@ -5948,6 +5970,8 @@ function App() {
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
           clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
+          // MAC-W1B-1: Clear stop fallback timer on error.
+          if (stopFallbackTimerRef.current) { clearTimeout(stopFallbackTimerRef.current); stopFallbackTimerRef.current = null; }
           updateTabMessages(currentTabId, (msgs) => [
             ...msgs,
             {
@@ -5966,6 +5990,8 @@ function App() {
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
           clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
+          // MAC-W1B-1: Clear stop fallback timer on Done.
+          if (stopFallbackTimerRef.current) { clearTimeout(stopFallbackTimerRef.current); stopFallbackTimerRef.current = null; }
           const queued = rustDeltaQueueByTabRef.current[currentTabId] || "";
           if (!rustHadDeltaByTabRef.current[currentTabId] && !queued.length) {
             updateTabMessages(currentTabId, (msgs) => [
@@ -6108,6 +6134,9 @@ function App() {
           setIrisStatus("idle");
           setThinkingStep("");
           activeRustRequestRef.current = null;
+        } else {
+          // MAC-W1B-1: cancel returned true — arm failsafe in case UI gets stuck.
+          armStopFallbackTimer(tabId);
         }
         return cancelled;
       } catch (error) {
@@ -6683,6 +6712,8 @@ function App() {
     activeRustRequestRef.current = requestTabId;
     clearWorkLog(requestTabId);
     clearActionTrace(requestTabId);
+    // MAC-W1B-1: Clear stop fallback timer when a new turn starts.
+    if (stopFallbackTimerRef.current) { clearTimeout(stopFallbackTimerRef.current); stopFallbackTimerRef.current = null; }
     // Step 4.2c-6: Clear dismissed resume tabs when a fresh run starts in this tab.
     setDismissedResumeTabs((prev) => prev.filter((id) => id !== requestTabId));
     setIsGenerating(true);
@@ -9741,6 +9772,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             setIrisStatus("idle");
             setThinkingStep("");
             activeRustRequestRef.current = null;
+          } else {
+            // MAC-W1B-1: cancel returned true — arm failsafe in case UI gets stuck.
+            armStopFallbackTimer(tabId);
           }
         })
         .catch((error) => {
@@ -10701,6 +10735,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     stopRustDeltaDrain(tabId);
     setIsGenerating(false);
     setRustEngineStatus("");
+    // MAC-W1B-1: Clear stop fallback timer when stream finalizes.
+    if (stopFallbackTimerRef.current) { clearTimeout(stopFallbackTimerRef.current); stopFallbackTimerRef.current = null; }
     playCompletionChime();
     maybeSpeakReply(tabId);
   }
@@ -15589,6 +15625,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 >
                   {bridgesSaving ? "Saving…" : (mcpDirty || sshDirty) ? "Save Bridges" : "Saved"}
                 </button>
+                {(mcpDirty || sshDirty) && (
+                  <span style={{ marginLeft: 8, fontSize: 12, color: isLightMode ? "#7e2a2a" : "#ff9f9f", fontWeight: 500 }}>
+                    Unsaved bridge changes
+                  </span>
+                )}
               </div>
 
               <div style={{ marginBottom: 10, fontSize: 12, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
@@ -15685,6 +15726,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       <div style={{ marginTop: 4, fontSize: 11, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
                         Detected format: {parseMcpTarget(mcp.target).type === "stdio" ? "Stdio command" : "Network URL"}
                       </div>
+                      {parseMcpTarget(mcp.target).type === "stdio" && !mcp.target.trim() && (
+                        <div style={{ marginTop: 4, fontSize: 12, color: isLightMode ? "#7e2a2a" : "#ff9f9f", fontWeight: 500 }}>
+                          Stdio command required — enter the full launch command (e.g., uv run ...)
+                        </div>
+                      )}
                     </div>
 
                     <div>
@@ -17013,6 +17059,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         setIrisStatus("idle");
                         setThinkingStep("");
                         activeRustRequestRef.current = null;
+                      } else {
+                        // MAC-W1B-1: cancel returned true — arm failsafe in case UI gets stuck.
+                        armStopFallbackTimer(activeTab);
                       }
                     })
                     .catch((error) => {
