@@ -41,6 +41,8 @@ mod peer_mesh_registry;
 mod peer_mesh_snapshot_merge;
 // Wired into controller_server.rs in Phase E
 mod peer_mesh_wire;
+// Standalone bridge diagnostics (PC-18)
+mod bridge_diagnostics;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
