@@ -2893,6 +2893,29 @@ pub(super) async fn run(
     let mut strategy_reset_pending = false;
     let mut banned_patterns: Vec<String> = Vec::new();
     let mut consecutive_evidence_reads: usize = 0;
+    // MAC-C3b: Trudge orchestrator for Tier 2/3 project turns — drives the
+    // Architect -> Builder -> Reviewer -> Done/Blocked phase machine and feeds
+    // verify_gate results into record_review_outcome.
+    let mut trudge_orchestrator: Option<crate::trudge_orchestrator::TrudgeOrchestrator> = None;
+    if matches!(classification.tier, trudge_runner::PromptTier::Tier2 | trudge_runner::PromptTier::Tier3) {
+        if let Some(project) = attached {
+            let root = project.manipulation_root_path.trim();
+            if !root.is_empty() {
+                let milestones: Vec<crate::trudge_orchestrator::Milestone> = task.steps.iter().enumerate().map(|(idx, step)| {
+                    crate::trudge_orchestrator::Milestone {
+                        id: idx as u32 + 1,
+                        title: step.title.clone(),
+                        acceptance: if step.acceptance.trim().is_empty() { vec![] } else { vec![step.acceptance.clone()] },
+                        target_files: vec![],
+                        completed: false,
+                    }
+                }).collect();
+                let mut orch = crate::trudge_orchestrator::TrudgeOrchestrator::new(task.goal.clone(), milestones);
+                let _ = window.emit(event_name, IrisEvent::Status(format!("Phase: {:?}", orch.backpack.phase)));
+                trudge_orchestrator = Some(orch);
+            }
+        }
+    }
     let mut tracked_active_paths: HashSet<String> = HashSet::new();
     // Step 4.2c-3a: Total tool-message count recorded after the last batch compaction.
     // Compaction only re-fires once enough NEW observations accumulate past this baseline,
@@ -3900,6 +3923,73 @@ pub(super) async fn run(
                                 format!("{result_text}{critique_suffix}")
                             };
                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), result_text));
+
+                            // MAC-C3b: Trudge orchestrator — advance the phase machine after a
+                            // successful mutation on Tier 2/3 project turns. When the last
+                            // milestone completes, enter Reviewer and run the verify gate before
+                            // recording the review outcome.
+                            if tool_result.ok && is_mutation && trudge_orchestrator.is_some() {
+                                let root = attached.map(|p| p.manipulation_root_path.clone()).unwrap_or_default();
+                                if !root.trim().is_empty() {
+                                    let mut orch = trudge_orchestrator.take().expect("MAC-C3b: orchestrator taken while Some");
+                                    orch.complete_current_milestone();
+                                    let phase_now = orch.backpack.phase.clone();
+                                    match phase_now {
+                                        crate::trudge_orchestrator::OrchestratorPhase::Reviewer => {
+                                            let _ = window.emit(event_name, IrisEvent::Status("Phase: Reviewer".into()));
+                                            let root_path = std::path::Path::new(root.trim());
+                                            let specs = crate::verify_gate::build_verify_commands(root_path, &[]);
+                                            let mut defects: Vec<String> = Vec::new();
+                                            let mut all_passed = true;
+                                            for spec in &specs {
+                                                let cmd = format!("{} {}", spec.program, spec.args.join(" "));
+                                                let _ = window.emit(event_name, IrisEvent::Status(format!("Verify: {}", spec.label)));
+                                                let cmd_result = crate::local_command::run_command(&cmd, std::path::Path::new(&spec.cwd), 300);
+                                                let report = crate::verify_gate::parse_verify_output(
+                                                    &spec.label,
+                                                    cmd_result.exit_code.unwrap_or(-1),
+                                                    &cmd_result.stdout,
+                                                    &cmd_result.stderr,
+                                                    0,
+                                                );
+                                                if !report.passed {
+                                                    all_passed = false;
+                                                    defects.push(crate::verify_gate::format_verify_report_for_reviewer(&report));
+                                                }
+                                            }
+                                            let next_phase = orch.record_review_outcome(all_passed, defects);
+                                            match next_phase {
+                                                crate::trudge_orchestrator::OrchestratorPhase::Done => {
+                                                    let _ = window.emit(event_name, IrisEvent::Status("Phase: Done".into()));
+                                                }
+                                                crate::trudge_orchestrator::OrchestratorPhase::Blocked => {
+                                                    // MAC-C3b: allow one clean-slate pivot before blocking.
+                                                    if orch.backpack.pivot_count == 0 {
+                                                        let _ = orch.trigger_clean_slate_pivot("review defects exhausted cycles".into(), false);
+                                                        let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder (clean-slate pivot)".into()));
+                                                    } else {
+                                                        let _ = window.emit(event_name, IrisEvent::Status("Phase: Blocked".into()));
+                                                    }
+                                                }
+                                                crate::trudge_orchestrator::OrchestratorPhase::Builder => {
+                                                    let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder (targeted fix pass)".into()));
+                                                }
+                                                _ => {}
+                                            }
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                        crate::trudge_orchestrator::OrchestratorPhase::Builder => {
+                                            let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder".into()));
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                        _ => {
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                    }
+                                } else {
+                                    trudge_orchestrator = Some(trudge_orchestrator.expect("MAC-C3b: orchestrator taken while Some"));
+                                }
+                            }
                         }
                         Err(err) => {
                             // Sprint 4C-5: a dispatch error on a mutation is a failed
