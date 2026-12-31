@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useLayoutEffect } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import ReactMarkdown from 'react-markdown';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
@@ -3461,12 +3461,31 @@ function App() {
   const rustDeltaQueueByTabRef = useRef<Record<number, string>>({});
   // MAC-6: track whether a tab is actively streaming text deltas (for ThinkingDots rule)
   const isStreamingTextByTabRef = useRef<Record<number, boolean>>({});
-  // MAC-UX-CHIPS-DOTS: latch that stays true once real non-empty assistant text has
-  // started streaming for a tab. Status/reasoning ticks must never flip ThinkingDots
-  // back on; only a fresh user turn (sendMessage / sendRustTurn) resets this latch.
-  const hasAssistantTextStartedByTabRef = useRef<Record<number, boolean>>({});
+  // PC-V1-DOTS-FIX: staleness timer that auto-clears isStreamingTextByTab when the
+  // model pauses after emitting a temporary message while still generating.
+  const streamStaleTimerByTabRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
   const lastStreamDeltaAtByTabRef = useRef<Record<number, number>>({});
   const [isStreamingTextByTab, setIsStreamingTextByTab] = useState<Record<number, boolean>>({});
+  const clearStreamStaleTimer = useCallback((tabId: number) => {
+    const timer = streamStaleTimerByTabRef.current[tabId];
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      delete streamStaleTimerByTabRef.current[tabId];
+    }
+  }, []);
+  const armStreamStaleTimer = useCallback((tabId: number) => {
+    clearStreamStaleTimer(tabId);
+    streamStaleTimerByTabRef.current[tabId] = setTimeout(() => {
+      delete streamStaleTimerByTabRef.current[tabId];
+      isStreamingTextByTabRef.current[tabId] = false;
+      setIsStreamingTextByTab((prev) => ({ ...prev, [tabId]: false }));
+    }, 1500);
+  }, [clearStreamStaleTimer]);
+  useEffect(() => () => {
+    Object.keys(streamStaleTimerByTabRef.current).forEach((key) => {
+      clearTimeout(streamStaleTimerByTabRef.current[Number(key)]);
+    });
+  }, []);
   // MAC-6: Duplicate Tab carry-over prefs (persisted in localStorage)
   const [duplicateTabCarryOver, setDuplicateTabCarryOver] = useState<DuplicateTabCarryOver>(() => readDuplicateTabCarryOver());
   const duplicateTabCarryOverRef = useRef<DuplicateTabCarryOver>(duplicateTabCarryOver);
@@ -5847,9 +5866,10 @@ function App() {
         case "Status":
           setRustEngineStatus(String(incoming.payload || ""));
           setAgentStatusByTab((previous) => ({ ...previous, [currentTabId]: String(incoming.payload || "") }));
-          // MAC-6: clear streaming state on status/tool events
+          // PC-V1-DOTS-FIX: clear streaming state on status boundary and cancel stale timer
           isStreamingTextByTabRef.current[currentTabId] = false;
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           break;
         case "AgentProgress":
@@ -5860,12 +5880,10 @@ function App() {
           break;
         case "Delta":
           rustHadDeltaByTabRef.current[currentTabId] = true;
-          // MAC-6: mark this tab as actively streaming text deltas
+          // PC-V1-DOTS-FIX: mark this tab as actively streaming text deltas and arm staleness watchdog
           isStreamingTextByTabRef.current[currentTabId] = true;
-          // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
-          // even if a later Status/ToolResult tick clears the streaming flag.
-          hasAssistantTextStartedByTabRef.current[currentTabId] = true;
           lastStreamDeltaAtByTabRef.current[currentTabId] = Date.now();
+          armStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: true }));
           queueRustDelta(currentTabId, String(incoming.payload || ""));
           break;
@@ -5903,9 +5921,10 @@ function App() {
         case "ToolResult":
           setAgentStatusByTab((previous) => ({ ...previous, [currentTabId]: `${incoming.payload.tool_name.replace(/_/g, " ")} · ${incoming.payload.status}` }));
           appendWorkLog(currentTabId, `${incoming.payload.tool_name}: ${incoming.payload.status}`);
-          // MAC-6: clear streaming state on tool events
+          // PC-V1-DOTS-FIX: clear streaming state on tool boundary and cancel stale timer
           isStreamingTextByTabRef.current[currentTabId] = false;
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           break;
         case "Error":
@@ -5914,9 +5933,10 @@ function App() {
           rustDeltaQueueByTabRef.current[currentTabId] = "";
           stopRustDeltaDrain(currentTabId);
           rustHadDeltaByTabRef.current[currentTabId] = true;
-          // MAC-6: clear streaming state on error
+          // PC-V1-DOTS-FIX: clear streaming state on error and cancel stale timer
           isStreamingTextByTabRef.current[currentTabId] = false;
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           updateTabMessages(currentTabId, (msgs) => [
             ...msgs,
@@ -5931,9 +5951,10 @@ function App() {
           break;
         case "Done":
           rustStreamDoneByTabRef.current[currentTabId] = true;
-          // MAC-6: clear streaming state when the stream completes
+          // PC-V1-DOTS-FIX: clear streaming state on done boundary and cancel stale timer
           isStreamingTextByTabRef.current[currentTabId] = false;
           lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           const queued = rustDeltaQueueByTabRef.current[currentTabId] || "";
           if (!rustHadDeltaByTabRef.current[currentTabId] && !queued.length) {
