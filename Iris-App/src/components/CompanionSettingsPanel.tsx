@@ -15,6 +15,8 @@ export type CompanionSettingsPanelProps = {
   onAvatarChange: (state: CompanionAvatarState, dataUrl: string | null) => void;
   completionSoundEnabled: boolean;
   onCompletionSoundChange: (enabled: boolean) => void;
+  customChimeDataUrl?: string | null;
+  onCustomChimeChange: (dataUrl: string | null) => void;
   savedHint?: string;
 };
 
@@ -53,44 +55,109 @@ export function CompanionSettingsPanel({
   onAvatarChange,
   completionSoundEnabled,
   onCompletionSoundChange,
+  customChimeDataUrl,
+  onCustomChimeChange,
   savedHint
 }: CompanionSettingsPanelProps) {
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const chimeInputRef = useRef<HTMLInputElement>(null);
   const [uploadingState, setUploadingState] = useState<CompanionAvatarState | null>(null);
+  const [uploadError, setUploadError] = useState<{ state: CompanionAvatarState; message: string } | null>(null);
+  const [chimeError, setChimeError] = useState<string | null>(null);
+  const [uploadingChime, setUploadingChime] = useState(false);
 
-  const handleFileSelect = (state: CompanionAvatarState, event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+  const handleFileSelect = async (state: CompanionAvatarState, event: React.ChangeEvent<HTMLInputElement>) => {
+    // Reset input immediately so re-uploading the same file works
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+
     if (!file) return;
+
+    setUploadError(null);
 
     // Client-side size guard: 4 MB max
     if (file.size > 4 * 1024 * 1024) {
-      alert("Image must be under 4 MB");
+      setUploadError({ state, message: "Image must be under 4 MB" });
       return;
     }
 
     setUploadingState(state);
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const dataUrl = reader.result as string;
       if (isValidAvatarDataUrl(dataUrl)) {
-        onAvatarChange(state, dataUrl);
+        try {
+          await onAvatarChange(state, dataUrl);
+        } catch (err) {
+          setUploadError({ state, message: err instanceof Error ? err.message : "Failed to save avatar" });
+        }
       } else {
-        alert("Invalid image format");
+        setUploadError({ state, message: "Invalid image format" });
       }
       setUploadingState(null);
     };
     reader.onerror = () => {
-      alert("Failed to read file");
+      setUploadError({ state, message: "Failed to read file" });
       setUploadingState(null);
     };
     reader.readAsDataURL(file);
-
-    // Reset input so same file can be selected again
-    event.target.value = "";
-  };
+  }
 
   const handleClearAvatar = (state: CompanionAvatarState) => {
     onAvatarChange(state, null);
+  };
+
+  const validateAudioDuration = (file: File): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const audio = new Audio();
+      audio.onerror = () => resolve(false);
+      audio.onloadedmetadata = () => {
+        resolve(audio.duration <= 5.0);
+      };
+      audio.src = URL.createObjectURL(file);
+    });
+  };
+
+  const handleChimeUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+
+    if (!file) return;
+
+    setChimeError(null);
+
+    // Size guard: 1.5 MB max
+    if (file.size > 1_572_864) {
+      setChimeError("Sound file must be under 1.5 MB");
+      return;
+    }
+
+    // Duration guard: <= 5.0s
+    setUploadingChime(true);
+    const isValidDuration = await validateAudioDuration(file);
+    if (!isValidDuration) {
+      setChimeError("Sound must be 5 seconds or shorter");
+      setUploadingChime(false);
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      onCustomChimeChange(dataUrl);
+      setUploadingChime(false);
+    };
+    reader.onerror = () => {
+      setChimeError("Failed to read audio file");
+      setUploadingChime(false);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetChime = () => {
+    onCustomChimeChange(null);
+    setChimeError(null);
   };
 
   return (
@@ -147,9 +214,7 @@ export function CompanionSettingsPanel({
               </div>
               
               <input
-                ref={(el) => {
-                  if (uploadingState === state && el) fileInputRef.current = el;
-                }}
+                ref={(el) => { fileInputRefs.current[state] = el; }}
                 type="file"
                 accept="image/png,image/jpeg,image/gif,image/webp"
                 onChange={(e) => handleFileSelect(state, e)}
@@ -159,7 +224,7 @@ export function CompanionSettingsPanel({
               <div className="companion-avatar-actions">
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={(e) => { e.stopPropagation(); fileInputRefs.current[state]?.click(); }}
                   disabled={uploadingState === state}
                 >
                   {uploadingState === state ? "Uploading..." : "Upload"}
@@ -196,6 +261,47 @@ export function CompanionSettingsPanel({
             <span>Play completion chime</span>
           </label>
         </div>
+
+        <div className="companion-field">
+          <label htmlFor="custom-chime-upload">Custom Chime Sound</label>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); chimeInputRef.current?.click(); }}
+              disabled={uploadingChime}
+            >
+              {uploadingChime ? "Uploading..." : "Upload sound"}
+            </button>
+            {customChimeDataUrl && (
+              <button type="button" onClick={handleResetChime}>
+                Reset to default beep
+              </button>
+            )}
+          </div>
+          <input
+            id="custom-chime-upload"
+            ref={chimeInputRef}
+            type="file"
+            accept="audio/wav,audio/mpeg,audio/ogg,audio/mp4,.wav,.mp3,.ogg,.m4a"
+            onChange={handleChimeUpload}
+            style={{ display: "none" }}
+          />
+          <p style={{ marginTop: 6, marginBottom: 0, fontSize: 11, color: "#888" }}>
+            Max 1.5 MB, 5 seconds or shorter. WAV, MP3, OGG, or M4A format.
+          </p>
+        </div>
+
+        {chimeError && (
+          <p className="companion-upload-error" role="alert">
+            {chimeError}
+          </p>
+        )}
+
+        {uploadError && (
+          <p className="companion-upload-error" role="alert">
+            {COMPANION_AVATAR_STATES.find((s) => s === uploadError.state)?.replace("_", " ") ?? uploadError.state}: {uploadError.message}
+          </p>
+        )}
       </section>
     </div>
   );

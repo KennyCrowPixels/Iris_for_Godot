@@ -1349,6 +1349,40 @@ button {
   padding-left: 0;
 }
 
+/* MAC-UX-EMISSION-LOG: Tab emission underline styling */
+.emission-running::after {
+  animation: tab-emission-pulse 1.5s ease-in-out infinite;
+}
+
+.emission-complete::after {
+  opacity: var(--emission, 0);
+}
+
+@keyframes tab-emission-pulse {
+  0%, 100% {
+    opacity: calc(var(--emission, 0) * 0.6);
+  }
+  50% {
+    opacity: var(--emission, 0);
+  }
+}
+
+/* MAC-UX-EMISSION-LOG: Reasoning log modal framing */
+.reasoning-log-modal {
+  display: flex;
+  flex-direction: column;
+}
+
+.reasoning-log-header {
+  padding-top: max(16px, env(safe-area-inset-top));
+  flex: 0 0 auto;
+}
+
+.reasoning-log-body {
+  min-height: 0;
+  overflow: auto;
+}
+
 /* Empty no-tabs screen: New Tab hint + Open Workspace CTA */
 .empty-state-row {
   display: flex;

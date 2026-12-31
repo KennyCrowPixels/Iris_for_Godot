@@ -2440,9 +2440,51 @@ pub(super) async fn run(
             "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model",
             "update_checklist"
         ];
-        let native_mcp_tools = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names);
+        // MAC-C3a: Route cached MCP tools through the lean selector so small-context
+        // models only carry the most relevant tool schemas. Budget: 14 tools for
+        // <=32K context windows, otherwise unlimited (0).
+        let summaries: Vec<crate::mcp_tool_selector::McpToolSummary> = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names)
+            .iter()
+            .filter_map(|schema| {
+                let func = schema.get("function")?;
+                let name = func.get("name")?.as_str()?;
+                let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+                Some(crate::mcp_tool_selector::McpToolSummary {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    category: crate::mcp_tool_selector::infer_tool_category(name, description),
+                })
+            })
+            .collect();
+
+        let max_tools = if budget.context_tokens <= 32_768 { 14 } else { 0 };
+        let selection = crate::mcp_tool_selector::select_relevant_mcp_tools(
+            &summaries,
+            &task.goal,
+            &[],
+            max_tools,
+        );
+
+        // Re-export only the selected tools as native schemas.
+        let selected_names: Vec<&str> = selection.selected.iter().map(|t| t.name.as_str()).collect();
+        let native_mcp_tools = agent_tools::export_cached_mcp_tools_as_native_schemas(&built_in_names)
+            .into_iter()
+            .filter(|schema| {
+                schema.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .map(|name| selected_names.contains(&name))
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+
         if !native_mcp_tools.is_empty() {
             tools.extend(native_mcp_tools);
+        }
+
+        // Append the omitted-tools hint once if any tools were dropped.
+        if let Some(hint) = crate::mcp_tool_selector::format_omitted_tools_hint(&selection) {
+            mcp_sig_context.push_str(&format!(" {}", hint));
         }
     }
     let project_context=attached.zip(effective.as_ref()).map(|(project,effective)|format!("{}; description: {}; cached engine version (verify if needed): {}; linked reference repositories: {}; {} MCP bridges.{} Resources are attached, not yet inspected this turn.{}",project.name,excerpt(&effective.instructions,600),if project.godot_version_cached.is_empty(){"unknown"}else{&project.godot_version_cached},store.repos.iter().filter(|repo|effective.repo_ids.contains(&repo.id)).map(|repo|repo.name.as_str()).collect::<Vec<_>>().join(", "),effective.bridge_ids.len(),mcp_sig_context,if project.appended_project_ids.is_empty(){String::new()}else{format!(" Appended projects are merged flatly into this one ({} repos, {} bridges total).",effective.repo_ids.len(),effective.bridge_ids.len())})).unwrap_or_else(||"none".into());
@@ -2851,6 +2893,29 @@ pub(super) async fn run(
     let mut strategy_reset_pending = false;
     let mut banned_patterns: Vec<String> = Vec::new();
     let mut consecutive_evidence_reads: usize = 0;
+    // MAC-C3b: Trudge orchestrator for Tier 2/3 project turns — drives the
+    // Architect -> Builder -> Reviewer -> Done/Blocked phase machine and feeds
+    // verify_gate results into record_review_outcome.
+    let mut trudge_orchestrator: Option<crate::trudge_orchestrator::TrudgeOrchestrator> = None;
+    if matches!(classification.tier, trudge_runner::PromptTier::Tier2 | trudge_runner::PromptTier::Tier3) {
+        if let Some(project) = attached {
+            let root = project.manipulation_root_path.trim();
+            if !root.is_empty() {
+                let milestones: Vec<crate::trudge_orchestrator::Milestone> = task.steps.iter().enumerate().map(|(idx, step)| {
+                    crate::trudge_orchestrator::Milestone {
+                        id: idx as u32 + 1,
+                        title: step.title.clone(),
+                        acceptance: if step.acceptance.trim().is_empty() { vec![] } else { vec![step.acceptance.clone()] },
+                        target_files: vec![],
+                        completed: false,
+                    }
+                }).collect();
+                let mut orch = crate::trudge_orchestrator::TrudgeOrchestrator::new(task.goal.clone(), milestones);
+                let _ = window.emit(event_name, IrisEvent::Status(format!("Phase: {:?}", orch.backpack.phase)));
+                trudge_orchestrator = Some(orch);
+            }
+        }
+    }
     let mut tracked_active_paths: HashSet<String> = HashSet::new();
     // Step 4.2c-3a: Total tool-message count recorded after the last batch compaction.
     // Compaction only re-fires once enough NEW observations accumulate past this baseline,
@@ -3858,6 +3923,73 @@ pub(super) async fn run(
                                 format!("{result_text}{critique_suffix}")
                             };
                             native_messages.push(tool_result_msg(&tool, call.id.as_deref(), result_text));
+
+                            // MAC-C3b: Trudge orchestrator — advance the phase machine after a
+                            // successful mutation on Tier 2/3 project turns. When the last
+                            // milestone completes, enter Reviewer and run the verify gate before
+                            // recording the review outcome.
+                            if tool_result.ok && is_mutation && trudge_orchestrator.is_some() {
+                                let root = attached.map(|p| p.manipulation_root_path.clone()).unwrap_or_default();
+                                if !root.trim().is_empty() {
+                                    let mut orch = trudge_orchestrator.take().expect("MAC-C3b: orchestrator taken while Some");
+                                    orch.complete_current_milestone();
+                                    let phase_now = orch.backpack.phase.clone();
+                                    match phase_now {
+                                        crate::trudge_orchestrator::OrchestratorPhase::Reviewer => {
+                                            let _ = window.emit(event_name, IrisEvent::Status("Phase: Reviewer".into()));
+                                            let root_path = std::path::Path::new(root.trim());
+                                            let specs = crate::verify_gate::build_verify_commands(root_path, &[]);
+                                            let mut defects: Vec<String> = Vec::new();
+                                            let mut all_passed = true;
+                                            for spec in &specs {
+                                                let cmd = format!("{} {}", spec.program, spec.args.join(" "));
+                                                let _ = window.emit(event_name, IrisEvent::Status(format!("Verify: {}", spec.label)));
+                                                let cmd_result = crate::local_command::run_command(&cmd, std::path::Path::new(&spec.cwd), 300);
+                                                let report = crate::verify_gate::parse_verify_output(
+                                                    &spec.label,
+                                                    cmd_result.exit_code.unwrap_or(-1),
+                                                    &cmd_result.stdout,
+                                                    &cmd_result.stderr,
+                                                    0,
+                                                );
+                                                if !report.passed {
+                                                    all_passed = false;
+                                                    defects.push(crate::verify_gate::format_verify_report_for_reviewer(&report));
+                                                }
+                                            }
+                                            let next_phase = orch.record_review_outcome(all_passed, defects);
+                                            match next_phase {
+                                                crate::trudge_orchestrator::OrchestratorPhase::Done => {
+                                                    let _ = window.emit(event_name, IrisEvent::Status("Phase: Done".into()));
+                                                }
+                                                crate::trudge_orchestrator::OrchestratorPhase::Blocked => {
+                                                    // MAC-C3b: allow one clean-slate pivot before blocking.
+                                                    if orch.backpack.pivot_count == 0 {
+                                                        let _ = orch.trigger_clean_slate_pivot("review defects exhausted cycles".into(), false);
+                                                        let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder (clean-slate pivot)".into()));
+                                                    } else {
+                                                        let _ = window.emit(event_name, IrisEvent::Status("Phase: Blocked".into()));
+                                                    }
+                                                }
+                                                crate::trudge_orchestrator::OrchestratorPhase::Builder => {
+                                                    let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder (targeted fix pass)".into()));
+                                                }
+                                                _ => {}
+                                            }
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                        crate::trudge_orchestrator::OrchestratorPhase::Builder => {
+                                            let _ = window.emit(event_name, IrisEvent::Status("Phase: Builder".into()));
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                        _ => {
+                                            trudge_orchestrator = Some(orch);
+                                        }
+                                    }
+                                } else {
+                                    trudge_orchestrator = Some(trudge_orchestrator.expect("MAC-C3b: orchestrator taken while Some"));
+                                }
+                            }
                         }
                         Err(err) => {
                             // Sprint 4C-5: a dispatch error on a mutation is a failed

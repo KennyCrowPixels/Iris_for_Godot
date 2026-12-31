@@ -29,6 +29,9 @@ const { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } = await loadType
 // MAC-3: SuggestedPromptsBar component tests - load the helper for unit testing
 const { sanitizeSuggestedPrompts } = await loadTypescript("../src/components/SuggestedPromptsBar.tsx");
 
+// MAC-UX-UPLOAD: companion avatar upload picker tests
+const { CompanionSettingsPanel, COMPANION_AVATAR_STATES } = await loadTypescript("../src/components/CompanionSettingsPanel.tsx");
+
 test("dictation audio is downsampled to 16 kHz and encoded as little-endian 16-bit PCM", () => {
   const input = new Float32Array(48000).fill(0.5);
   const down = downsampleTo16k(input, 48000);
@@ -1270,7 +1273,7 @@ test("App.tsx renders the empty-state sentence inside a single inline flow", asy
 test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm check", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
-  assert.ok(source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule");
+  assert.ok(source.includes("hasAssistantTextStartedByTabRef.current[activeTab]") || source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule (or the MAC-UX-CHIPS-DOTS latch that supersedes it)");
 });
 
 // C-1: Companion macro tab & disk-backed avatar wiring
@@ -1290,4 +1293,208 @@ test("App.tsx includes companion macrotab rendering CompanionSettingsPanel and i
   assert.ok(source.includes("get_companion_profile"), "App.tsx must invoke get_companion_profile on startup");
   assert.ok(source.includes("save_companion_avatar"), "App.tsx must invoke save_companion_avatar for persistence");
   assert.ok(source.includes("avatars={companionAvatars}"), "App.tsx must pass avatars into CompanionPanel");
+});
+
+// MAC-UX-UPLOAD: per-slot file picker refs, reset & error state
+test("CompanionSettingsPanel uses per-slot useRef record with e.stopPropagation and inline error", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+
+  // Verify per-slot ref record pattern (not single shared ref)
+  assert.ok(source.includes("useRef<Record<string, HTMLInputElement | null>>({})"), "Must use Record-based ref for per-slot inputs");
+  assert.ok(!source.includes("fileInputRef.current?.click()") || source.includes("fileInputRefs.current[state]?.click()"), "Upload button must click the per-slot input via state key");
+
+  // Verify e.stopPropagation on upload button click
+  const stopPropIdx = source.indexOf("e.stopPropagation()");
+  assert.ok(stopPropIdx !== -1, "Upload button onClick must call e.stopPropagation()");
+
+  // Verify immediate reset before async work (value cleared at top of handler)
+  const handleFileSelectStart = source.indexOf("const handleFileSelect = async");
+  const resetLine = source.indexOf('event.currentTarget.value = ""');
+  assert.ok(handleFileSelectStart !== -1 && resetLine > handleFileSelectStart, "Input value must be reset immediately in handler");
+
+  // Verify inline error state (not alert) for size/format/read failures
+  assert.ok(source.includes("setUploadError({ state,"), "Errors must use setUploadError instead of alert()");
+  assert.ok(!source.includes('alert("Image must be under'), "Size guard must not use alert");
+
+  // Verify await/catch onAvatarChange so failures are visible
+  const tryIdx = source.indexOf("try {");
+  const catchIdx = source.indexOf("} catch (err) {");
+  assert.ok(tryIdx !== -1 && catchIdx > tryIdx, "onAvatarChange must be wrapped in try/catch for visible errors");
+
+  // Verify hidden input per slot with correct accept types
+  assert.ok(source.includes('accept="image/png,image/jpeg,image/gif,image/webp"'), "Hidden inputs must accept png/jpeg/gif/webp");
+});
+
+test("CompanionSettingsPanel renders inline error paragraph when uploadError is set", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="companion-upload-error"'), "Must render error with companion-upload-error class");
+  assert.ok(source.includes("role=\"alert\""), "Error paragraph must have role=alert for accessibility");
+});
+
+// MAC-UX-EMISSION-LOG: tabActivity.ts emission lifecycle tests
+test("tabActivity startTabEmission always returns running", async () => {
+  const { startTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(startTabEmission("idle"), "running");
+  assert.equal(startTabEmission("complete"), "running");
+  assert.equal(startTabEmission("running"), "running");
+});
+
+test("tabActivity completeTabEmission only transitions from running to complete", async () => {
+  const { completeTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(completeTabEmission("idle"), "idle");
+  assert.equal(completeTabEmission("running"), "complete");
+  assert.equal(completeTabEmission("complete"), "complete");
+});
+
+test("tabActivity clearTabEmission only clears complete state", async () => {
+  const { clearTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(clearTabEmission("idle"), "idle");
+  assert.equal(clearTabEmission("running"), "running");
+  assert.equal(clearTabEmission("complete"), "idle");
+});
+
+test("tabActivity isNonModifierKey returns false for modifier keys", async () => {
+  const { isNonModifierKey } = await import("../src/lib/tabActivity.ts");
+  assert.equal(isNonModifierKey("Shift"), false);
+  assert.equal(isNonModifierKey("Control"), false);
+  assert.equal(isNonModifierKey("Alt"), false);
+  assert.equal(isNonModifierKey("Meta"), false);
+  assert.equal(isNonModifierKey("a"), true);
+  assert.equal(isNonModifierKey("Enter"), true);
+});
+
+test("tabActivity computeTabEmission returns running for responding tab", async () => {
+  const { computeTabEmission } = await import("../src/lib/tabActivity.ts");
+  const states = {};
+  assert.equal(computeTabEmission(1, 2, states), "idle");
+  assert.equal(computeTabEmission(2, 2, states), "running");
+});
+
+test("tabActivity getTabEmissionCSS returns correct values", async () => {
+  const { getTabEmissionCSS } = await import("../src/lib/tabActivity.ts");
+  assert.equal(getTabEmissionCSS("idle"), 0);
+  assert.equal(getTabEmissionCSS("complete"), 1);
+  assert.equal(getTabEmissionCSS("running"), -1);
+});
+
+test("tabActivity getTabEmissionClassName returns correct suffixes", async () => {
+  const { getTabEmissionClassName } = await import("../src/lib/tabActivity.ts");
+  assert.equal(getTabEmissionClassName("idle"), "");
+  assert.equal(getTabEmissionClassName("complete"), "--emission-complete");
+  assert.equal(getTabEmissionClassName("running"), "--emission-pulse");
+});
+
+// MAC-UX-EMISSION-LOG: App.tsx emission wiring tests
+test("App.tsx wires tabEmissionStates to mark responding tab as running on generation start", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "running" }));'), "Must set emission state to running when generation starts");
+});
+
+test("App.tsx wires tabEmissionStates to mark responding tab as complete on generation finish", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "complete" }));'), "Must set emission state to complete when generation finishes");
+});
+
+test("App.tsx attaches pointerdown and keydown listeners to clear emission", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('document.addEventListener("pointerdown"'), "Must attach pointerdown listener");
+  assert.ok(source.includes('document.addEventListener("keydown"'), "Must attach keydown listener");
+});
+
+test("App.tsx applies emission class to tab wrapper element", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('emission-${tabEmissionStates[tab.id]}'), "Must apply emission class based on state");
+});
+
+test("App.css has emission-running pulse animation and emission-complete static styling", async () => {
+  const source = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(source.includes('.emission-running::after'), "Must have .emission-running::after rule");
+  assert.ok(source.includes('animation: tab-emission-pulse'), "Must use pulse animation for running state");
+  assert.ok(source.includes('.emission-complete::after'), "Must have .emission-complete::after rule");
+});
+
+test("App.css has reasoning-log-modal with flex layout and safe-area padding", async () => {
+  const source = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(source.includes('.reasoning-log-modal'), "Must have .reasoning-log-modal class");
+  assert.ok(source.includes('display: flex;'), "Reasoning log modal must use flex display");
+  assert.ok(source.includes('flex-direction: column;'), "Reasoning log modal must be column flex");
+  assert.ok(source.includes('padding-top: max(16px, env(safe-area-inset-top));'), "Header must have safe-area padding");
+});
+
+test("App.tsx adds reasoning-log-modal class to messageLogViewer", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="reasoning-log-modal"'), "Must add reasoning-log-modal class to modal");
+});
+
+// MAC-UX-CHIME: Completion sound toggle and custom chime upload tests
+test("CompanionSettingsPanel has completion sound toggle defaulting to true", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('completionSoundEnabled'), "Must have completionSoundEnabled prop");
+  assert.ok(source.includes('onCompletionSoundChange'), "Must have onCompletionSoundChange callback");
+  assert.ok(source.includes('type="checkbox"'), "Must have checkbox for toggle");
+});
+
+test("CompanionSettingsPanel has custom chime upload with size validation", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('customChimeDataUrl'), "Must have customChimeDataUrl prop");
+  assert.ok(source.includes('onCustomChimeChange'), "Must have onCustomChimeChange callback");
+  assert.ok(source.includes('1_572_864'), "Must enforce 1.5 MB size limit (1,572,864 bytes)");
+  assert.ok(source.includes('audio/wav,audio/mpeg,audio/ogg,audio/mp4'), "Must accept audio formats");
+});
+
+test("CompanionSettingsPanel has duration validation for 5 seconds max", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('validateAudioDuration'), "Must have duration validation function");
+  assert.ok(source.includes('<= 5.0'), "Must validate duration <= 5.0 seconds");
+});
+
+test("CompanionSettingsPanel has reset to default beep button", async () => {
+  const source = await readFile(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('Reset to default beep'), "Must have reset button text");
+  assert.ok(source.includes('handleResetChime'), "Must have reset handler");
+});
+
+test("App.tsx persists custom chime to localStorage", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('iris-companion-custom-chime'), "Must use localStorage key for custom chime");
+  assert.ok(source.includes('handleCustomChimeChange'), "Must have custom chime change handler");
+});
+
+test("App.tsx has fallback to built-in beep when custom chime fails", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('playBuiltInChime'), "Must have built-in chime fallback function");
+  assert.ok(source.includes('.play().catch'), "Must catch playback errors and fallback");
+});
+
+// MAC-UX-CHIPS-DOTS: ThinkingDots gating + empty-tab starter chip tests
+test("MAC-UX-CHIPS-DOTS: App.tsx latches hasAssistantTextStartedByTabRef for ThinkingDots gating", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef'), "Must declare hasAssistantTextStartedByTabRef latch");
+  assert.ok(source.includes('isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab]'), "ThinkingDots gate must use the latch, not isStreamingTextByTab");
+});
+
+test("MAC-UX-CHIPS-DOTS: ThinkingDots stays visible until real assistant text latches (not status ticks)", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // The latch must be set when a real Delta arrives (Rust engine) ...
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[currentTabId] = true'), "Delta handler must latch assistant text start");
+  // ... and when the first Ollama token arrives (legacy path).
+  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[requestTabId] = true'), "onFirstToken must latch assistant text start");
+  // Status/ToolResult ticks clear isStreamingTextByTab but must NOT touch the latch.
+  const statusTickBlock = source.slice(source.indexOf('case "Status":'), source.indexOf('case "AgentProgress":'));
+  assert.ok(!statusTickBlock.includes('hasAssistantTextStartedByTabRef'), "Status tick must not flip the assistant-text latch");
+});
+
+test("MAC-UX-CHIPS-DOTS: empty chat tab renders starter chips when composer is empty", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('visible={currentTab?.type === "chat" && !isGenerating && (suggestedPromptsVisible || (!input.trim() && pendingImages.length === 0))}'), "SuggestedPromptsBar must show starter chips on empty composer in chat tabs");
+});
+
+test("MAC-UX-CHIPS-DOTS: suggested prompts are only preempted on user submit or explicit dismiss/select", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  // Both send paths (Rust engine + legacy) must clear visibility and reset the latch.
+  const clearCount = (source.match(/setSuggestedPromptsVisible\(false\);\n/g) || []).length;
+  assert.ok(clearCount >= 2, "sendMessage paths must clear suggestedPromptsVisible on user submit");
+  // Dismiss/select handlers still hide chips explicitly.
+  assert.ok(source.includes('function handleSuggestedPromptSelect'), "Select handler must exist");
+  assert.ok(source.includes('function handleSuggestedPromptDismiss'), "Dismiss handler must exist");
 });

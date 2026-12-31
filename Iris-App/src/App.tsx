@@ -69,6 +69,7 @@ import { SuggestedPromptsBar, type SuggestedPromptItem } from "./components/Sugg
 import { summarizeExchange } from "./lib/summarize";
 import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
 import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
+import { startTabEmission, completeTabEmission, clearTabEmission, computeTabEmission, isNonModifierKey, type TabEmissionState } from "./lib/tabActivity";
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
@@ -3408,6 +3409,7 @@ function App() {
   const [companionName, setCompanionName] = useState("Iris");
   const [companionPersonaPrompt, setCompanionPersonaPrompt] = useState("");
   const [companionCompletionSound, setCompanionCompletionSound] = useState(true);
+  const [companionCustomChime, setCompanionCustomChime] = useState<string | null>(null);
   const [companionAvatars, setCompanionAvatars] = useState<CompanionAvatarMap>({});
   const [companionSavedHint, setCompanionSavedHint] = useState<string | undefined>(undefined);
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
@@ -3459,6 +3461,10 @@ function App() {
   const rustDeltaQueueByTabRef = useRef<Record<number, string>>({});
   // MAC-6: track whether a tab is actively streaming text deltas (for ThinkingDots rule)
   const isStreamingTextByTabRef = useRef<Record<number, boolean>>({});
+  // MAC-UX-CHIPS-DOTS: latch that stays true once real non-empty assistant text has
+  // started streaming for a tab. Status/reasoning ticks must never flip ThinkingDots
+  // back on; only a fresh user turn (sendMessage / sendRustTurn) resets this latch.
+  const hasAssistantTextStartedByTabRef = useRef<Record<number, boolean>>({});
   const lastStreamDeltaAtByTabRef = useRef<Record<number, number>>({});
   const [isStreamingTextByTab, setIsStreamingTextByTab] = useState<Record<number, boolean>>({});
   // MAC-6: Duplicate Tab carry-over prefs (persisted in localStorage)
@@ -5854,6 +5860,9 @@ function App() {
           rustHadDeltaByTabRef.current[currentTabId] = true;
           // MAC-6: mark this tab as actively streaming text deltas
           isStreamingTextByTabRef.current[currentTabId] = true;
+          // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
+          // even if a later Status/ToolResult tick clears the streaming flag.
+          hasAssistantTextStartedByTabRef.current[currentTabId] = true;
           lastStreamDeltaAtByTabRef.current[currentTabId] = Date.now();
           setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: true }));
           queueRustDelta(currentTabId, String(incoming.payload || ""));
@@ -6298,6 +6307,10 @@ function App() {
   const [thinkingStep, setThinkingStep] = useState<string>("");
   const [thinkingSeconds, setThinkingSeconds] = useState<number>(0);
 
+  // MAC-UX-EMISSION-LOG: Per-tab emission state for underline animation lifecycle.
+  // Tracks "idle" | "running" | "complete" per tab; complete clears on user interaction.
+  const [tabEmissionStates, setTabEmissionStates] = useState<Record<number, TabEmissionState>>({});
+
   const { stream } = useOllamaStream();
   function appendWorkLog(tabId: number, text: string) {
     const normalized = String(text || "").trim();
@@ -6430,6 +6443,39 @@ function App() {
       };
     });
   }
+
+  // MAC-UX-EMISSION-LOG: Clear emission on user interaction (pointerdown or non-modifier keydown)
+  useEffect(() => {
+    const handleClear = () => {
+      setTabEmissionStates(prev => {
+        const next: Record<number, TabEmissionState> = {};
+        let changed = false;
+        for (const [tabIdStr, state] of Object.entries(prev)) {
+          if (state === "complete") {
+            next[Number(tabIdStr)] = clearTabEmission(state);
+            changed = true;
+          } else {
+            next[Number(tabIdStr)] = state;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isNonModifierKey(e.key)) {
+        handleClear();
+      }
+    };
+
+    document.addEventListener("pointerdown", handleClear);
+    document.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.removeEventListener("pointerdown", handleClear);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   async function executeRoutinePlan(planRaw: any, userText: string, tabId: number): Promise<{ images: string[]; windowHint: string }> {
     if (!desktopToolsEnabled) {
@@ -6608,6 +6654,7 @@ function App() {
     setDismissedResumeTabs((prev) => prev.filter((id) => id !== requestTabId));
     setIsGenerating(true);
     setRespondingTab(requestTabId);
+    setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "running" }));
     setRustEngineStatus("Preparing local agent...");
     setAgentStatusByTab((previous) => ({ ...previous, [requestTabId]: "Preparing local agent" }));
     setAgentStartedAtByTab((previous) => ({ ...previous, [requestTabId]: Date.now() }));
@@ -6662,6 +6709,7 @@ function App() {
       activeRustRequestRef.current = null;
       setIsGenerating(false);
       setRespondingTab(null);
+      setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "complete" }));
       setInlinePermissionQueue((pending) => {
         pending.forEach((permission) => {
           inlinePermissionResolverRef.current[permission.id]?.(false);
@@ -6764,6 +6812,10 @@ function App() {
       promptHistoryDraftRef.current = "";
 
       setInput("");
+      // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
+      // resets the assistant-text latch so ThinkingDots shows again for this turn.
+      hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+      setSuggestedPromptsVisible(false);
       queueMicrotask(() => { if (inputRef.current) inputRef.current.style.height = "auto"; });
       setPendingImages([]);
       // Downscale any oversized attachments before they hit the vision pipeline.
@@ -6810,6 +6862,10 @@ function App() {
 
     // Clear input and show user bubble immediately when send is pressed.
     setInput("");
+    // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
+    // resets the assistant-text latch so ThinkingDots shows again for this turn.
+    hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+    setSuggestedPromptsVisible(false);
     queueMicrotask(() => { if (inputRef.current) { inputRef.current.style.height = "auto"; }});
     const userDisplayText = text || `Attached ${pendingImages.length} image${pendingImages.length === 1 ? "" : "s"}.`;
     const userImageDataUrls = pendingImages.map((img) => img.dataUrl);
@@ -8942,6 +8998,9 @@ function App() {
           onFirstToken: (first) => {
             tokenCount += 1;
             streamedText += first;
+            // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
+            // even if a later status/reasoning tick would otherwise re-show it.
+            hasAssistantTextStartedByTabRef.current[requestTabId] = true;
             updateTabMessages(requestTabId, msgs => insertLLMBubble(msgs, first));
             if (hasImages && tokenCount === 1) {
               setThinkingProgress(requestTabId, `✍️ Writing response...`);
@@ -9814,6 +9873,32 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }
 
+  // MAC-UX-CHIME: Handle custom chime change - persist to localStorage
+  function handleCustomChimeChange(dataUrl: string | null) {
+    setCompanionCustomChime(dataUrl);
+    try {
+      if (dataUrl) {
+        localStorage.setItem("iris-companion-custom-chime", dataUrl);
+      } else {
+        localStorage.removeItem("iris-companion-custom-chime");
+      }
+    } catch {
+      // Silently ignore storage failures
+    }
+  }
+
+  // MAC-UX-CHIME: Load custom chime from localStorage on mount
+  useEffect(() => {
+    try {
+      const storedChime = localStorage.getItem("iris-companion-custom-chime");
+      if (storedChime) {
+        setCompanionCustomChime(storedChime);
+      }
+    } catch {
+      // Silently ignore storage errors
+    }
+  }, []);
+
   // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
   async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
     try {
@@ -10488,6 +10573,26 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   /** Subtle Web Audio chime when a generation finishes (no external audio file). */
   function playCompletionChime() {
     if (!completionSoundRef.current) return;
+    
+    // Try custom chime first if available
+    if (companionCustomChime) {
+      try {
+        const audio = new Audio(companionCustomChime);
+        audio.play().catch(() => {
+          // Fallback to built-in beep on playback failure
+          playBuiltInChime();
+        });
+        return;
+      } catch {
+        // Fall through to built-in chime
+      }
+    }
+    
+    playBuiltInChime();
+  }
+
+  /** Built-in Web Audio chime fallback. */
+  function playBuiltInChime() {
     try {
       const Ctor = window.AudioContext || (window as any).webkitAudioContext;
       if (!Ctor) return;
@@ -12357,7 +12462,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <div
             ref={dragProvided.innerRef}
             {...dragProvided.draggableProps}
-            className={`tab-wrapper${tab.id === activeTab ? " active" : ""}${dragState.isDragging ? " dragging" : ""}`}
+            className={`tab-wrapper${tab.id === activeTab ? " active" : ""}${dragState.isDragging ? " dragging" : ""}${(tabEmissionStates[tab.id] || "idle") !== "idle" ? ` emission-${tabEmissionStates[tab.id]}` : ""}`}
           >
             <button
               {...dragProvided.dragHandleProps}
@@ -12831,6 +12936,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           onClick={() => setMessageLogViewer(null)}
         >
           <div
+            className="reasoning-log-modal"
             style={{
               width: "min(900px, 92vw)",
               maxHeight: "80vh",
@@ -13098,7 +13204,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               );
             })}
-            {isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab] && (
+            {isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab] && (
               <div className="bubble llm thinking-dots-bubble">
                 <ThinkingDots />
               </div>
@@ -13562,6 +13668,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             onAvatarChange={(state, dataUrl) => handleCompanionAvatarChange(state, dataUrl)}
             completionSoundEnabled={companionCompletionSound}
             onCompletionSoundChange={setCompanionCompletionSound}
+            customChimeDataUrl={companionCustomChime}
+            onCustomChimeChange={handleCustomChimeChange}
             savedHint={companionSavedHint}
           />
         </div>
@@ -16888,7 +16996,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         )}
         {/* PC-5: Smart prompt suggestions bar above the chat input. */}
         <SuggestedPromptsBar
-          visible={suggestedPromptsVisible && currentTab?.type === "chat" && !isGenerating}
+          visible={currentTab?.type === "chat" && !isGenerating && (suggestedPromptsVisible || (!input.trim() && pendingImages.length === 0))}
           loading={suggestedPromptsLoading}
           items={suggestedPrompts}
           onSelect={handleSuggestedPromptSelect}
