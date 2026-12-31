@@ -1330,3 +1330,98 @@ test("CompanionSettingsPanel renders inline error paragraph when uploadError is 
   assert.ok(source.includes('className="companion-upload-error"'), "Must render error with companion-upload-error class");
   assert.ok(source.includes("role=\"alert\""), "Error paragraph must have role=alert for accessibility");
 });
+
+// MAC-UX-EMISSION-LOG: tabActivity.ts emission lifecycle tests
+test("tabActivity startTabEmission always returns running", async () => {
+  const { startTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(startTabEmission("idle"), "running");
+  assert.equal(startTabEmission("complete"), "running");
+  assert.equal(startTabEmission("running"), "running");
+});
+
+test("tabActivity completeTabEmission only transitions from running to complete", async () => {
+  const { completeTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(completeTabEmission("idle"), "idle");
+  assert.equal(completeTabEmission("running"), "complete");
+  assert.equal(completeTabEmission("complete"), "complete");
+});
+
+test("tabActivity clearTabEmission only clears complete state", async () => {
+  const { clearTabEmission } = await import("../src/lib/tabActivity.ts");
+  assert.equal(clearTabEmission("idle"), "idle");
+  assert.equal(clearTabEmission("running"), "running");
+  assert.equal(clearTabEmission("complete"), "idle");
+});
+
+test("tabActivity isNonModifierKey returns false for modifier keys", async () => {
+  const { isNonModifierKey } = await import("../src/lib/tabActivity.ts");
+  assert.equal(isNonModifierKey("Shift"), false);
+  assert.equal(isNonModifierKey("Control"), false);
+  assert.equal(isNonModifierKey("Alt"), false);
+  assert.equal(isNonModifierKey("Meta"), false);
+  assert.equal(isNonModifierKey("a"), true);
+  assert.equal(isNonModifierKey("Enter"), true);
+});
+
+test("tabActivity computeTabEmission returns running for responding tab", async () => {
+  const { computeTabEmission } = await import("../src/lib/tabActivity.ts");
+  const states = {};
+  assert.equal(computeTabEmission(1, 2, states), "idle");
+  assert.equal(computeTabEmission(2, 2, states), "running");
+});
+
+test("tabActivity getTabEmissionCSS returns correct values", async () => {
+  const { getTabEmissionCSS } = await import("../src/lib/tabActivity.ts");
+  assert.equal(getTabEmissionCSS("idle"), 0);
+  assert.equal(getTabEmissionCSS("complete"), 1);
+  assert.equal(getTabEmissionCSS("running"), -1);
+});
+
+test("tabActivity getTabEmissionClassName returns correct suffixes", async () => {
+  const { getTabEmissionClassName } = await import("../src/lib/tabActivity.ts");
+  assert.equal(getTabEmissionClassName("idle"), "");
+  assert.equal(getTabEmissionClassName("complete"), "--emission-complete");
+  assert.equal(getTabEmissionClassName("running"), "--emission-pulse");
+});
+
+// MAC-UX-EMISSION-LOG: App.tsx emission wiring tests
+test("App.tsx wires tabEmissionStates to mark responding tab as running on generation start", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "running" }));'), "Must set emission state to running when generation starts");
+});
+
+test("App.tsx wires tabEmissionStates to mark responding tab as complete on generation finish", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "complete" }));'), "Must set emission state to complete when generation finishes");
+});
+
+test("App.tsx attaches pointerdown and keydown listeners to clear emission", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('document.addEventListener("pointerdown"'), "Must attach pointerdown listener");
+  assert.ok(source.includes('document.addEventListener("keydown"'), "Must attach keydown listener");
+});
+
+test("App.tsx applies emission class to tab wrapper element", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('emission-${tabEmissionStates[tab.id]}'), "Must apply emission class based on state");
+});
+
+test("App.css has emission-running pulse animation and emission-complete static styling", async () => {
+  const source = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(source.includes('.emission-running::after'), "Must have .emission-running::after rule");
+  assert.ok(source.includes('animation: tab-emission-pulse'), "Must use pulse animation for running state");
+  assert.ok(source.includes('.emission-complete::after'), "Must have .emission-complete::after rule");
+});
+
+test("App.css has reasoning-log-modal with flex layout and safe-area padding", async () => {
+  const source = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(source.includes('.reasoning-log-modal'), "Must have .reasoning-log-modal class");
+  assert.ok(source.includes('display: flex;'), "Reasoning log modal must use flex display");
+  assert.ok(source.includes('flex-direction: column;'), "Reasoning log modal must be column flex");
+  assert.ok(source.includes('padding-top: max(16px, env(safe-area-inset-top));'), "Header must have safe-area padding");
+});
+
+test("App.tsx adds reasoning-log-modal class to messageLogViewer", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="reasoning-log-modal"'), "Must add reasoning-log-modal class to modal");
+});
