@@ -3015,6 +3015,42 @@ struct ProbeSuccess {
 /// Spawn a process, send an MCP `initialize` with the given protocol, wait up to `timeout` for a
 /// JSON-RPC response.  If successful the LIVE process is returned (do not kill it).  If the probe
 /// times-out or receives an error the process is killed and an Err is returned.
+/// W1-WIRE-1: Resolve the user's login-shell PATH once and cache it, then merge
+/// with the current process PATH so MCP stdio bridge spawns (`uv`, `npx`, etc.)
+/// find tools installed via homebrew / cargo / nvm in packaged macOS `.app` builds.
+/// On Windows the inherited PATH already includes everything; no augmentation needed.
+fn mcp_augmented_path() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    { None } // Windows GUI apps inherit full user+system PATH — keep as-is.
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            let shell = std::env::var("SHELL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") { "/bin/zsh".to_string() } else { "/bin/sh".to_string() }
+                });
+            let login_path = Command::new(&shell)
+                .args(["-l", "-c", "printf %s \"$PATH\""])
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !login_path.status.success() { return None; }
+            let login_str = String::from_utf8_lossy(&login_path.stdout).trim().to_string();
+            if login_str.is_empty() { return None; }
+
+            let existing = std::env::var("PATH").ok()?;
+            let extra_dirs: Vec<PathBuf> = std::env::split_paths(&login_str).collect();
+            Some(crate::local_command::build_augmented_path(&existing, &extra_dirs))
+        })
+        .clone()
+    }
+}
+
 fn try_probe_protocol(
   mcp_id: &str,
   command: &str,
@@ -3024,7 +3060,13 @@ fn try_probe_protocol(
 ) -> Result<ProbeSuccess, String> {
   let resolved = resolve_executable(command).ok_or_else(|| format!("Command '{}' not found", command))?;
 
-  let mut child = background_command(&resolved)
+  let mut cmd = background_command(&resolved);
+  // W1-WIRE-1: Inherit user login-shell PATH so bare `uv`/`npx`/`python3` resolve
+  // in packaged macOS .app builds where the GUI process has a minimal PATH.
+  if let Some(augmented) = mcp_augmented_path() {
+      cmd.env("PATH", augmented);
+  }
+  let mut child = cmd
     .args(args)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -11861,7 +11903,13 @@ pub fn launch_mcp_server(mcp_id: Option<String>, command: String, args: Vec<Stri
     return Err("Refusing to launch the Godot editor binary directly. Use the MCP bridge script (gdai_mcp_server.py) instead.".to_string());
   }
   let resolved = resolve_executable(&command).ok_or_else(|| "Missing command".to_string())?;
-  let child = background_command(&resolved)
+  let mut cmd = background_command(&resolved);
+  // W1-WIRE-1: Inherit user login-shell PATH so bare `uv`/`npx`/`python3` resolve
+  // in packaged macOS .app builds where the GUI process has a minimal PATH.
+  if let Some(augmented) = mcp_augmented_path() {
+      cmd.env("PATH", augmented);
+  }
+  let child = cmd
     .args(&args)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
