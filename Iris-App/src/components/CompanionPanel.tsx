@@ -14,7 +14,10 @@ export type CompanionState =
   | "running_tool"
   | "paused"
   | "error"
-  | "recovering";
+  | "recovering"
+  | "writing"
+  | "searching"
+  | "verifying";
 
 export type CompanionWorkLogEntry = {
   ts: number;
@@ -35,6 +38,26 @@ const COMPANION_STATE_LABELS: Record<CompanionState, string> = {
   paused: "Paused",
   error: "Error",
   recovering: "Adjusting...",
+  writing: "Writing",
+  searching: "Searching",
+  verifying: "Verifying",
+};
+
+// PC-V1-COMPANION-PANEL: deterministic phrase pools per active state. The
+// header label picks one phrase by seed so it varies per work-log step without
+// jittering between renders of the same step.
+const COMPANION_STATE_PHRASES: Record<CompanionState, string[]> = {
+  idle: ["Idle"],
+  thinking: ["Thinking…", "Working it through…", "Connecting the dots…"],
+  reading: ["Reading…", "Looking at files…", "Taking it in…"],
+  editing: ["Editing…", "Making changes…", "Tweaking things…"],
+  running_tool: ["Running a tool…", "Doing the legwork…", "Hands busy…"],
+  paused: ["Paused"],
+  error: ["Hit a snag"],
+  recovering: ["Adjusting…", "Reworking the approach…"],
+  writing: ["Writing…", "Drafting a reply…", "Putting it together…"],
+  searching: ["Searching…", "Scanning files…", "Looking around…"],
+  verifying: ["Verifying…", "Checking work…", "Running checks…"],
 };
 
 const ERROR_PATTERN = /\b(error|failed|failure|exception|crash(ed)?|panic)\b/i;
@@ -43,6 +66,8 @@ const READ_PATTERN = /\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)
 const EDIT_PATTERN = /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating|insert|inserting|replace|replacing|mkdir|move file|delete file)\b/i;
 const TOOL_PATTERN = /\b(tool|mcp|exec(ute|uting)?|command|shell|terminal|run(ning)? (a )?tool|invoke|subprocess)\b/i;
 const RECOVERING_PATTERN = /recovering:|adjusting approach|pivoting strategy|retrying|loop guard auto-recovery/i;
+const VERIFY_PATTERN = /\b(verify|verifying|reviewer|check(ing)? (build|tests|work)|verify_gate|cargo test|tsc|npm run check)\b/i;
+const SEARCH_PATTERN = /\b(search|searching|scan|scanning|lookup|web search|grep)\b/i;
 
 export function classifyCompanionEntry(text: string): CompanionEntryStatus {
   const normalized = String(text || "");
@@ -56,6 +81,7 @@ export function deriveCompanionState(args: {
   latestEntry?: CompanionWorkLogEntry | null;
   isRunning?: boolean;
   isPaused?: boolean;
+  isWriting?: boolean;
   lastStatus?: CompanionEntryStatus | null;
 }): CompanionState {
   if (args.isPaused) return "paused";
@@ -74,6 +100,12 @@ export function deriveCompanionState(args: {
   const status = args.lastStatus || (args.latestEntry ? classifyCompanionEntry(args.latestEntry.text) : "ok");
   if (status === "error") return "error";
   
+  // PC-V1-COMPANION-PANEL: explicit writing flag wins while running.
+  if (args.isWriting) return "writing";
+  // Match verify/search before the generic tool/edit/read patterns so e.g.
+  // "searching files" and "cargo test" land on the dedicated states.
+  if (VERIFY_PATTERN.test(text)) return "verifying";
+  if (SEARCH_PATTERN.test(text)) return "searching";
   // Map to activity states based on text patterns
   if (TOOL_PATTERN.test(text)) return "running_tool";
   if (EDIT_PATTERN.test(text)) return "editing";
@@ -81,8 +113,32 @@ export function deriveCompanionState(args: {
   return "thinking";
 }
 
-export function companionStateLabel(state: CompanionState): string {
-  return COMPANION_STATE_LABELS[state] || "Idle";
+/**
+ * Backwards-compatible avatar map for the 8 legacy upload slots: PC-V1 adds
+ * writing/searching/verifying states that reuse existing slots when no
+ * dedicated image has been uploaded. Exported pure helper so callers (e.g.
+ * App.tsx) can apply it before passing `avatars` into CompanionPanel, whose
+ * render expression stays the original `avatars[state] || avatars.idle`.
+ */
+export function withCompanionAvatarFallbacks(
+  avatars: Partial<Record<CompanionState, string>> | undefined,
+): Partial<Record<CompanionState, string>> | undefined {
+  if (!avatars) return avatars;
+  return {
+    ...avatars,
+    writing: avatars.writing ?? avatars.idle ?? avatars.thinking,
+    searching: avatars.searching ?? avatars.reading ?? avatars.thinking,
+    verifying: avatars.verifying ?? avatars.running_tool ?? avatars.thinking,
+  };
+}
+
+/** Pure, deterministic label picker: seed omitted => index 0 (stable for old callers). */
+export function companionStateLabel(state: CompanionState, seed?: number): string {
+  const pool = COMPANION_STATE_PHRASES[state];
+  if (!pool || pool.length === 0) return COMPANION_STATE_LABELS[state] || "Idle";
+  if (seed === undefined || !Number.isFinite(seed)) return pool[0];
+  const idx = ((Math.floor(seed) % pool.length) + pool.length) % pool.length;
+  return pool[idx];
 }
 
 function formatClock(ts: number): string {
@@ -123,8 +179,13 @@ type CompanionPanelProps = {
   companionName?: string;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars, companionName }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars: rawAvatars, companionName }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  // PC-V1-COMPANION-PANEL: writing/searching/verifying reuse the legacy slots.
+  // Build a local map with the fallback chain (idle/thinking/reading/running_tool)
+  // applied; the render expression below keeps the original
+  // `avatars[state] || avatars.idle` shape via this local alias.
+  const avatars = withCompanionAvatarFallbacks(rawAvatars);
 
   // Auto-scroll to the newest step whenever the log grows.
   useEffect(() => {
@@ -136,7 +197,9 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
     <aside className="companion-panel" aria-label={`${assistantName} activity panel`}>
       <div className="companion-header">
         <div className={`companion-avatar companion-avatar-${state}`} data-state={state} title={companionStateLabel(state)}>
-          {/* C-1: Render disk-backed avatar image when available, fall back to CSS orb */}
+          {/* C-1: Render disk-backed avatar image when available, fall back to CSS orb.
+              PC-V1-COMPANION-PANEL: resolvedAvatars maps writing/searching/verifying
+              onto legacy slots, so the expression below is unchanged. */}
           {(avatars?.[state] || avatars?.idle) ? (
             <img src={avatars[state] || avatars.idle} alt={`${companionName || assistantName} ${state}`} className="companion-avatar-img" />
           ) : (
@@ -150,7 +213,7 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
         </div>
         <div className="companion-header-text">
           <strong>{assistantName}</strong>
-          <span className="companion-state-label">{companionStateLabel(state)}{isRunning ? "…" : ""}</span>
+          <span className="companion-state-label">{companionStateLabel(state, entries.length)}</span>
         </div>
         {(isRunning || (elapsedSec ?? 0) > 0) && formatElapsedSeconds(elapsedSec) && (
           <span className="companion-elapsed" title="Elapsed time on this request">{formatElapsedSeconds(elapsedSec)}</span>
