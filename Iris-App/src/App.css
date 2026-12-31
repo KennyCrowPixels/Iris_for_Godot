@@ -3037,6 +3037,22 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   background: rgba(var(--app-accent-rgb), 0.08);
 }
 
+/* MAC-W1A: Non-clickable "Suggestions" label pill */
+.suggested-prompts-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--app-border);
+}
+
 .suggested-prompt-placeholder {
   display: inline-flex;
   align-items: center;

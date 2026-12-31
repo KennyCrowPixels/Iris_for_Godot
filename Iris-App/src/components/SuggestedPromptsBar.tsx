@@ -20,6 +20,7 @@ export function SuggestedPromptsBar({ visible, loading, items, onSelect, onDismi
 
   return (
     <div className="suggested-prompts-bar" role="region" aria-label="Suggested prompts">
+      <span className="suggested-prompts-label">Suggestions</span>
       {cleanItems.map(item => (
         <button key={item.id} onClick={() => onSelect(item.prompt)}>{item.label}</button>
       ))}

@@ -1109,6 +1109,17 @@ test("SuggestedPromptsBar.tsx exports required types and functions", async () =>
   assert.ok(source.includes("export function sanitizeSuggestedPrompts"), "must export sanitize helper");
 });
 
+test("MAC-W1A: SuggestedPromptsBar renders a Suggestions label pill", async () => {
+  const source = await readFile(new URL("../src/components/SuggestedPromptsBar.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes('className="suggested-prompts-label"'), "must render the suggested-prompts-label span");
+  assert.ok(source.includes(">Suggestions<"), "label pill must display 'Suggestions' text");
+});
+
+test("MAC-W1A: App.css defines .suggested-prompts-label styles", async () => {
+  const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".suggested-prompts-label"), "CSS must define the label pill class");
+});
+
 test("App.css defines .suggested-prompts-bar styles", async () => {
   const css = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
   assert.ok(css.includes(".suggested-prompts-bar"), "CSS must define bar container class");
