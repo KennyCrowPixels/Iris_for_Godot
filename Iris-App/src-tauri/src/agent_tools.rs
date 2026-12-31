@@ -164,14 +164,15 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
             "repo_id":{"type":"string"},
             "worktree_path":{"type":"string"}
         }), &[]));
-        tools.push(schema("write_file", "Create or overwrite a file in the project folder (with approval). Requires path and content.", serde_json::json!({
+        tools.push(schema("write_file", "Create or overwrite a file in the project folder (with approval). Requires path and content. To add content at the end of an existing file, set append=true instead of splicing via shell or .tmp files. For targeted changes to existing content, prefer edit_file.", serde_json::json!({
             "path":{"type":"string","description":"Relative file path to write (required)."},
             "content":{"type":"string","description":"Full file content (required)."},
             "overwrite":{"type":"boolean","description":"Set true to replace an existing file."},
+            "append":{"type":"boolean","description":"If true, append content to the end of the file instead of overwriting."},
             "repo_id":{"type":"string"},
             "worktree_path":{"type":"string"}
         }), &["path","content"]));
-        tools.push(schema("edit_file", "Edit an existing file in the project folder (with approval) using old_text+new_text exact replace, or content containing SEARCH/REPLACE diff blocks.", serde_json::json!({
+        tools.push(schema("edit_file", "Edit an existing file in the project folder (with approval) using old_text+new_text exact replace, or content containing SEARCH/REPLACE diff blocks. Preferred over shell splicing or .tmp files for targeted edits; use write_file(append=true) to add content at the end of a file.", serde_json::json!({
             "path":{"type":"string","description":"Relative file path to edit (required)."},
             "old_text":{"type":"string","description":"Exact text to replace (single replacement)."},
             "new_text":{"type":"string","description":"Replacement text."},
@@ -204,7 +205,9 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     // Step 1.3: run_command is advertised when repos_enabled AND the active project has a
     // manipulation_root_path or a linked enabled repository (gated further in available_tools).
     if flags.repos_enabled {
-        tools.push(schema("run_command", "Run a shell command inside the active project folder (or worktree sandbox). Scoped: cwd must be inside the project root. Safe read/verify prefixes (cargo check/test, git status/diff/log, ls, pwd, which, npm run check, node --test) auto-run; destructive commands are always rejected. On Windows the shell is PowerShell 5.1: chain commands with ';' (never '&&' or bare '&') and use cmdlets (Select-String, Get-Content) instead of grep/sed.", serde_json::json!({
+        // PC-W1E: OS-aware shell hint instead of a hardcoded Windows-only instruction.
+        let shell_hint = crate::local_command::active_shell_hint();
+        tools.push(schema("run_command", &format!("Run a shell command inside the active project folder (or worktree sandbox). Scoped: cwd must be inside the project root. Safe read/verify prefixes (cargo check/test, git status/diff/log, ls, pwd, which, npm run check, node --test) auto-run; destructive commands are always rejected. {shell_hint}"), serde_json::json!({
             "command":{"type":"string"},
             "cwd":{"type":"string"},
             "timeout_secs":{"type":"integer","minimum":1,"maximum":300}
@@ -811,7 +814,7 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
     // to be the only guarded action, so a malformed `write`/`replace`/`apply_diff`/
     // `delete`/`move` call silently fell through to `relative = "."` and mutated the
     // project root instead of failing loudly.
-    if matches!(action, "read" | "write" | "replace" | "apply_diff" | "delete" | "move") && explicit_path.is_none() {
+    if matches!(action, "read" | "write" | "append" | "replace" | "apply_diff" | "delete" | "move") && explicit_path.is_none() {
         let keys: Vec<String> = args.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         return Err(format!(
             "action=\"{action}\" requires a non-empty 'path' file path (accepted aliases: path, file_path, filepath, file); received keys: [{}]. Refusing to default to the project root.",
@@ -901,6 +904,22 @@ fn local_files(root: &str, args: &Value) -> Result<Value, String> {
             if path.exists() && !args.get("overwrite").and_then(Value::as_bool).unwrap_or(false) { return Err("File exists. Read it and prefer exact replacement, or explicitly set overwrite.".into()); }
             atomic_write_text(&path, string_arg(args,"content")?)?;
             Ok(serde_json::json!({"saved":relative,"requiresReadback":true}))
+        }
+        "append" => {
+            // PC-W1E: append content to the end of an existing file, creating the file
+            // (and parent dirs) when missing. A leading newline is inserted only when the
+            // existing file is non-empty and does not already end with '\n'.
+            let content = string_arg(args, "content")?;
+            if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|err| err.to_string())?; }
+            let existing = if path.exists() {
+                fs::read_to_string(&path).map_err(|err| format!("append '{relative}': {err}"))?
+            } else {
+                String::new()
+            };
+            let separator = if !existing.is_empty() && !existing.ends_with('\n') { "\n" } else { "" };
+            let updated = format!("{existing}{separator}{content}");
+            atomic_write_text(&path, &updated)?;
+            Ok(serde_json::json!({"saved": relative, "requiresReadback": true, "appended": true}))
         }
         "replace" => {
             let original = fs::read_to_string(&path).map_err(|err| format!("replace '{relative}': {err}"))?;
@@ -1280,7 +1299,11 @@ pub(super) async fn execute(
                     "read_file" => "read",
                     "search_files" => "search",
                     "list_files" => "list",
-                    "write_file" => "write",
+                    // PC-W1E: write_file(append=true) maps to the "append" action; it keeps
+                    // the same approval & policy_read_only checks as "write" below.
+                    "write_file" => {
+                        if arguments.get("append").and_then(Value::as_bool) == Some(true) { "append" } else { "write" }
+                    }
                     "edit_file" => {
                         let has_diff = arguments
                             .get("content")
@@ -1607,6 +1630,37 @@ pub fn validate_sandbox_worktree_path(worktrees_base: &std::path::Path, candidat
 mod tests {
     use super::*;
 
+    #[test]
+    fn pc_w1e_append_creates_new_file_and_appends_with_clean_newline() {
+        let root = std::env::temp_dir().join(format!("iris_append_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Missing file: append creates it without a leading newline.
+        let result = local_files(root.to_str().unwrap(), &json!({"action": "append", "path": "new.txt", "content": "hello"})).unwrap();
+        assert_eq!(result["saved"], "new.txt");
+        assert_eq!(result["appended"], true);
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "hello");
+        // Existing file without trailing newline: a single separator newline is inserted.
+        fs::write(root.join("notes.txt"), "first").unwrap();
+        let result = local_files(root.to_str().unwrap(), &json!({"action": "append", "path": "notes.txt", "content": "second"})).unwrap();
+        assert_eq!(result["appended"], true);
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "first\nsecond");
+        // Existing file already ending with newline: no extra blank line.
+        fs::write(root.join("notes.txt"), "first\n").unwrap();
+        local_files(root.to_str().unwrap(), &json!({"action": "append", "path": "notes.txt", "content": "second"})).unwrap();
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "first\nsecond");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pc_w1e_run_command_catalog_description_uses_active_shell_hint() {
+        let mut flags = SetupFlags::default();
+        flags.repos_enabled = true;
+        let tool = catalog(&flags).into_iter().find(|tool| tool["function"]["name"] == "run_command").expect("run_command registered when repos enabled");
+        let description = tool["function"]["description"].as_str().unwrap();
+        let hint = crate::local_command::active_shell_hint();
+        assert!(description.contains(hint), "run_command description must include active_shell_hint(): {description}");
+    }
     #[test]
     fn godot_editor_layout_reveals_the_open_scene() {
         let root = std::env::temp_dir().join(format!("iris_godot_layout_{}", std::process::id()));
