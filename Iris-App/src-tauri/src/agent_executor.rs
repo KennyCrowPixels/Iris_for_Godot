@@ -53,8 +53,28 @@ impl RunControl {
     }
 }
 
+fn remove_run_if_owned(
+    runs: &mut HashMap<u32, Arc<RunControl>>,
+    tab_id: u32,
+    own_control: &Arc<RunControl>,
+) -> bool {
+    if runs.get(&tab_id).is_some_and(|active| Arc::ptr_eq(active, own_control)) {
+        runs.remove(&tab_id);
+        true
+    } else {
+        false
+    }
+}
+
+fn should_emit_unexpected_stop(removed: bool, has_control: bool, finished_emitted: bool) -> bool {
+    has_control && removed && !finished_emitted
+}
+
 struct RunGuard {
     tab_id: u32,
+    /// PC-V1-DROP-GUARD: exact RunControl instance registered in RUNS by this call.
+    /// None if this call exited before registering (e.g. tab already had an active run).
+    control: Option<Arc<RunControl>>,
     /// Sprint 4C-3: panic-safe completion guard. When true, the run emitted a terminal
     /// event (or completed normally) and Drop must NOT emit a synthetic failure.
     finished_emitted: bool,
@@ -64,12 +84,16 @@ struct RunGuard {
 }
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        let Some(own_control) = self.control.as_ref() else {
+            return;
+        };
         let removed = RUNS.get_or_init(Default::default).lock()
-            .map(|mut runs| runs.remove(&self.tab_id).is_some())
+            .map(|mut runs| remove_run_if_owned(&mut runs, self.tab_id, own_control))
             .unwrap_or(false);
-        // Sprint 4C-3: if the run never emitted a terminal event (panic, early return,
-        // or crash), emit Error + Done so the frontend can NEVER hang in "Working".
-        if removed && !self.finished_emitted {
+        // Sprint 4C-3 + PC-V1-DROP-GUARD: only emit Error + Done if THIS guard actually
+        // owned and removed the live RUNS entry without emitting a terminal event.
+        if should_emit_unexpected_stop(removed, true, self.finished_emitted) {
+            eprintln!("[agent_executor] RunGuard abnormal drop for tab_id={} (finished_emitted=false)", self.tab_id);
             if let Some((_app, window, event_name)) = &self.emit_target {
                 let _ = window.emit(event_name, IrisEvent::Error("Agent stopped unexpectedly.".into()));
                 let _ = window.emit(event_name, IrisEvent::Done);
@@ -2338,6 +2362,7 @@ pub(super) async fn run(
     // error in chat and clears "Working" instead of silently stalling the timer.
     let mut _guard = RunGuard {
         tab_id,
+        control: None,
         finished_emitted: false,
         emit_target: Some((app.clone(), window.clone(), event_name.to_string())),
     };
@@ -2375,6 +2400,7 @@ pub(super) async fn run(
             return Err("This tab already has an active task; stop it before submitting another.".into());
         }
         runs.insert(tab_id, Arc::clone(&control));
+        _guard.control = Some(Arc::clone(&control));
     }
     let snapshot = iris_read_snapshot_file(&tab_file(app, tab_id)?).ok();
     let previous = load_resumable_task(app, tab_id)?.filter(|task|snapshot.as_ref().is_some_and(|snapshot|snapshot.messages.iter().any(|message|message.role=="user" && message.text==task.goal)));
@@ -8134,5 +8160,31 @@ mod pc2b_tests {
         assert!(should_redirect_evidence_read(1).is_none());
         assert!(should_redirect_evidence_read(2).is_some());
         assert!(should_redirect_evidence_read(5).is_some());
+    }
+}
+
+#[cfg(test)]
+mod run_guard_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn stale_guard_does_not_remove_newer_run() {
+        let mut runs: HashMap<u32, Arc<RunControl>> = HashMap::new();
+        let old_ctrl = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: false });
+        let new_ctrl = Arc::new(RunControl { cancelled: AtomicBool::new(false), notify: Notify::new(), auto_approve: false });
+        runs.insert(42, Arc::clone(&new_ctrl));
+
+        assert!(!remove_run_if_owned(&mut runs, 42, &old_ctrl));
+        assert!(runs.get(&42).is_some_and(|active| Arc::ptr_eq(active, &new_ctrl)));
+        assert!(remove_run_if_owned(&mut runs, 42, &new_ctrl));
+        assert!(!runs.contains_key(&42));
+    }
+
+    #[test]
+    fn unexpected_stop_emit_gate() {
+        assert!(!should_emit_unexpected_stop(false, true, false));
+        assert!(!should_emit_unexpected_stop(true, false, false));
+        assert!(!should_emit_unexpected_stop(true, true, true));
+        assert!(should_emit_unexpected_stop(true, true, false));
     }
 }

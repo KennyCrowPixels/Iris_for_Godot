@@ -5877,6 +5877,11 @@ function App() {
           break;
         case "Reasoning":
           appendWorkLog(currentTabId, incoming.payload);
+          // PC-V1-DOTS-FIX: clear streaming state on reasoning boundary and cancel stale timer
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           break;
         case "Delta":
           rustHadDeltaByTabRef.current[currentTabId] = true;
@@ -5891,6 +5896,11 @@ function App() {
           stopRustDeltaDrain(currentTabId);
           rustDeltaQueueByTabRef.current[currentTabId] = "";
           rustHadDeltaByTabRef.current[currentTabId] = false;
+          // PC-V1-DOTS-FIX: clear streaming state on reset boundary and cancel stale timer
+          isStreamingTextByTabRef.current[currentTabId] = false;
+          lastStreamDeltaAtByTabRef.current[currentTabId] = 0;
+          clearStreamStaleTimer(currentTabId);
+          setIsStreamingTextByTab((prev) => ({ ...prev, [currentTabId]: false }));
           updateTabMessages(currentTabId, clearProvisionalReply);
           break;
         case "GodotError": {
@@ -6866,7 +6876,10 @@ function App() {
       setInput("");
       // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
       // resets the assistant-text latch so ThinkingDots shows again for this turn.
-      hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+      isStreamingTextByTabRef.current[requestTabId] = false;
+      lastStreamDeltaAtByTabRef.current[requestTabId] = 0;
+      clearStreamStaleTimer(requestTabId);
+      setIsStreamingTextByTab((prev) => ({ ...prev, [requestTabId]: false }));
       // PC-V1-COMPANION-WIRE: a fresh submit invalidates in-flight suggestion calls.
       suggestionEpochRef.current += 1;
       setSuggestedPromptsVisible(false);
@@ -6918,7 +6931,10 @@ function App() {
     setInput("");
     // MAC-UX-CHIPS-DOTS: a fresh user turn preempts any visible starter chips and
     // resets the assistant-text latch so ThinkingDots shows again for this turn.
-    hasAssistantTextStartedByTabRef.current[requestTabId] = false;
+    isStreamingTextByTabRef.current[requestTabId] = false;
+    lastStreamDeltaAtByTabRef.current[requestTabId] = 0;
+    clearStreamStaleTimer(requestTabId);
+    setIsStreamingTextByTab((prev) => ({ ...prev, [requestTabId]: false }));
     // PC-V1-COMPANION-WIRE: a fresh submit invalidates in-flight suggestion calls.
     suggestionEpochRef.current += 1;
     setSuggestedPromptsVisible(false);
@@ -9056,7 +9072,10 @@ function App() {
             streamedText += first;
             // MAC-UX-CHIPS-DOTS: latch real assistant text so ThinkingDots stays hidden
             // even if a later status/reasoning tick would otherwise re-show it.
-            hasAssistantTextStartedByTabRef.current[requestTabId] = true;
+            isStreamingTextByTabRef.current[requestTabId] = true;
+            lastStreamDeltaAtByTabRef.current[requestTabId] = Date.now();
+            armStreamStaleTimer(requestTabId);
+            setIsStreamingTextByTab((prev) => ({ ...prev, [requestTabId]: true }));
             updateTabMessages(requestTabId, msgs => insertLLMBubble(msgs, first));
             if (hasImages && tokenCount === 1) {
               setThinkingProgress(requestTabId, `✍️ Writing response...`);
@@ -13260,7 +13279,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               );
             })}
-            {isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab] && (
+            {isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab] && (
               <div className="bubble llm thinking-dots-bubble">
                 <ThinkingDots />
               </div>
@@ -13561,7 +13580,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 isPaused: false,
                 // PC-V1-COMPANION-WIRE: streaming/started assistant text on this tab
                 // means the model is actively writing, which outranks log-text patterns.
-                isWriting: Boolean(isStreamingTextByTab[activeTab] || hasAssistantTextStartedByTabRef.current[activeTab]),
+                isWriting: Boolean(isStreamingTextByTab[activeTab]),
               })}
               entries={workLogByTab[activeTab] || []}
               durations={(workLogByTab[activeTab] || []).map((entry, entryIdx, arr) => {

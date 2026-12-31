@@ -1467,21 +1467,24 @@ test("App.tsx has fallback to built-in beep when custom chime fails", async () =
 });
 
 // MAC-UX-CHIPS-DOTS: ThinkingDots gating + empty-tab starter chip tests
-test("MAC-UX-CHIPS-DOTS: App.tsx latches hasAssistantTextStartedByTabRef for ThinkingDots gating", async () => {
+test("PC-V1-DOTS-FIX: App.tsx gates ThinkingDots on live isStreamingTextByTab with staleness timer", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(source.includes('hasAssistantTextStartedByTabRef'), "Must declare hasAssistantTextStartedByTabRef latch");
-  assert.ok(source.includes('isGenerating && respondingTab === activeTab && !hasAssistantTextStartedByTabRef.current[activeTab]'), "ThinkingDots gate must use the latch, not isStreamingTextByTab");
+  assert.ok(source.includes("streamStaleTimerByTabRef"), "Must declare streamStaleTimerByTabRef watchdog");
+  assert.ok(source.includes("isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab]"), "ThinkingDots gate must use live isStreamingTextByTab");
+  assert.ok(!source.includes("hasAssistantTextStartedByTabRef"), "One-way latch must be removed so interim pauses re-show ThinkingDots");
 });
 
-test("MAC-UX-CHIPS-DOTS: ThinkingDots stays visible until real assistant text latches (not status ticks)", async () => {
+test("PC-V1-DOTS-FIX: Delta arms stale timer and non-text boundaries clear streaming state", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
-  // The latch must be set when a real Delta arrives (Rust engine) ...
-  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[currentTabId] = true'), "Delta handler must latch assistant text start");
-  // ... and when the first Ollama token arrives (legacy path).
-  assert.ok(source.includes('hasAssistantTextStartedByTabRef.current[requestTabId] = true'), "onFirstToken must latch assistant text start");
-  // Status/ToolResult ticks clear isStreamingTextByTab but must NOT touch the latch.
-  const statusTickBlock = source.slice(source.indexOf('case "Status":'), source.indexOf('case "AgentProgress":'));
-  assert.ok(!statusTickBlock.includes('hasAssistantTextStartedByTabRef'), "Status tick must not flip the assistant-text latch");
+  assert.ok(source.includes("armStreamStaleTimer(currentTabId)"), "Delta handler must arm staleness watchdog");
+  assert.ok(source.includes("armStreamStaleTimer(requestTabId)"), "Legacy onFirstToken must arm staleness watchdog");
+  for (const label of ['case "Status":', 'case "Reasoning":', 'case "ResetAnswer":', 'case "ToolResult":']) {
+    const start = source.indexOf(label);
+    assert.ok(start >= 0, `${label} must exist`);
+    const chunk = source.slice(start, source.indexOf("break;", start));
+    assert.ok(chunk.includes("clearStreamStaleTimer(currentTabId)"), `${label} must cancel stale timer`);
+    assert.ok(chunk.includes("isStreamingTextByTabRef.current[currentTabId] = false"), `${label} must clear streaming state`);
+  }
 });
 
 test("MAC-UX-CHIPS-DOTS: empty chat tab renders starter chips when composer is empty", async () => {
@@ -1530,7 +1533,7 @@ test("PC-V1-COMPANION-WIRE: companionStateLabel returns non-empty pool strings d
 
 test("PC-V1-COMPANION-WIRE: App.tsx passes isWriting into deriveCompanionState and guards isStale via activeTabRef", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(source.includes("isWriting: Boolean(isStreamingTextByTab[activeTab] || hasAssistantTextStartedByTabRef.current[activeTab])"), "App.tsx must pass isWriting into deriveCompanionState");
+  assert.ok(source.includes("isWriting: Boolean(isStreamingTextByTab[activeTab]),"), "App.tsx must pass live isStreamingTextByTab into deriveCompanionState");
   assert.ok(source.includes("activeTabRef.current !== requestTabId"), "isStale must compare activeTabRef.current against requestTabId");
   assert.ok(!source.includes("|| activeTab !== requestTabId;"), "stale closure comparison against raw activeTab must be removed");
   const bumpCount = (source.match(/suggestionEpochRef\.current \+= 1;/g) || []).length;
