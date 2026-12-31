@@ -238,7 +238,7 @@ mod tests {
         RoleDefinition {
             id: id.to_string(),
             name: format!("Custom {id}"),
-            badge: "Ã°Å¸â€ºÂ Ã¯Â¸Â".to_string(),
+            badge: "\u{1F916}".to_string(),
             is_builtin: false,
             system_prompt: "Custom role prompt.".to_string(),
             tool_policy: "standard".to_string(),
@@ -366,5 +366,26 @@ mod tests {
         ));
         // Unknown id => false.
         assert!(!effective_role_is_read_only(&roles, "nope", &[]));
+    }
+
+    #[test]
+    fn builtin_badges_are_clean_utf8_without_mojibake_markers() {
+        // PC-W1D: badges must be non-empty, valid UTF-8, and free of the
+        // "Ã"/"Â" mojibake markers produced by double-encoded emoji.
+        let roles = builtin_roles();
+        for role in &roles {
+            assert!(
+                std::str::from_utf8(role.badge.as_bytes()).is_ok(),
+                "badge for {} is not valid UTF-8",
+                role.id
+            );
+            assert!(!role.badge.is_empty(), "badge for {} is empty", role.id);
+            assert!(
+                !role.badge.contains('\u{00C3}') && !role.badge.contains('\u{00C2}'),
+                "badge for {} contains mojibake markers: {:?}",
+                role.id,
+                role.badge
+            );
+        }
     }
 }

@@ -285,6 +285,19 @@ fn resolve_login_shell_path() -> Option<String> {
     None
 }
 
+/// PC-W1D: OS-appropriate shell syntax hint for prompting the model.
+/// Windows hosts run PowerShell 5.1 (chain with `;`, use `Select-String`);
+/// macOS/Linux hosts run POSIX `sh`/`zsh` (chain with `&&`, use `grep`).
+/// Returns syntax guidance only — never user-specific tool paths.
+#[allow(dead_code)]
+pub fn active_shell_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Shell: PowerShell 5.1 — chain commands with ';' (never '&&'); use Select-String instead of grep."
+    } else {
+        "Shell: POSIX sh/zsh — chain commands with '&&'; use grep for text search."
+    }
+}
+
 /// Merge a login-shell PATH string into the current process PATH without
 /// duplicates, via [`build_augmented_path`].
 fn merge_path_strings(existing_path: &str, extra_path: &str) -> String {
@@ -667,5 +680,22 @@ mod tests {
         assert!(entries.iter().any(|p| p.to_string_lossy() == "/bin"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn active_shell_hint_matches_target_os() {
+        // PC-W1D: the hint must reflect the OS it runs on and never embed
+        // user-specific tool paths.
+        let hint = active_shell_hint();
+        assert!(!hint.is_empty());
+        if cfg!(target_os = "windows") {
+            assert!(hint.contains("PowerShell 5.1"));
+            assert!(hint.contains("';'"));
+            assert!(hint.contains("Select-String"));
+        } else {
+            assert!(hint.contains("sh/zsh"));
+            assert!(hint.contains("&&"));
+            assert!(hint.contains("grep"));
+        }
     }
 }
