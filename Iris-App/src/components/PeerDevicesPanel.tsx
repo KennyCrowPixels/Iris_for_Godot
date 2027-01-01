@@ -13,6 +13,12 @@ export interface PeerDevicesPanelProps {
   onToggleEnabled: (deviceId: string, enabled: boolean) => void;
   onChangeTrustMode: (deviceId: string, mode: PeerTrustMode) => void;
   onTestDevice: (deviceId: string) => void;
+  /** MAC-W3A: Optional discovered peers for LAN prefill. */
+  discoveredPeers?: Array<{ displayName: string; baseUrl: string; hostIp: string; port: number; apiVersion: string }>;
+  /** MAC-W3A: Trigger a network scan for nearby Iris devices. */
+  onScanLan?: () => void;
+  /** MAC-W3A: Whether a LAN scan is currently in progress. */
+  isScanningLan?: boolean;
 }
 
 export function PeerDevicesPanel({
@@ -25,9 +31,13 @@ export function PeerDevicesPanel({
   onRemoveDevice,
   onToggleEnabled,
   onChangeTrustMode,
-  onTestDevice
+  onTestDevice,
+  discoveredPeers = [],
+  onScanLan,
+  isScanningLan = false
 }: PeerDevicesPanelProps) {
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftUrl, setDraftUrl] = useState("");
   const [draftToken, setDraftToken] = useState("");
@@ -38,39 +48,84 @@ export function PeerDevicesPanel({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
-    const error = validatePairedDeviceDraft({
-      displayName: draftName,
-      baseUrl: draftUrl,
-      token: draftToken || undefined
-    });
+    // When editing, only validate name and URL; token is optional.
+    if (editingDeviceId) {
+      if (!draftName.trim()) {
+        setValidationError("Display Name is required.");
+        return;
+      }
+      if (!draftUrl.trim()) {
+        setValidationError("Base URL is required.");
+        return;
+      }
+    } else {
+      const error = validatePairedDeviceDraft({
+        displayName: draftName,
+        baseUrl: draftUrl,
+        token: draftToken || undefined
+      });
 
-    if (error) {
-      setValidationError(error);
-      return;
+      if (error) {
+        setValidationError(error);
+        return;
+      }
     }
 
     setValidationError(null);
     setIsSubmitting(true);
     try {
+      // If editing, pass the existing device ID so backend can update in place.
       await onAddDevice({
         displayName: draftName.trim(),
         baseUrl: normalizePeerBaseUrl(draftUrl),
         trustMode: draftTrustMode,
-        token: draftToken.trim() || undefined
+        token: draftToken.trim() || undefined,
+        ...(editingDeviceId ? { id: editingDeviceId } : {})
       });
 
-      // Reset and close only after the save succeeds
+      // Reset and close only after the save succeeds.
       setDraftName("");
       setDraftUrl("");
       setDraftToken("");
       setDraftTrustMode("read_only");
       setValidationError(null);
       setShowAddForm(false);
+      setEditingDeviceId(null);
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsSubmitting(false);
     }
+  }
+
+  function handleEdit(device: PairedDevice) {
+    setDraftName(device.displayName);
+    setDraftUrl(device.baseUrl);
+    setDraftToken(""); // Don't load existing token for security.
+    setDraftTrustMode(device.trustMode);
+    setEditingDeviceId(device.id);
+    setShowAddForm(true);
+    setValidationError(null);
+  }
+
+  function handlePairFromDiscovery(peer: { displayName: string; baseUrl: string }) {
+    setDraftName(peer.displayName);
+    setDraftUrl(peer.baseUrl);
+    setDraftToken("");
+    setDraftTrustMode("read_only");
+    setEditingDeviceId(null);
+    setShowAddForm(true);
+    setValidationError(null);
+  }
+
+  function handleCancel() {
+    setShowAddForm(false);
+    setEditingDeviceId(null);
+    setDraftName("");
+    setDraftUrl("");
+    setDraftToken("");
+    setDraftTrustMode("read_only");
+    setValidationError(null);
   }
 
   return (
@@ -109,11 +164,51 @@ export function PeerDevicesPanel({
             onClick={() => {
               setValidationError(null);
               setShowAddForm(!showAddForm);
+              if (showAddForm) {
+                // Reset form when closing
+                handleCancel();
+              }
             }}
           >
             {showAddForm ? "Cancel" : "+ Add Device"}
           </button>
         </div>
+
+        {/* MAC-W3A: Nearby LAN discovery section */}
+        {onScanLan && (
+          <section className="peer-devices-lan-discovery">
+            <h4>Nearby on LAN</h4>
+            <button
+              type="button"
+              className="peer-devices-btn peer-devices-btn-scan"
+              onClick={onScanLan}
+              disabled={isScanningLan || isSubmitting}
+            >
+              {isScanningLan ? "Scanning..." : "Scan Network"}
+            </button>
+            {discoveredPeers.length > 0 && (
+              <ul className="peer-devices-discovered-list">
+                {discoveredPeers.map((peer, idx) => (
+                  <li key={`${peer.hostIp}:${peer.port}-${idx}`} className="peer-devices-discovered-item">
+                    <div className="peer-devices-discovered-info">
+                      <strong>{peer.displayName}</strong>
+                      <span className="peer-devices-url">{peer.baseUrl}</span>
+                      <span className="peer-devices-hint">{peer.apiVersion} · {peer.hostIp}:{peer.port}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="peer-devices-btn peer-devices-btn-pair"
+                      onClick={() => handlePairFromDiscovery(peer)}
+                      disabled={isSubmitting}
+                    >
+                      Pair
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
         {/* Add device form */}
         {showAddForm && (
@@ -139,7 +234,7 @@ export function PeerDevicesPanel({
             </label>
 
             <label>
-              Bearer Token / PIN (optional)
+              Bearer Token / PIN {editingDeviceId ? "(optional when editing)" : "(optional)"}
               <input
                 type="password"
                 value={draftToken}
@@ -169,7 +264,7 @@ export function PeerDevicesPanel({
               className="peer-devices-btn peer-devices-btn-primary"
               disabled={isSubmitting}
             >
-              {isSubmitting ? "Saving..." : "Save Device"}
+              {isSubmitting ? "Saving..." : editingDeviceId ? "Update Device" : "Save Device"}
             </button>
           </form>
         )}
@@ -214,6 +309,16 @@ export function PeerDevicesPanel({
                       />
                       Enabled
                     </label>
+
+                    {/* MAC-W3A: Edit button */}
+                    <button
+                      type="button"
+                      className="peer-devices-btn peer-devices-btn-edit"
+                      onClick={() => handleEdit(device)}
+                      disabled={isBusy}
+                    >
+                      Edit
+                    </button>
 
                     <button
                       type="button"
