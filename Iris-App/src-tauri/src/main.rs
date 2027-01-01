@@ -375,6 +375,11 @@ fn main() {
                     commands::remove_paired_device,
                     commands::probe_peer_card,
                     commands::fetch_peer_snapshot_cmd,
+                    commands::list_peer_work_queue,
+                    commands::enqueue_peer_work_item,
+                    commands::reorder_peer_work_queue,
+                    commands::update_peer_work_status,
+                    commands::generate_companion_quip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

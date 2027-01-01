@@ -502,17 +502,15 @@ async fn model_budget(
     }
     
     let mut budget=ModelBudget::for_capacity(gib, billions, context);
-    // Trust live /models context_length from OpenAI-compatible servers (e.g. Basalt-Ada 98304)
-    // instead of clamping to Ollama's local RAM-tier ceiling.
+    // PC-W2C-2 (98K context budget): trust live /models context_length from
+    // OpenAI-compatible servers (e.g. Basalt-Ada 98304) instead of clamping to
+    // Ollama's local RAM-tier ceiling. Route through ModelBudget::with_configured_context
+    // so the >= 64K output clamp (>= 8192 tokens) is applied consistently and large
+    // write_file / reasoning turns are never truncated.
     if is_openai_provider {
         if let Some(server_ctx) = server_reported_context {
-            budget.context_tokens = server_ctx.clamp(2048, 262_144);
+            budget = budget.with_configured_context(server_ctx.clamp(2048, 262_144));
         }
-    }
-    // Wave 1 PC Part B: on >= 64K contexts, raise the output cap so large
-    // write_file / reasoning turns are never truncated at 4096 tokens.
-    if budget.context_tokens >= 65_536 {
-        budget.output_tokens = budget.output_tokens.max(8192).min(budget.context_tokens / 2);
     }
     if system.available_memory()<3*1_073_741_824 && !(cfg!(target_os = "macos") && gib >= 32) {
         budget.context_tokens=budget.context_tokens.min(4096);
