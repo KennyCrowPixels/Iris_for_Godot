@@ -180,9 +180,11 @@ type CompanionPanelProps = {
   companionName?: string;
   /** MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity. */
   quipMode?: import("./CompanionSettingsPanel").CompanionQuipMode;
+  /** MAC-W2D: Optional live Fast-Helper LLM quip (used when quipMode === "llm"). */
+  llmQuip?: string | null;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars: rawAvatars, companionName, quipMode }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars: rawAvatars, companionName, quipMode, llmQuip }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   // PC-V1-COMPANION-PANEL: writing/searching/verifying reuse the legacy slots.
   // Build a local map with the fallback chain (idle/thinking/reading/running_tool)
@@ -216,41 +218,28 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
         </div>
         <div className="companion-header-text">
           <strong>{assistantName}</strong>
-          <span className="companion-state-label">{companionStateLabel(state, entries.length)}</span>
+          <span className="companion-state-label">
+            {(() => {
+              const latestText = entries[entries.length - 1]?.text;
+              if (!quipMode || quipMode === "off") {
+                return companionStateLabel(state, 0);
+              }
+              if (quipMode === "simple") {
+                return buildSimpleCompanionQuip(state, latestText, entries.length);
+              }
+              // quipMode === "llm": prefer live sidecar quip, falling back to simple built-in quip.
+              return llmQuip && llmQuip.trim()
+                ? llmQuip.trim()
+                : buildSimpleCompanionQuip(state, latestText, entries.length);
+            })()}
+          </span>
         </div>
         {(isRunning || (elapsedSec ?? 0) > 0) && formatElapsedSeconds(elapsedSec) && (
           <span className="companion-elapsed" title="Elapsed time on this request">{formatElapsedSeconds(elapsedSec)}</span>
         )}
       </div>
       
-      {/* MAC-W2D-1: Companion Quip Mode — render commentary in single subtitle slot. */}
-      {quipMode && quipMode !== "off" && (
-        <span className="companion-subtitle">
-          {(function() {
-            const latestText = entries[entries.length - 1]?.text;
-            
-            // Simple mode: built-in BMO-style quip grounded in latest work-log entry.
-            if (quipMode === "simple" && !isRunning) {
-              const seed = Math.floor(Date.now() / 1000);
-              return buildSimpleCompanionQuip(state, latestText, seed);
-            }
-            
-            // LLM mode: when running and state/latest entry changes, invoke generate_companion_quip.
-            if (quipMode === "llm" && isRunning) {
-              const cacheKey = `${state}_${latestText}`;
-              // TODO: Implement cooldown + stale-request guard with IPC call to generate_companion_quip.
-              // For now, fall back to simple quip while pending or on null/error.
-              return buildSimpleCompanionQuip(state, latestText);
-            }
-            
-            // Fallback for non-running states in LLM mode: use simple quip.
-            const seed = Math.floor(Date.now() / 1000);
-            return buildSimpleCompanionQuip(state, latestText, seed);
-          })()}
-        </span>
-      )}
-      
-      <div className="companion-list" ref={listRef}>
+<div className="companion-list" ref={listRef}>
         {entries.length === 0 && (
           <div className="companion-empty">No activity yet for this turn.</div>
         )}

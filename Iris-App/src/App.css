@@ -1166,7 +1166,13 @@ button {
   margin: 0 4px;
 }
 
-.tab-list { display: flex; gap: 4px; min-width: 0; max-width: calc(100% - 44px); overflow-x: auto; scrollbar-width: thin; }
+.tab-list { display: flex; gap: 4px; min-width: 0; max-width: calc(100% - 44px); overflow-x: auto; scrollbar-width: thin; padding-bottom: 6px; }
+
+/* MAC-W2D-2: Slim custom horizontal scrollbar so it sits below tabs and never covers the emission underline. */
+.tab-list::-webkit-scrollbar { height: 4px; }
+.tab-list::-webkit-scrollbar-track { background: transparent; }
+.tab-list::-webkit-scrollbar-thumb { background: var(--app-border, #3a3f4a); border-radius: 2px; }
+.tab-list::-webkit-scrollbar-thumb:hover { background: var(--app-muted, #6b7280); }
 .tab[data-rfd-drag-handle-draggable-id] { cursor: grab; }
 .tab-wrapper.dragging .tab { cursor: grabbing; }
 

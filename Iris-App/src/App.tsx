@@ -3417,6 +3417,10 @@ function App() {
   const [companionSavedHint, setCompanionSavedHint] = useState<string | undefined>(undefined);
   // MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity.
   const [companionQuipMode, setCompanionQuipMode] = useState<CompanionQuipMode>(() => loadCompanionQuipMode());
+  const [companionLlmQuip, setCompanionLlmQuip] = useState<string | null>(null);
+  const companionQuipLastCallRef = useRef<number>(0);
+  const companionQuipLastStepRef = useRef<string>("");
+  const companionQuipReqIdRef = useRef<number>(0);
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
   const [autonomousRuntimeById, setAutonomousRuntimeById] = useState<Record<string, AutonomousTaskRuntime>>(() => readAutonomousRuntimeFromStorage());
   const [autonomousDeleteConfirmId, setAutonomousDeleteConfirmId] = useState<string | null>(null);
@@ -3568,6 +3572,26 @@ function App() {
   const [desktopDashboardEnabled, setDesktopDashboardEnabled] = useState(false);
   const [visionTimeoutMinutes, setVisionTimeoutMinutes] = useState(1.5);
   const [detailedProgressEnabled, setDetailedProgressEnabled] = useState(true);
+  // MAC-W2D-2: configurable max chat tabs (default 8, min 1, max 20)
+  const MAX_CHAT_TABS_KEY = "iris.ui.maxChatTabs";
+  const DEFAULT_MAX_CHAT_TABS = 8;
+  const MIN_MAX_CHAT_TABS = 1;
+  const MAX_MAX_CHAT_TABS = 20;
+
+  function loadMaxChatTabs(): number {
+    try {
+      const raw = localStorage.getItem(MAX_CHAT_TABS_KEY);
+      if (raw === null) return DEFAULT_MAX_CHAT_TABS;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return DEFAULT_MAX_CHAT_TABS;
+      return Math.max(MIN_MAX_CHAT_TABS, Math.min(MAX_MAX_CHAT_TABS, Math.floor(parsed)));
+    } catch {
+      return DEFAULT_MAX_CHAT_TABS;
+    }
+  }
+
+  const [maxChatTabs, setMaxChatTabs] = useState(loadMaxChatTabs);
+
   
   // Auto-adjust vision timeout based on profile
   const effectiveVisionTimeout = 
@@ -3904,7 +3928,7 @@ function App() {
 
   const currentTab = tabs.find(t => t.id === activeTab);
   const hasChatTabs = tabs.some(t => t.type === "chat");
-  const canAddChatTab = tabs.filter(tab => tab.type === "chat").length < 8;
+  const canAddChatTab = tabs.filter(tab => tab.type === "chat").length < maxChatTabs;
   const menuLocked = startupStatus.active || modelStatus === "checking" || modelStatus === "loading";
   const setupChecklist: SetupChecklistItem[] = [
     {
@@ -9837,7 +9861,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   async function handleNewTab() {
     if (menuLocked) return;
-    if (!canAddChatTab) return;
+    // MAC-W2D-2: toast when chat tab limit reached (utility macro-tabs are never blocked).
+    if (!canAddChatTab) {
+      showRuntimeToast(`Chat tab limit (${maxChatTabs}) reached — adjust in Settings → General`);
+      return;
+    }
 
     // MAC-W2C: arm pending-focus so the composer auto-focuses after this new tab becomes active.
     pendingComposerFocusRef.current = true;
@@ -9876,7 +9904,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   // buildDuplicatedTabPayload (never live step counters, Evidence traces, or loop-guard state).
   async function handleDuplicateTab(sourceTab: Tab) {
     if (menuLocked) return;
-    if (!canAddChatTab) return;
+    // MAC-W2D-2: toast when chat tab limit reached.
+    if (!canAddChatTab) {
+      showRuntimeToast(`Chat tab limit (${maxChatTabs}) reached — adjust in Settings → General`);
+      return;
+    }
     if (sourceTab.type !== "chat") return;
 
     // MAC-W2C: arm pending-focus so the composer auto-focuses after this duplicated tab becomes active.
@@ -11099,7 +11131,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     setRespondingTab(null);
   }, [startupStatus.active]);
 
-  async function persistGeneralSettings(partial: { assistantName?: string; themeColor?: string; themePreset?: ThemePreset; colorMode?: "dark" | "light"; visionTimeoutMinutes?: number; detailedProgressEnabled?: boolean }) {
+  async function persistGeneralSettings(partial: { assistantName?: string; themeColor?: string; themePreset?: ThemePreset; colorMode?: "dark" | "light"; visionTimeoutMinutes?: number; detailedProgressEnabled?: boolean; maxChatTabs?: number }) {
     try {
       const nextThemePreset = partial.themePreset ?? themePreset;
       const nextThemeColor = partial.themeColor ?? appBgColor;
@@ -11122,6 +11154,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       }
       if (partial.detailedProgressEnabled !== undefined) {
         setDetailedProgressEnabled(partial.detailedProgressEnabled);
+      }
+      // MAC-W2D-2: persist maxChatTabs to localStorage immediately.
+      if (partial.maxChatTabs !== undefined) {
+        try {
+          const clamped = Math.max(MIN_MAX_CHAT_TABS, Math.min(MAX_MAX_CHAT_TABS, Math.floor(partial.maxChatTabs)));
+          localStorage.setItem(MAX_CHAT_TABS_KEY, String(clamped));
+          setMaxChatTabs(clamped);
+        } catch {}
       }
     } catch (e) {
       console.warn("Failed to persist general settings", e);
@@ -12404,6 +12444,39 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     openWorkspaceTab("Projects");
   }
 
+  // MAC-W2D: Live Fast-Helper Companion quip sidecar (6s cooldown + stale-request guard).
+  useEffect(() => {
+    if (companionQuipMode !== "llm" || !(isGenerating && respondingTab === activeTab)) {
+      companionQuipReqIdRef.current += 1;
+      companionQuipLastCallRef.current = 0;
+      companionQuipLastStepRef.current = "";
+      setCompanionLlmQuip(null);
+      return;
+    }
+    const logEntries = workLogByTab[activeTab] || [];
+    const latestStep = logEntries[logEntries.length - 1]?.text?.trim() || "";
+    if (!latestStep || latestStep === companionQuipLastStepRef.current) return;
+    const now = Date.now();
+    if (now - companionQuipLastCallRef.current < 6000) return;
+    companionQuipLastCallRef.current = now;
+    companionQuipLastStepRef.current = latestStep;
+    const reqId = ++companionQuipReqIdRef.current;
+    // Pass state: null because commands.rs currently expects Option<CognitiveRuntimeState>.
+    void invoke<string | null>("generate_companion_quip", {
+      state: null,
+      latestStep,
+      assistantName: companionName || "Iris",
+    })
+      .then((quip) => {
+        if (reqId !== companionQuipReqIdRef.current) return;
+        setCompanionLlmQuip(quip && quip.trim() ? quip.trim() : null);
+      })
+      .catch(() => {
+        if (reqId !== companionQuipReqIdRef.current) return;
+        setCompanionLlmQuip(null);
+      });
+  }, [companionQuipMode, isGenerating, respondingTab, activeTab, workLogByTab, companionName]);
+
   return (
     <>
       {setupResult === null && (
@@ -13676,6 +13749,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               avatars={companionAvatars}
               companionName={companionName}
               quipMode={companionQuipMode}
+              llmQuip={companionLlmQuip}
             />
           )}
 
@@ -14135,6 +14209,27 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   Show estimated % completed while Iris is generating a response. May slightly slow down inference.
                 </p>
               </div>}
+
+              {/* MAC-W2D-2: Max chat tabs setting */}
+              <div style={{ marginBottom: 14 }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Max Chat Tabs</label>
+                <input
+                  type="number"
+                  min={MIN_MAX_CHAT_TABS}
+                  max={MAX_MAX_CHAT_TABS}
+                  value={maxChatTabs}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    if (Number.isFinite(parsed)) {
+                      void persistGeneralSettings({ maxChatTabs: parsed });
+                    }
+                  }}
+                  style={{ width: 80, padding: "6px 10px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-panel-bg)", color: "var(--app-text)" }}
+                />
+                <p style={{ marginTop: 6, fontSize: 11, color: isLightMode ? "#526272" : "#888" }}>
+                  Maximum number of chat tabs (1–{MAX_MAX_CHAT_TABS}). Utility macro-tabs are never blocked.
+                </p>
+              </div>
 
             </div>
           )}
