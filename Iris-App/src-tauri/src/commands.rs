@@ -13092,6 +13092,80 @@ pub async fn probe_paired_device(
   crate::peer_mesh_client::fetch_peer_card(&device.base_url, &token).await
 }
 
+// PC-W3A: LAN mDNS auto-discovery + background presence probe for all paired devices.
+
+#[tauri::command]
+pub async fn discover_local_iris_peers(
+  timeout_ms: Option<u64>,
+) -> Result<Vec<crate::peer_discovery::DiscoveredPeer>, String> {
+  let timeout = timeout_ms.unwrap_or(1500);
+  tokio::task::spawn_blocking(move || crate::peer_discovery::discover_lan_peers(timeout))
+    .await
+    .map_err(|e| format!("Discovery task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn probe_all_paired_devices(
+  app: tauri::AppHandle,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+  let path = paired_devices_path(&app)?;
+  let devices = crate::peer_mesh_registry::load_paired_devices_from(&path)?;
+  let tokens = read_device_tokens(&app);
+  let mut results = std::collections::HashMap::new();
+  for device in devices.into_iter().filter(|d| d.enabled) {
+    let token = tokens
+      .get(&device.id)
+      .map(|t| t.trim().to_string())
+      .unwrap_or_default();
+    if token.is_empty() {
+      results.insert(
+        device.id.clone(),
+        serde_json::json!({
+          "online": false,
+          "displayName": device.display_name,
+          "error": "No stored bearer token for this device.",
+        }),
+      );
+      continue;
+    }
+    // Short timeout so the presence sweep never stalls on a dead peer.
+    let probe = tokio::time::timeout(
+      std::time::Duration::from_secs(3),
+      crate::peer_mesh_client::fetch_peer_card(&device.base_url, &token),
+    )
+    .await;
+    match probe {
+      Ok(Ok(mut card)) => {
+        if let Some(obj) = card.as_object_mut() {
+          obj.insert("online".to_string(), serde_json::json!(true));
+        }
+        results.insert(device.id.clone(), card);
+      }
+      Ok(Err(e)) => {
+        results.insert(
+          device.id.clone(),
+          serde_json::json!({
+            "online": false,
+            "displayName": device.display_name,
+            "error": e.chars().take(160).collect::<String>(),
+          }),
+        );
+      }
+      Err(_) => {
+        results.insert(
+          device.id.clone(),
+          serde_json::json!({
+            "online": false,
+            "displayName": device.display_name,
+            "error": "Peer probe timed out.",
+          }),
+        );
+      }
+    }
+  }
+  Ok(results)
+}
+
 #[tauri::command]
 pub async fn fetch_peer_snapshot_cmd(
   base_url: String,

@@ -57,6 +57,8 @@ mod peer_mesh_health_rollup;
 mod peer_mesh_client;
 // Standalone dynamic peer work queue (PC-W2C-1)
 mod peer_work_queue;
+// Standalone LAN mDNS auto-discovery (PC-W3A)
+mod peer_discovery;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -375,6 +377,8 @@ fn main() {
                     commands::remove_paired_device,
                     commands::probe_peer_card,
                     commands::probe_paired_device,
+                    commands::discover_local_iris_peers,
+                    commands::probe_all_paired_devices,
                     commands::fetch_peer_snapshot_cmd,
                     commands::list_peer_work_queue,
                     commands::enqueue_peer_work_item,
