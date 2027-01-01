@@ -6,7 +6,7 @@ import ts from "typescript";
 // MAC-W1B-1: Stop/Pause 2500ms failsafe timer & Resume audit test.
 
 test("MAC-W1B-1: App.tsx arms a 2500ms stop fallback timer and clears it on Done/Error/new turn", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   
   // Verify the ref is declared.
   assert.ok(source.includes("stopFallbackTimerRef"), "Must declare stopFallbackTimerRef for failsafe timer.");
@@ -60,7 +60,7 @@ test("MAC-W1B-1: App.tsx arms a 2500ms stop fallback timer and clears it on Done
 });
 
 test("MAC-W1B-1: Resume audit — sendRustTurn resumeTask parameter maps to UserTurnPayload.resume_task", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   
   // Verify sendRustTurn accepts a resumeTask boolean parameter.
   assert.ok(source.includes("resumeTask = false"), "sendRustTurn must accept optional resumeTask parameter.");
@@ -1289,7 +1289,7 @@ test("sanitizeRepoAssistantUrls converts markdown links and strips angle bracket
 });
 
 test("App.tsx imports and calls both repoTreeHelpers", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('from "./lib/repoTreeHelpers"'), "App.tsx must import repoTreeHelpers");
   assert.ok(source.includes("toggleEntryWithDescendants("), "App.tsx must call toggleEntryWithDescendants");
   assert.ok(source.includes("sanitizeRepoAssistantUrls("), "App.tsx must call sanitizeRepoAssistantUrls");
@@ -1343,7 +1343,7 @@ test("buildDuplicatedTabPayload defaults to project-only and includes selected f
 });
 
 test("App.tsx wires Duplicate tab below New tab with disabled state when non-chat", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('onClick={handleNewTab}>New tab</div>'), "File menu must keep the New tab item");
   assert.ok(source.includes("Duplicate tab"), "File menu must include a Duplicate tab item");
   const newTabIdx = source.indexOf('onClick={handleNewTab}>New tab</div>');
@@ -1353,13 +1353,13 @@ test("App.tsx wires Duplicate tab below New tab with disabled state when non-cha
 });
 
 test("App.tsx renders the empty-state sentence inside a single inline flow", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('className="empty-state-sentence"'), "empty-state sentence must use a single flowing paragraph");
   assert.ok(!source.includes('<strong>{assistantLabel}:</strong>{" "}\n              No chats are open.'), "old stacked empty-state markup must be gone");
 });
 
 test("App.tsx no longer blocks ThinkingDots purely on chatMessages.some llm check", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(!source.includes('!chatMessages.some((m, idx) => m.role === "llm" && idx > lastUserMessageIdx)'), "ThinkingDots must not be blocked by the old llm-after-user check");
   assert.ok(source.includes("hasAssistantTextStartedByTabRef.current[activeTab]") || source.includes("isStreamingTextByTab[activeTab]"), "ThinkingDots must use the streaming-text rule (or the MAC-UX-CHIPS-DOTS latch that supersedes it)");
 });
@@ -1375,7 +1375,7 @@ test("CompanionPanel.tsx supports optional avatars prop with img rendering and o
 });
 
 test("App.tsx includes companion macrotab rendering CompanionSettingsPanel and invokes disk-backed commands", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes("\"companion\""), "Tab type union must include companion");
   assert.ok(source.includes("<CompanionSettingsPanel"), "App.tsx must render CompanionSettingsPanel in companion tab");
   assert.ok(source.includes("get_companion_profile"), "App.tsx must invoke get_companion_profile on startup");
@@ -1474,23 +1474,23 @@ test("tabActivity getTabEmissionClassName returns correct suffixes", async () =>
 
 // MAC-UX-EMISSION-LOG: App.tsx emission wiring tests
 test("App.tsx wires tabEmissionStates to mark responding tab as running on generation start", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "running" }));'), "Must set emission state to running when generation starts");
 });
 
 test("App.tsx wires tabEmissionStates to mark responding tab as complete on generation finish", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('setTabEmissionStates(prev => ({ ...prev, [requestTabId]: "complete" }));'), "Must set emission state to complete when generation finishes");
 });
 
 test("App.tsx attaches pointerdown and keydown listeners to clear emission", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('document.addEventListener("pointerdown"'), "Must attach pointerdown listener");
   assert.ok(source.includes('document.addEventListener("keydown"'), "Must attach keydown listener");
 });
 
 test("App.tsx applies emission class to tab wrapper element", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('emission-${tabEmissionStates[tab.id]}'), "Must apply emission class based on state");
 });
 
@@ -1510,7 +1510,7 @@ test("App.css has reasoning-log-modal with flex layout and safe-area padding", a
 });
 
 test("App.tsx adds reasoning-log-modal class to messageLogViewer", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('className="reasoning-log-modal"'), "Must add reasoning-log-modal class to modal");
 });
 
@@ -1543,27 +1543,27 @@ test("CompanionSettingsPanel has reset to default beep button", async () => {
 });
 
 test("App.tsx persists custom chime to localStorage", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('iris-companion-custom-chime'), "Must use localStorage key for custom chime");
   assert.ok(source.includes('handleCustomChimeChange'), "Must have custom chime change handler");
 });
 
 test("App.tsx has fallback to built-in beep when custom chime fails", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('playBuiltInChime'), "Must have built-in chime fallback function");
   assert.ok(source.includes('.play().catch'), "Must catch playback errors and fallback");
 });
 
 // MAC-UX-CHIPS-DOTS: ThinkingDots gating + empty-tab starter chip tests
 test("PC-V1-DOTS-FIX: App.tsx gates ThinkingDots on live isStreamingTextByTab with staleness timer", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes("streamStaleTimerByTabRef"), "Must declare streamStaleTimerByTabRef watchdog");
   assert.ok(source.includes("isGenerating && respondingTab === activeTab && !isStreamingTextByTab[activeTab]"), "ThinkingDots gate must use live isStreamingTextByTab");
   assert.ok(!source.includes("hasAssistantTextStartedByTabRef"), "One-way latch must be removed so interim pauses re-show ThinkingDots");
 });
 
 test("PC-V1-DOTS-FIX: Delta arms stale timer and non-text boundaries clear streaming state", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes("armStreamStaleTimer(currentTabId)"), "Delta handler must arm staleness watchdog");
   assert.ok(source.includes("armStreamStaleTimer(requestTabId)"), "Legacy onFirstToken must arm staleness watchdog");
   for (const label of ['case "Status":', 'case "Reasoning":', 'case "ResetAnswer":', 'case "ToolResult":']) {
@@ -1576,12 +1576,12 @@ test("PC-V1-DOTS-FIX: Delta arms stale timer and non-text boundaries clear strea
 });
 
 test("MAC-UX-CHIPS-DOTS: empty chat tab renders starter chips when composer is empty", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('visible={currentTab?.type === "chat" && !isGenerating && (suggestedPromptsVisible || (!input.trim() && pendingImages.length === 0))}'), "SuggestedPromptsBar must show starter chips on empty composer in chat tabs");
 });
 
 test("MAC-UX-CHIPS-DOTS: suggested prompts are only preempted on user submit or explicit dismiss/select", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   // Both send paths (Rust engine + legacy) must clear visibility and reset the latch.
   const clearCount = (source.match(/setSuggestedPromptsVisible\(false\);\r?\n/g) || []).length;
   assert.ok(clearCount >= 2, "sendMessage paths must clear suggestedPromptsVisible on user submit");
@@ -1620,7 +1620,7 @@ test("PC-V1-COMPANION-WIRE: companionStateLabel returns non-empty pool strings d
 });
 
 test("PC-V1-COMPANION-WIRE: App.tsx passes isWriting into deriveCompanionState and guards isStale via activeTabRef", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes("isWriting: Boolean(isStreamingTextByTab[activeTab]),"), "App.tsx must pass live isStreamingTextByTab into deriveCompanionState");
   assert.ok(source.includes("activeTabRef.current !== requestTabId"), "isStale must compare activeTabRef.current against requestTabId");
   assert.ok(!source.includes("|| activeTab !== requestTabId;"), "stale closure comparison against raw activeTab must be removed");
@@ -1630,11 +1630,11 @@ test("PC-V1-COMPANION-WIRE: App.tsx passes isWriting into deriveCompanionState a
 
 // ---- MAC-W1B-2: Bridge UI warnings for blank stdio command & unsaved changes indicator ----
 test("MAC-W1B-2: App.tsx warns when stdio bridge target is blank/empty", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('Stdio command required — enter the full launch command (e.g., uv run ...)'), "App.tsx must show warning for blank stdio bridge target");
 });
 
 test("MAC-W1B-2: App.tsx shows unsaved bridge changes indicator next to Save button", async () => {
-  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
   assert.ok(source.includes('Unsaved bridge changes'), "App.tsx must show unsaved bridge changes indicator when dirty");
 });
