@@ -368,6 +368,11 @@ fn main() {
                     companion_store::save_companion_profile,
                     companion_store::save_companion_avatar,
                     companion_store::delete_companion_avatar,
+                    commands::list_paired_devices,
+                    commands::upsert_paired_device,
+                    commands::remove_paired_device,
+                    commands::probe_peer_card,
+                    commands::fetch_peer_snapshot_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
