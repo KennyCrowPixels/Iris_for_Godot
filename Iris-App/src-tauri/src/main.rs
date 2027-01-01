@@ -53,6 +53,8 @@ mod peer_mesh_routing;
 mod peer_mesh_capabilities;
 // Standalone peer-mesh health rollup summary helper (PC-23)
 mod peer_mesh_health_rollup;
+// Standalone peer-mesh HTTP client & baton fencing (PC-W2A)
+mod peer_mesh_client;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
