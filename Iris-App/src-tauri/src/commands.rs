@@ -13098,10 +13098,17 @@ pub async fn probe_paired_device(
 pub async fn discover_local_iris_peers(
   timeout_ms: Option<u64>,
 ) -> Result<Vec<crate::peer_discovery::DiscoveredPeer>, String> {
-  let timeout = timeout_ms.unwrap_or(1500);
-  tokio::task::spawn_blocking(move || crate::peer_discovery::discover_lan_peers(timeout))
-    .await
-    .map_err(|e| format!("Discovery task failed: {e}"))?
+  // PC-W3-NET: 2500 ms default browse window for slower mesh Wi-Fi multicast responses.
+  let timeout = timeout_ms.unwrap_or(crate::peer_discovery::DEFAULT_BROWSE_TIMEOUT_MS);
+  // PC-W3-NET: never list this machine under "Nearby on LAN" — pass the running
+  // controller's own LAN IP/port/device id so self entries are filtered out.
+  let (own_ip, own_port, own_device_id) = self::controller_server::own_controller_identity();
+  tokio::task::spawn_blocking(move || {
+    let peers = crate::peer_discovery::discover_lan_peers(timeout)?;
+    Ok(crate::peer_discovery::filter_out_self(peers, own_ip.as_deref(), own_port, own_device_id.as_deref()))
+  })
+  .await
+  .map_err(|e| format!("Discovery task failed: {e}"))?
 }
 
 #[tauri::command]

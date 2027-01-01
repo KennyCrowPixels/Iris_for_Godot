@@ -40,18 +40,38 @@ impl MdnsHandle {
     }
 }
 
-/// Advertise the companion server over mDNS so phones on the same Wi-Fi discover it automatically.
-/// The PIN is never advertised — only the service's existence and that pairing is required.
-fn start_mdns(port: u16) -> Option<MdnsHandle> {
-    let ip = lan_ipv4()?;
-    let daemon = ServiceDaemon::new().ok()?;
-    let host = format!("iris-companion-{port}.local.");
+/// PC-W3-NET: strip trailing dots and `_service._tcp`-style suffix artifacts so instance
+/// names render cleanly (no more "Iris Companion.").
+fn clean_instance_name(raw: &str) -> String {
+    let mut name = raw.trim().trim_end_matches('.').trim().to_string();
+    if let Some(idx) = name.find("._") {
+        name = name[..idx].trim().to_string();
+    }
+    if name.is_empty() { "Iris".into() } else { name }
+}
+
+/// PC-W3-NET: advertise the companion server over mDNS so phones on the same Wi-Fi discover
+/// it automatically. Registers the real LAN IPv4 address with non-secret TXT properties
+/// (api, requiresPin, name, deviceId); the PIN and bearer token are never advertised.
+/// Returns a descriptive error (surfaced in status `discoveryError`) instead of failing silently.
+fn start_mdns(port: u16, display_name: &str, device_id: &str) -> Result<MdnsHandle, String> {
+    let ip = lan_ipv4().ok_or("No LAN IPv4 interface available; cannot advertise over mDNS.")?;
+    let name = clean_instance_name(display_name);
+    let instance = name.replace([' ', ':'], "-");
+    let daemon = ServiceDaemon::new().map_err(|error| format!("mDNS daemon failed to start: {error}"))?;
+    let host = format!("{instance}.local.");
     let ip_str = ip.to_string();
-    let properties = [("api", "v1"), ("requiresPin", "true")];
-    let service = ServiceInfo::new(MDNS_SERVICE_TYPE, "Iris Companion", &host, ip_str.as_str(), port, &properties[..]).ok()?;
+    let properties = [
+        ("api", "v1"),
+        ("requiresPin", "true"),
+        ("name", name.as_str()),
+        ("deviceId", device_id),
+    ];
+    let service = ServiceInfo::new(MDNS_SERVICE_TYPE, &name, &host, ip_str.as_str(), port, &properties[..])
+        .map_err(|error| format!("mDNS service build failed: {error}"))?;
     let fullname = service.get_fullname().to_string();
-    daemon.register(service).ok()?;
-    Some(MdnsHandle { daemon, fullname })
+    daemon.register(service).map_err(|error| format!("mDNS registration failed: {error}"))?;
+    Ok(MdnsHandle { daemon, fullname })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -121,13 +141,75 @@ struct RunningServer {
     state: ControllerState,
     shutdown: oneshot::Sender<()>,
     endpoint: String,
+    /// PC-W3-NET: the mDNS handle stays alive for the server's whole lifetime and is
+    /// shut down cleanly in `stop_controller_server`; failures surface as `discoveryError`.
     mdns: Option<MdnsHandle>,
+    discovery_error: Option<String>,
 }
 
 static SERVER: OnceLock<tokio::sync::Mutex<Option<RunningServer>>> = OnceLock::new();
 static START_STOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn new_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
+
+/// PC-W3-NET: controller bearer token persistence. The token lives in
+/// `<app_data_dir>/controller_token.json` so restarting Iris (or stop/start of the
+/// server) reuses the same token. A fresh random token is generated only when the
+/// file is missing/empty/unreadable, or when `rotate_controller_token` overwrites it.
+/// The raw token is never logged.
+fn controller_token_path(dir: &std::path::Path) -> std::path::PathBuf { dir.join("controller_token.json") }
+
+/// Load the persisted token, generating and saving a fresh one when absent/empty/unreadable.
+pub fn load_or_create_controller_token(dir: &std::path::Path) -> Result<String, String> {
+    let path = controller_token_path(dir);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(token) = parsed.get("token").and_then(|t| t.as_str()) {
+                    if !token.trim().is_empty() { return Ok(token.trim().to_string()); }
+                }
+            }
+            // Corrupt/unreadable content: fall through and regenerate below.
+        }
+    }
+    let token = new_token();
+    save_controller_token(dir, &token)?;
+    Ok(token)
+}
+
+/// Persist a token to `<dir>/controller_token.json`, creating the directory if needed.
+pub fn save_controller_token(dir: &std::path::Path, token: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create app data dir: {e}"))?;
+    let body = serde_json::json!({ "token": token }).to_string();
+    std::fs::write(controller_token_path(dir), body).map_err(|e| format!("Could not write controller token file: {e}"))
+}
+
+/// Resolve the persisted token for a starting server (uses the Tauri app data dir).
+fn persistent_token_for_start(app: &tauri::AppHandle) -> String {
+    match app.path().app_data_dir() {
+        Ok(dir) => load_or_create_controller_token(&dir).unwrap_or_else(|_| new_token()),
+        Err(_) => new_token(),
+    }
+}
+
+/// PC-W3-NET: identity of the currently running controller (LAN IPv4, port, stable
+/// device id) so callers like `discover_local_iris_peers` can filter out self entries.
+/// Returns `(None, None, None)` when no controller server is running.
+pub fn own_controller_identity() -> (Option<String>, Option<u16>, Option<String>) {
+    let server = SERVER.get().map(|guard| guard.blocking_lock());
+    match server {
+        Some(guard) => {
+            let running = guard.as_ref();
+            (
+                lan_ipv4().map(|ip| ip.to_string()),
+                running.map(|r| r.state.config.port),
+                running.map(|r| r.state.device_id.clone()),
+            )
+        }
+        None => (None, None, None),
+    }
+}
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
     if headers.contains_key(axum::http::header::ORIGIN) { return false; }
@@ -529,6 +611,7 @@ fn status_value(server: Option<&RunningServer>) -> Value {
     match server {
         Some(server)=>json!({"running":server.state.enabled.load(Ordering::SeqCst),"endpoint":server.endpoint,"config":server.state.config,
             "lanIp":lan_ipv4().map(|ip|ip.to_string()),"discoverable":server.mdns.is_some(),
+            "discoveryError":server.discovery_error,
             "pin":server.state.pin.lock().map(|pin|pin.clone()).ok(),
             "pairingLocked":server.state.pair_attempts.load(Ordering::SeqCst)>=MAX_PAIR_ATTEMPTS,
             "jobs":server.state.jobs.lock().map(|jobs|jobs.values().cloned().collect::<Vec<_>>()).unwrap_or_default(),"apiVersion":"v1"}),
@@ -552,15 +635,34 @@ pub async fn start_controller_server(app: tauri::AppHandle, config: ControllerCo
     let endpoint=if config.bind_lan {
         format!("http://{}:{}",lan_ipv4().map(|ip|ip.to_string()).unwrap_or_else(||"0.0.0.0".into()),config.port)
     } else { format!("http://127.0.0.1:{}",config.port) };
-    let mdns=if config.bind_lan && config.discoverable { start_mdns(config.port) } else { None };
-    let state=ControllerState {app,token:Arc::new(Mutex::new(new_token())),config,jobs:Arc::new(Mutex::new(HashMap::new())),active:Arc::new(Semaphore::new(1)),enabled:Arc::new(AtomicBool::new(true)),pin:Arc::new(Mutex::new(new_pin())),pair_attempts:Arc::new(AtomicUsize::new(0)),device_id:uuid::Uuid::new_v4().simple().to_string(),dnd_mode:Arc::new(AtomicBool::new(false)),local_turn_active:Arc::new(AtomicBool::new(false))};
+    // PC-W3-NET: stable device id persisted alongside the token so mDNS TXT and self-filtering
+    // stay consistent across restarts.
+    let device_id = {
+        let dir = app.path().app_data_dir().map_err(|e| format!("App data dir unavailable: {e}"))?;
+        let path = dir.join("controller_device_id.txt");
+        let existing = std::fs::read_to_string(&path).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let had_existing = existing.is_some();
+        let id = existing.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        if !had_existing { let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &id)); }
+        id
+    };
+    // PC-W3-NET: reuse the persisted bearer token instead of minting a new one each start.
+    let token = persistent_token_for_start(&app);
+    // PC-W3-NET: capture mDNS failures for status instead of silently swallowing them.
+    let (mdns, discovery_error) = if config.bind_lan && config.discoverable {
+        match start_mdns(config.port, &config.resolved_device_name(), &device_id) {
+            Ok(handle) => (Some(handle), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else { (None, None) };
+    let state=ControllerState {app,token:Arc::new(Mutex::new(token)),config,jobs:Arc::new(Mutex::new(HashMap::new())),active:Arc::new(Semaphore::new(1)),enabled:Arc::new(AtomicBool::new(true)),pin:Arc::new(Mutex::new(new_pin())),pair_attempts:Arc::new(AtomicUsize::new(0)),device_id,dnd_mode:Arc::new(AtomicBool::new(false)),local_turn_active:Arc::new(AtomicBool::new(false))};
     let (shutdown,stopped)=oneshot::channel();
     let serving=state.clone();
     tauri::async_runtime::spawn(async move {
         let _=axum::serve(listener,router(serving.clone())).with_graceful_shutdown(async {let _=stopped.await;}).await;
         serving.enabled.store(false,Ordering::SeqCst);
     });
-    *server=Some(RunningServer{state,shutdown,endpoint,mdns});
+    *server=Some(RunningServer{state,shutdown,endpoint,mdns,discovery_error});
     Ok(status_value(server.as_ref()))
 }
 
@@ -595,7 +697,10 @@ pub async fn get_controller_token() -> Result<String,String> {
 pub async fn rotate_controller_token() -> Result<(),String> {
     let server=SERVER.get_or_init(Default::default).lock().await;
     let state=&server.as_ref().ok_or("Start the controller server first")?.state;
-    *state.token.lock().map_err(|_|"Token unavailable")?=new_token();
+    let token=new_token();
+    *state.token.lock().map_err(|_|"Token unavailable")?=token.clone();
+    // PC-W3-NET: rotate overwrites the persisted token on disk.
+    if let Ok(dir)=state.app.path().app_data_dir() { let _=save_controller_token(&dir,&token); }
     if let Ok(jobs)=state.jobs.lock() {for job in jobs.values().filter(|job|job.status=="running") {job.cancelled.store(true,Ordering::SeqCst);agent_executor::cancel(job.tab_id);}}
     Ok(())
 }
@@ -783,11 +888,45 @@ mod tests {
         assert_eq!(ids, vec!["q2", "q1", "active", "done"]);
     }
 
+    /// PC-W3-NET: token persistence round-trip — first load creates and saves,
+    /// second load reuses, rotate (save with a fresh token) replaces on disk.
+    #[test]
+    fn controller_token_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("iris-token-test-{}", uuid::Uuid::new_v4().simple()));
+        // Missing file → generates and saves.
+        let first = load_or_create_controller_token(&dir).expect("token created");
+        assert_eq!(first.len(), 64);
+        assert!(controller_token_path(&dir).exists());
+        // Second load reuses the same token.
+        let second = load_or_create_controller_token(&dir).expect("token reused");
+        assert_eq!(first, second);
+        // Rotate path: overwriting the file replaces the persisted token.
+        let rotated = new_token();
+        save_controller_token(&dir, &rotated).expect("rotate saved");
+        let third = load_or_create_controller_token(&dir).expect("rotated token loaded");
+        assert_eq!(third, rotated);
+        assert_ne!(first, third);
+        // Corrupt file → treated as unreadable, fresh token generated.
+        std::fs::write(controller_token_path(&dir), "not-json").unwrap();
+        let fourth = load_or_create_controller_token(&dir).expect("corrupt file recovers");
+        assert_eq!(fourth.len(), 64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PC-W3-NET: instance-name cleaning strips trailing dots and service-type suffixes.
+    #[test]
+    fn clean_instance_name_strips_trailing_dots_and_suffixes() {
+        assert_eq!(clean_instance_name("Iris Companion."), "Iris Companion");
+        assert_eq!(clean_instance_name("Iris._iris-companion._tcp.local."), "Iris");
+        assert_eq!(clean_instance_name("  Iris-PC  "), "Iris-PC");
+        assert_eq!(clean_instance_name(""), "Iris");
+    }
+
     #[test]
     #[ignore = "Requires LAN multicast; validates mDNS advertising/discovery on-device"]
     fn mdns_service_is_discoverable() {
         use mdns_sd::ServiceEvent;
-        let handle=start_mdns(1435).expect("mDNS should start when a LAN interface exists");
+        let handle=start_mdns(1435,"Iris-PC","test-device").expect("mDNS should start when a LAN interface exists");
         let browser=ServiceDaemon::new().expect("browser daemon");
         let receiver=browser.browse(MDNS_SERVICE_TYPE).expect("browse");
         let deadline=std::time::Instant::now()+Duration::from_secs(8);
