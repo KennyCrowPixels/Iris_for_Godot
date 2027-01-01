@@ -1360,11 +1360,42 @@ button {
 
 @keyframes tab-emission-pulse {
   0%, 100% {
-    opacity: calc(var(--emission, 0) * 0.6);
+    opacity: calc(var(--emission, 0) * 0.4);
   }
   50% {
     opacity: var(--emission, 0);
   }
+}
+
+/* MAC-W2B: Fix invisible tab emission highlight — ensure visible in both themes. */
+.tab-wrapper.emission-running {
+  position: relative;
+}
+
+.tab-wrapper.emission-running::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--app-accent, #6366f1);
+  animation: tab-emission-pulse 1.5s ease-in-out infinite;
+}
+
+.tab-wrapper.emission-complete {
+  position: relative;
+}
+
+.tab-wrapper.emission-complete::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--app-accent, #6366f1);
+  opacity: 1;
 }
 
 /* MAC-UX-EMISSION-LOG: Reasoning log modal framing */
