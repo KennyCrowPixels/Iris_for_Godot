@@ -1870,3 +1870,24 @@ test("MAC-W2D-2: App.css — .tab-list has padding-bottom and custom scrollbar",
   const hasThemedColors = source.includes("--app-border") || source.includes("--app-muted");
   assert.ok(hasThemedColors, "Scrollbar thumb must use themed colors (--app-border/--app-muted).");
 });
+
+test("MAC-W3A: PeerDevicesPanel Edit/LAN prefill and chat Devices popover", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const panel = readFileSync(new URL("../src/components/PeerDevicesPanel.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  assert.match(panel, /Save Device/);
+  assert.match(panel, /Update Device/);
+  assert.match(panel, />\s*Edit\s*</);
+  assert.match(panel, /Nearby on LAN/);
+  assert.match(panel, /Scan Network/);
+  assert.match(panel, /id\?:\s*string/);
+
+  assert.doesNotMatch(app, /"toggle_paired_device"/);
+  assert.match(app, /if \(!chatDevicesPanelOpen\) setChatBridgePanelOpen\(false\)/);
+  assert.match(app, /if \(!chatBridgePanelOpen\) setChatDevicesPanelOpen\(false\)/);
+  assert.match(app, /usePeerHeartbeatPolling\(/);
+  assert.match(app, /Object\.entries\(raw as Record<string, Record<string, any>>\)/);
+  assert.match(app, /const id = draft\.id \|\|/);
+});

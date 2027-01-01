@@ -3762,8 +3762,6 @@ function App() {
   const [chatDevicesPanelOpen, setChatDevicesPanelOpen] = useState(false);
   const [discoveredPeers, setDiscoveredPeers] = useState<Array<{ displayName: string; baseUrl: string; hostIp: string; port: number; apiVersion: string }>>([]);
   const [isScanningLan, setIsScanningLan] = useState(false);
-  // MAC-W3A: Background polling for peer device heartbeats.
-  const peerPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // PC-5: Smart prompt suggestions state.
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
@@ -10161,6 +10159,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }, [workspaceTab]);
 
+  // MAC-W3A: Poll peer heartbeats while Workspace -> Devices or chat Devices popover is open.
+  usePeerHeartbeatPolling(
+    tabs.find((t) => t.id === activeTab) ?? null,
+    workspaceTab,
+    chatDevicesPanelOpen,
+    setPeerCards
+  );
+
   // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
   async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
     try {
@@ -13052,7 +13058,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             {device.displayName}
                           </div>
                           <div style={{ fontSize: 10, color: isLightMode ? "#4b627a" : "#9fb2c9", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {online ? "Online · Ready" : "Offline"}
+                            {online ? (card?.busyWithLocalUser ? "Busy (local user)" : card?.state === "busy" || card?.state === "working" ? "Working" : "Online · Ready") : "Offline"}
                           </div>
                         </div>
                         <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
@@ -13062,10 +13068,20 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                             onChange={(e) => void (async () => {
                               setPeerBusyDeviceId(device.id);
                               try {
-                                const updated = await invoke<import("./lib/peerDevices").PairedDevice>("toggle_paired_device", { deviceId: device.id, enabled: e.target.checked });
-                                setPairedDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-                              } catch {
-                                // Ignore toggle failures in the compact popover.
+                                const updated = await invoke("upsert_paired_device", {
+                                  device: {
+                                    id: device.id,
+                                    displayName: device.displayName,
+                                    baseUrl: device.baseUrl,
+                                    trustMode: toBackendTrustMode(device.trustMode),
+                                    enabled: e.target.checked,
+                                    defaultRoleIds: device.defaultRoleIds || [],
+                                  },
+                                  token: null,
+                                });
+                                setPairedDevices(normalizePeerDevicesFromBackend(updated));
+                              } catch (err) {
+                                showRuntimeToast(`Could not update device: ${err instanceof Error ? err.message : String(err)}`);
                               } finally {
                                 setPeerBusyDeviceId(null);
                               }
@@ -16958,20 +16974,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 }}
                 onAddDevice={async (draft) => {
                   const slug = draft.displayName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "iris-peer";
-                  const id = `${slug}-${Date.now().toString(36)}`;
+                  const existing = draft.id ? pairedDevices.find((d) => d.id === draft.id) : undefined;
+                  const id = draft.id || `${slug}-${Date.now().toString(36)}`;
                   const saved = await invoke("upsert_paired_device", {
                     device: {
                       id,
                       displayName: draft.displayName,
                       baseUrl: draft.baseUrl,
                       trustMode: toBackendTrustMode(draft.trustMode),
-                      enabled: true,
-                      defaultRoleIds: [],
+                      enabled: existing ? existing.enabled : true,
+                      defaultRoleIds: existing?.defaultRoleIds || [],
                     },
                     token: draft.token || null,
                   });
                   setPairedDevices(normalizePeerDevicesFromBackend(saved));
-                  showRuntimeToast(`Saved paired device "${draft.displayName}".`);
+                  showRuntimeToast(`${draft.id ? "Updated" : "Saved"} paired device "${draft.displayName}".`);
                 }}
                 onRemoveDevice={async (deviceId) => {
                   try {
@@ -17842,7 +17859,7 @@ export function usePeerHeartbeatPolling(
 
   useEffect(() => {
     const devicesTabOpen = currentTab?.type === "workspace" && workspaceTab === "Devices";
-    const shouldPoll = devicesTabOpen || chatDevicesPanelOpen;
+    const shouldPoll = devicesTabOpen || (currentTab?.type === "chat" && chatDevicesPanelOpen);
 
     if (!shouldPoll) {
       // Stop polling when panels close.
@@ -17855,13 +17872,20 @@ export function usePeerHeartbeatPolling(
 
     async function pollPeers() {
       try {
-        const raw = await invoke<Array<Record<string, any>>>("probe_all_paired_devices");
-        if (Array.isArray(raw)) {
+        const raw = await invoke<unknown>("probe_all_paired_devices");
+        const entries: Array<[string, Record<string, any>]> =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? Object.entries(raw as Record<string, Record<string, any>>)
+            : Array.isArray(raw)
+              ? raw
+                  .map((p: any) => [String(p?.deviceId ?? p?.device_id ?? ""), p] as [string, Record<string, any>])
+                  .filter(([id]) => Boolean(id))
+              : [];
+        if (entries.length > 0) {
           setPeerCards((prev) => {
             const next = { ...prev };
-            for (const p of raw) {
-              const deviceId = String(p.deviceId || p.device_id || "");
-              if (!deviceId) continue;
+            for (const [deviceId, p] of entries) {
+              if (!deviceId || !p || typeof p !== "object") continue;
               const stateRaw = String(p.state ?? "idle").toLowerCase();
               const cardState: PeerHeartbeatCard["state"] =
                 stateRaw === "busy" || stateRaw === "working"
@@ -17871,8 +17895,8 @@ export function usePeerHeartbeatPolling(
                     : "idle";
               next[deviceId] = {
                 deviceId,
-                displayName: String(p.displayName || p.display_name || ""),
-                online: p.online !== false,
+                displayName: String(p.displayName ?? p.display_name ?? prev[deviceId]?.displayName ?? ""),
+                online: p.online === true,
                 state: cardState,
                 busyWithLocalUser: Boolean(p.busyWithLocalUser ?? p.busy_with_local_user ?? false),
                 activeModel: p.activeModel ?? p.active_model ?? undefined,

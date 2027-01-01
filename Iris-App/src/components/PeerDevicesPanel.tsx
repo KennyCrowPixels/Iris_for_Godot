@@ -8,7 +8,7 @@ export interface PeerDevicesPanelProps {
   policy: PeerPolicySettings;
   busyDeviceId?: string | null;
   onTogglePolicy: (field: keyof PeerPolicySettings) => void;
-  onAddDevice: (device: { displayName: string; baseUrl: string; trustMode: PeerTrustMode; token?: string }) => Promise<void> | void;
+  onAddDevice: (device: { id?: string; displayName: string; baseUrl: string; trustMode: PeerTrustMode; token?: string }) => Promise<void> | void;
   onRemoveDevice: (deviceId: string) => void;
   onToggleEnabled: (deviceId: string, enabled: boolean) => void;
   onChangeTrustMode: (deviceId: string, mode: PeerTrustMode) => void;
@@ -48,27 +48,14 @@ export function PeerDevicesPanel({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
-    // When editing, only validate name and URL; token is optional.
-    if (editingDeviceId) {
-      if (!draftName.trim()) {
-        setValidationError("Display Name is required.");
-        return;
-      }
-      if (!draftUrl.trim()) {
-        setValidationError("Base URL is required.");
-        return;
-      }
-    } else {
-      const error = validatePairedDeviceDraft({
-        displayName: draftName,
-        baseUrl: draftUrl,
-        token: draftToken || undefined
-      });
-
-      if (error) {
-        setValidationError(error);
-        return;
-      }
+    const error = validatePairedDeviceDraft({
+      displayName: draftName,
+      baseUrl: draftUrl,
+      token: draftToken || undefined
+    });
+    if (error) {
+      setValidationError(error);
+      return;
     }
 
     setValidationError(null);
