@@ -285,6 +285,9 @@ fn router(state: ControllerState) -> Router {
         // PC-W2A: peer-mesh endpoints on port 1435, behind the same bearer auth.
         .route("/api/peer/card",get(peer_card)).route("/api/peer/snapshot",get(peer_snapshot))
         .route("/api/peer/delegate",post(peer_delegate))
+        // PC-W2C-1: dynamic peer work queue endpoints on port 1435.
+        .route("/api/peer/queue",get(peer_queue_list).post(peer_queue_enqueue))
+        .route("/api/peer/queue/reorder",post(peer_queue_reorder))
         .layer(middleware::from_fn_with_state(state.clone(),authenticate));
     // Public bootstrap routes: discovery ping and PIN pairing (the phone has no token yet).
     let public = Router::new().route("/v1/ping",get(ping)).route("/v1/pair",post(pair));
@@ -402,6 +405,121 @@ async fn peer_delegate(State(state): State<ControllerState>, Json(body): Json<Pe
         "branch":body.branch,
     });
     (StatusCode::ACCEPTED, Json(queued)).into_response()
+}
+
+/// PC-W2C-1: resolve the persisted queue path `<app_data_dir>/peer_work_queue.json`.
+fn peer_queue_path(state: &ControllerState) -> Result<std::path::PathBuf, Response> {
+    state.app.path().app_data_dir()
+        .map(|dir| dir.join(crate::peer_work_queue::QUEUE_FILENAME))
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("App data dir unavailable: {error}")))
+}
+
+/// PC-W2C-1: `GET /api/peer/queue` — return the current dynamic peer work queue.
+async fn peer_queue_list(State(state): State<ControllerState>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    let path = match peer_queue_path(&state) { Ok(path) => path, Err(error) => return error };
+    match crate::peer_work_queue::load_queue_from(&path) {
+        Ok(items) => Json(json!({
+            "queue": items,
+            "length": items.len(),
+            "maxHops": crate::peer_work_queue::MAX_ITEM_HOPS,
+        })).into_response(),
+        Err(reason) => api_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PeerQueueEnqueueRequest {
+    id: String,
+    title: String,
+    objective: String,
+    kind: crate::peer_work_queue::PeerWorkKind,
+    #[serde(default)]
+    priority: i32,
+    from_device_id: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    spec_path: Option<String>,
+    #[serde(default)]
+    hop_count: u8,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// PC-W2C-1: `POST /api/peer/queue` — validate the hop budget (422 if > 3),
+/// enqueue the item, persist, and return the item plus the new queue length.
+async fn peer_queue_enqueue(State(state): State<ControllerState>, Json(body): Json<PeerQueueEnqueueRequest>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    if let Err(error) = require_scope(&state, true) { return error; }
+    if body.objective.trim().is_empty() { return api_error(StatusCode::UNPROCESSABLE_ENTITY,"Queue item objective must not be empty"); }
+    if body.hop_count > crate::peer_work_queue::MAX_ITEM_HOPS {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, format!("hop budget exceeded: item carries {} hops, limit {}", body.hop_count, crate::peer_work_queue::MAX_ITEM_HOPS));
+    }
+    let path = match peer_queue_path(&state) { Ok(path) => path, Err(error) => return error };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut items = match crate::peer_work_queue::load_queue_from(&path) {
+        Ok(items) => items,
+        Err(reason) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
+    let item = crate::peer_work_queue::PeerWorkItem {
+        id: body.id.trim().to_string(),
+        title: body.title.trim().to_string(),
+        objective: body.objective.trim().to_string(),
+        kind: body.kind,
+        status: crate::peer_work_queue::PeerWorkStatus::Queued,
+        priority: body.priority,
+        from_device_id: body.from_device_id,
+        branch: body.branch,
+        spec_path: body.spec_path,
+        hop_count: body.hop_count,
+        created_at_epoch_secs: now,
+        updated_at_epoch_secs: now,
+        notes: body.notes,
+    };
+    if let Err(reason) = crate::peer_work_queue::enqueue_item(&mut items, item.clone()) {
+        let status = if reason.contains("duplicate") { StatusCode::CONFLICT } else { StatusCode::UNPROCESSABLE_ENTITY };
+        return api_error(status, reason);
+    }
+    if let Err(reason) = crate::peer_work_queue::save_queue_to(&path, &items) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, reason);
+    }
+    (StatusCode::ACCEPTED, Json(json!({
+        "accepted": true,
+        "item": item,
+        "length": items.len(),
+    }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PeerQueueReorderRequest {
+    ordered_ids: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// PC-W2C-1: `POST /api/peer/queue/reorder` — reorder only `queued` items,
+/// persist, and return the resulting queue.
+async fn peer_queue_reorder(State(state): State<ControllerState>, Json(body): Json<PeerQueueReorderRequest>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    if let Err(error) = require_scope(&state, true) { return error; }
+    let path = match peer_queue_path(&state) { Ok(path) => path, Err(error) => return error };
+    let mut items = match crate::peer_work_queue::load_queue_from(&path) {
+        Ok(items) => items,
+        Err(reason) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, reason),
+    };
+    let reason = body.reason.as_deref().unwrap_or("unspecified").to_string();
+    let summary = crate::peer_work_queue::reorder_queued_items(&mut items, &body.ordered_ids, &reason);
+    if let Err(reason) = crate::peer_work_queue::save_queue_to(&path, &items) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, reason);
+    }
+    Json(json!({
+        "queue": items,
+        "length": items.len(),
+        "summary": summary,
+    })).into_response()
 }
 
 fn status_value(server: Option<&RunningServer>) -> Value {
@@ -616,6 +734,50 @@ mod tests {
         // Payload validation: unknown fields are rejected.
         assert!(serde_json::from_value::<PeerDelegateRequest>(json!({"objective":"x","roleIds":[],"hopCount":1,"fromDeviceId":"d"})).is_ok());
         assert!(serde_json::from_value::<PeerDelegateRequest>(json!({"objective":"x","roleIds":[],"hopCount":1,"fromDeviceId":"d","bogus":1})).is_err());
+    }
+
+    /// PC-W2C-1: enqueue accepts valid items and rejects over-budget hops (HTTP 422 path).
+    #[test]
+    fn peer_queue_enqueue_and_hop_rejection() {
+        use crate::peer_work_queue::{enqueue_item, PeerWorkItem, PeerWorkKind, PeerWorkStatus, MAX_ITEM_HOPS};
+        let mut items = Vec::new();
+        let item = PeerWorkItem {
+            id: "job-1".into(), title: "Build".into(), objective: "compile".into(),
+            kind: PeerWorkKind::Build, status: PeerWorkStatus::Queued, priority: 1,
+            from_device_id: "mac-1".into(), branch: None, spec_path: None,
+            hop_count: 1, created_at_epoch_secs: 10, updated_at_epoch_secs: 10, notes: None,
+        };
+        enqueue_item(&mut items, item.clone()).unwrap();
+        assert_eq!(items.len(), 1);
+        // Duplicate id rejected.
+        assert!(enqueue_item(&mut items, item.clone()).is_err());
+        // Over-budget hop count rejected.
+        let mut bad = item;
+        bad.id = "job-2".into();
+        bad.hop_count = MAX_ITEM_HOPS + 1;
+        assert!(enqueue_item(&mut items, bad).unwrap_err().contains("hop budget"));
+        assert_eq!(items.len(), 1);
+    }
+
+    /// PC-W2C-1: reorder only touches queued items; active/done items stay put.
+    #[test]
+    fn peer_queue_reorder_preserves_active_items() {
+        use crate::peer_work_queue::{reorder_queued_items, PeerWorkItem, PeerWorkKind, PeerWorkStatus};
+        let mk = |id: &str, status: PeerWorkStatus| PeerWorkItem {
+            id: id.into(), title: id.into(), objective: "x".into(),
+            kind: PeerWorkKind::Review, status, priority: 0,
+            from_device_id: "pc-1".into(), branch: None, spec_path: None,
+            hop_count: 0, created_at_epoch_secs: 1, updated_at_epoch_secs: 1, notes: None,
+        };
+        let mut items = vec![
+            mk("q1", PeerWorkStatus::Queued),
+            mk("active", PeerWorkStatus::InProgress),
+            mk("q2", PeerWorkStatus::Queued),
+            mk("done", PeerWorkStatus::Done),
+        ];
+        reorder_queued_items(&mut items, &["q2".into()], "bump");
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["q2", "q1", "active", "done"]);
     }
 
     #[test]

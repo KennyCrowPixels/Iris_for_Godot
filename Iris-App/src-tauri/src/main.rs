@@ -55,6 +55,8 @@ mod peer_mesh_capabilities;
 mod peer_mesh_health_rollup;
 // Standalone peer-mesh HTTP client & baton fencing (PC-W2A)
 mod peer_mesh_client;
+// Standalone dynamic peer work queue (PC-W2C-1)
+mod peer_work_queue;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
