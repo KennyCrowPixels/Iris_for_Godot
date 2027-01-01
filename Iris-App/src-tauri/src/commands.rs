@@ -13274,6 +13274,24 @@ fn sanitize_quip(raw: &str, max_chars: usize) -> String {
   }
 }
 
+// PC-W3-QUIP: Resolve the Fast Helper chat endpoint from the configured base URL.
+// Pure (no I/O): returns (url, is_openai_compatible).
+// - A base URL that already targets `/chat/completions` is used as-is.
+// - A base URL ending in `/v1` (or containing `/v1/`) is treated as an
+//   OpenAI-compatible server and gets `/chat/completions` appended.
+// - Anything else (bare Ollama host) is treated as Ollama and gets `/api/chat`.
+// Trailing slashes are trimmed cleanly in all cases.
+fn resolve_fast_helper_chat_url(base_url: &str) -> (String, bool) {
+  let trimmed = base_url.trim().trim_end_matches('/');
+  if trimmed.ends_with("/chat/completions") {
+    return (trimmed.to_string(), true);
+  }
+  if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {
+    return (format!("{trimmed}/chat/completions"), true);
+  }
+  (format!("{trimmed}/api/chat"), false)
+}
+
 #[tauri::command]
 pub async fn generate_companion_quip(
   app: tauri::AppHandle,
@@ -13300,6 +13318,8 @@ pub async fn generate_companion_quip(
     "You are {name}, a cheerful playful robot companion. Reply with exactly one short sentence (max 12 words), in the style of a friendly cartoon robot. No quotes, no markdown, no lists."
   );
   let user_prompt = format!("The companion is in phase {phase}, current step: {step}. Say one tiny quip about it.");
+  // Single payload works for both Ollama `/api/chat` and OpenAI-compatible
+  // `/v1/chat/completions` (both accept model/messages/max_tokens/temperature/stream).
   let payload = serde_json::json!({
     "model": model,
     "messages": [
@@ -13310,19 +13330,23 @@ pub async fn generate_companion_quip(
     "temperature": 0.5,
     "stream": false,
   });
-  let client = match reqwest::Client::builder().timeout(Duration::from_secs(3)).build() {
-    Ok(client) => client,
-    Err(_) => return Ok(None),
-  };
-  let timeout = Duration::from_secs(3);
-  let response = match tokio::time::timeout(timeout, client.post(format!("{base_url}/api/chat")).json(&payload).send()).await {
-    Ok(Ok(resp)) => resp,
-    _ => return Ok(None),
-  };
-  let json: Value = match response.json().await {
-    Ok(json) => json,
-    Err(_) => return Ok(None),
-  };
+  let (url, _is_openai) = resolve_fast_helper_chat_url(&base_url);
+  let timeout = Duration::from_secs(8);
+  let client = reqwest::Client::builder()
+    .timeout(timeout)
+    .build()
+    .map_err(|e| format!("Fast Helper client error: {e}"))?;
+  let response = tokio::time::timeout(timeout, client.post(&url).json(&payload).send())
+    .await
+    .map_err(|_| "Fast Helper request timed out after 8s".to_string())?
+    .map_err(|e| format!("Fast Helper request failed: {e}"))?;
+  if !response.status().is_success() {
+    return Err(format!("Fast Helper returned HTTP {}", response.status()));
+  }
+  let json: Value = response
+    .json()
+    .await
+    .map_err(|e| format!("Fast Helper returned invalid JSON: {e}"))?;
   let raw = json
     .pointer("/message/content")
     .and_then(Value::as_str)
@@ -13330,9 +13354,59 @@ pub async fn generate_companion_quip(
     .unwrap_or("");
   let quip = sanitize_quip(raw, 90);
   if quip.is_empty() {
-    return Ok(None);
+    return Err("Fast Helper returned an empty quip".to_string());
   }
   Ok(Some(quip))
+}
+
+// PC-W3-QUIP: pure unit tests for Fast Helper endpoint resolution.
+#[cfg(test)]
+mod pc_w3_quip_tests {
+  use super::*;
+
+  #[test]
+  fn fast_helper_bare_ollama_base_gets_api_chat() {
+    let (url, openai) = resolve_fast_helper_chat_url("http://127.0.0.1:11434");
+    assert_eq!(url, "http://127.0.0.1:11434/api/chat");
+    assert!(!openai);
+  }
+
+  #[test]
+  fn fast_helper_trailing_slashes_trimmed_cleanly() {
+    let (url, _) = resolve_fast_helper_chat_url("http://127.0.0.1:11434/");
+    assert_eq!(url, "http://127.0.0.1:11434/api/chat");
+    let (url, _) = resolve_fast_helper_chat_url("http://host:11434///");
+    assert_eq!(url, "http://host:11434/api/chat");
+    let (url, _) = resolve_fast_helper_chat_url("  http://127.0.0.1:11434  ");
+    assert_eq!(url, "http://127.0.0.1:11434/api/chat");
+  }
+
+  #[test]
+  fn fast_helper_openai_v1_suffix_gets_chat_completions() {
+    let (url, openai) = resolve_fast_helper_chat_url("https://api.example.com/v1");
+    assert_eq!(url, "https://api.example.com/v1/chat/completions");
+    assert!(openai);
+    let (url, openai) = resolve_fast_helper_chat_url("https://api.example.com/v1/");
+    assert_eq!(url, "https://api.example.com/v1/chat/completions");
+    assert!(openai);
+  }
+
+  #[test]
+  fn fast_helper_full_chat_completions_url_passthrough() {
+    let (url, openai) = resolve_fast_helper_chat_url("https://api.example.com/v1/chat/completions");
+    assert_eq!(url, "https://api.example.com/v1/chat/completions");
+    assert!(openai);
+    let (url, openai) = resolve_fast_helper_chat_url("https://api.example.com/v1/chat/completions/");
+    assert_eq!(url, "https://api.example.com/v1/chat/completions");
+    assert!(openai);
+  }
+
+  #[test]
+  fn fast_helper_embedded_v1_path_treated_as_openai() {
+    let (url, openai) = resolve_fast_helper_chat_url("https://proxy.local/llm/v1");
+    assert_eq!(url, "https://proxy.local/llm/v1/chat/completions");
+    assert!(openai);
+  }
 }
 
 // PC-W2C-2: unit tests for quip sanitization/truncation and queue command logic.
