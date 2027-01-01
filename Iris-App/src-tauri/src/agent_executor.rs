@@ -3923,27 +3923,42 @@ pub(super) async fn run(
                                     });
                                 }
                             }
-                            // PC-4: Adversarial vision critique for screenshot tools (best-effort, non-fatal).
+                            // PC-4: Live adversarial vision critique for screenshot tools (best-effort, non-fatal).
                             let mut critique_suffix = String::new();
-                            if tool_result.ok && crate::vision_critique::is_visual_capture_tool(&dispatch_tool, None) {
+                            let inner_mcp_tool = (dispatch_tool == "call_project_tool")
+                                .then(|| dispatch_args.get("tool_name").and_then(Value::as_str))
+                                .flatten();
+                            if tool_result.ok && crate::vision_critique::is_visual_capture_tool(&dispatch_tool, inner_mcp_tool) {
                                 let images = crate::vision_critique::extract_base64_images_from_tool_result(&tool_result.value);
                                 if !images.is_empty() {
-                                    // Run a single lightweight adversarial critique pass.
                                     let critique_prompt = crate::vision_critique::build_adversarial_critique_prompt(
-                                        &task.goal,
+                                        &excerpt(&task.goal, 2000),
                                         &trace_label,
                                     );
-                                    // For now, we'll just log the verdict. Full vision model integration
-                                    // would require calling the LLM with the image data here.
-                                    // This is a placeholder for the critique infrastructure.
-                                    record_reasoning(window, event_name, &mut task,
-                                        &format!("Vision QA: captured {} image(s) via {trace_label}", images.len()));
-                                    
-                                    // If we had a vision model available, we would:
-                                    // 1. Call the LLM with critique_prompt + image data
-                                    // 2. Parse the response with parse_visual_audit_report
-                                    // 3. If !report.passed, append format_critique_for_agent to result_text
-                                    // For now, we'll just note that the infrastructure is in place.
+                                    match consult_model(app, "vision", &critique_prompt, &images, &control, &setup_flags.inference_provider).await {
+                                        Ok(val) => {
+                                            let raw = val.get("content").and_then(Value::as_str).unwrap_or("");
+                                            let report = crate::vision_critique::parse_visual_audit_report(raw);
+                                            let status_label = if report.passed { "PASS" } else { "BLOCKED" };
+                                            record_reasoning(
+                                                window,
+                                                event_name,
+                                                &mut task,
+                                                &format!("Vision QA ({status_label}): captured {} image(s) via {trace_label} — {}", images.len(), excerpt(&report.summary, 200)),
+                                            );
+                                            critique_suffix = format!("\n\n{}", crate::vision_critique::format_critique_for_agent(&trace_label, &report));
+                                        }
+                                        Err(err) => {
+                                            let err_excerpt = excerpt(&err, 160);
+                                            record_reasoning(
+                                                window,
+                                                event_name,
+                                                &mut task,
+                                                &format!("Vision QA unavailable ({err_excerpt}) for {trace_label} ({} image(s) captured).", images.len()),
+                                            );
+                                            critique_suffix = format!("\n\n[Vision QA via {trace_label}] UNAVAILABLE: {err_excerpt}. Do NOT claim visual verification passed from pixels you did not inspect.");
+                                        }
+                                    }
                                 }
                             }
                             

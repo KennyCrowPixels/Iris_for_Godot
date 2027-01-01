@@ -546,10 +546,17 @@ fn sanitize_tool_schema(node: &mut Value) {
                 }
             }
 
-            // Recurse into child values, but NOT into nested "properties" maps
-            // (those are schema property definitions, not schema objects to sanitize)
+            // Recurse into child schemas. For "properties" / "$defs" / "definitions" /
+            // "patternProperties", skip INT_KEYS on the map itself (so a property named
+            // "minItems" is preserved), but DO recurse into each entry's sub-schema.
             for (k, v) in map.iter_mut() {
-                if k != "properties" {
+                if matches!(k.as_str(), "properties" | "patternProperties" | "$defs" | "definitions") {
+                    if let Value::Object(entries) = v {
+                        for sub_schema in entries.values_mut() {
+                            sanitize_tool_schema(sub_schema);
+                        }
+                    }
+                } else {
                     sanitize_tool_schema(v);
                 }
             }
@@ -1240,9 +1247,47 @@ mod tests {
         // invalid values stripped
         assert!(params.get("maxLength").is_none());
         assert!(params.get("minProperties").is_none());
-        // nested "properties" map untouched (its key named minItems is not a schema constraint)
+        // literal property named "minItems" stays untouched (scalar, not a schema object),
+        // while nested property sub-schemas DO get sanitized (1.5 -> stripped).
         assert_eq!(params["properties"]["minItems"], json!(1.0));
-        assert_eq!(params["properties"]["arg1"]["minItems"], json!(1.5));
+        assert!(params["properties"]["arg1"].get("minItems").is_none());
+    }
+
+    #[test]
+    fn test_convert_tools_sanitizes_nested_oneof_properties_min_items() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "simulate_input",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commands": {
+                            "type": "array",
+                            "items": {
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "actions": {
+                                                "type": "array",
+                                                "items": { "type": "string" },
+                                                "minItems": 1.0
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        })];
+
+        let result = convert_tools_to_openai(&tools).unwrap();
+        let min_items = &result[0]["function"]["parameters"]["properties"]["commands"]["items"]["oneOf"][0]["properties"]["actions"]["minItems"];
+        assert_eq!(min_items, &json!(1));
+        assert!(min_items.is_u64());
     }
 
     // PC-W1A: SSE error payload detection extracts the error string cleanly.
