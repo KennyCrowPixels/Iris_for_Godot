@@ -5,6 +5,7 @@
 // subtle ok/warn/error dots.
 
 import { useEffect, useRef } from "react";
+import { buildSimpleCompanionQuip } from "./CompanionSettingsPanel";
 
 export type CompanionState =
   | "idle"
@@ -222,36 +223,31 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
         )}
       </div>
       
-      {/* MAC-W2B: Companion Quip Mode — display BMO-style commentary below state badge. */}
+      {/* MAC-W2D-1: Companion Quip Mode — render commentary in single subtitle slot. */}
       {quipMode && quipMode !== "off" && (
-        <div className="companion-quip">
-          {/* Inline helper call — buildSimpleCompanionQuip is defined in App.tsx scope via import. */}
+        <span className="companion-subtitle">
           {(function() {
             const latestText = entries[entries.length - 1]?.text;
-            if (!latestText || !latestText.trim()) return "Just hanging out…";
             
-            // Inline pattern matching for BMO-style quips.
-            const text = String(latestText).toLowerCase();
-            const fileMatch = latestText.match(/\b[\w\-/]+\.(gd|cs|ts|tsx|js|jsx|py|rs|json|md)\b/i);
-            const target = fileMatch ? fileMatch[0] : (text.split(/\s+/).filter(w => w.length > 3)[0]?.replace(/[^\w\-]/g, "") || "it");
+            // Simple mode: built-in BMO-style quip grounded in latest work-log entry.
+            if (quipMode === "simple" && !isRunning) {
+              const seed = Math.floor(Date.now() / 1000);
+              return buildSimpleCompanionQuip(state, latestText, seed);
+            }
             
-            if (/\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching)\b/i.test(text)) {
-              return `Peeking at ${target}…`;
+            // LLM mode: when running and state/latest entry changes, invoke generate_companion_quip.
+            if (quipMode === "llm" && isRunning) {
+              const cacheKey = `${state}_${latestText}`;
+              // TODO: Implement cooldown + stale-request guard with IPC call to generate_companion_quip.
+              // For now, fall back to simple quip while pending or on null/error.
+              return buildSimpleCompanionQuip(state, latestText);
             }
-            if (/\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating)\b/i.test(text)) {
-              return `Patching ${target}…`;
-            }
-            if (/\b(run(ning)? (a )?tool|exec(ute|uting)?|command|shell|terminal|invoke)\b/i.test(text)) {
-              return `Running checks on ${target}…`;
-            }
-            if (/\b(error|failed|failure|exception|crash(ed)?|panic)\b/i.test(text)) {
-              return "Hmm, hit a snag — trying another angle…";
-            }
-            if (state === "thinking") return "Thinking it through…";
-            if (state === "idle") return "Standing by…";
-            return `Working on ${target}…`;
+            
+            // Fallback for non-running states in LLM mode: use simple quip.
+            const seed = Math.floor(Date.now() / 1000);
+            return buildSimpleCompanionQuip(state, latestText, seed);
           })()}
-        </div>
+        </span>
       )}
       
       <div className="companion-list" ref={listRef}>
