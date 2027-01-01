@@ -374,6 +374,7 @@ fn main() {
                     commands::upsert_paired_device,
                     commands::remove_paired_device,
                     commands::probe_peer_card,
+                    commands::probe_paired_device,
                     commands::fetch_peer_snapshot_cmd,
                     commands::list_peer_work_queue,
                     commands::enqueue_peer_work_item,

@@ -71,6 +71,42 @@ import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/rep
 import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
 import { startTabEmission, completeTabEmission, clearTabEmission, computeTabEmission, isNonModifierKey, type TabEmissionState } from "./lib/tabActivity";
 import { PeerDevicesPanel } from "./components/PeerDevicesPanel";
+import type { PeerHeartbeatCard, PeerTrustMode } from "./lib/peerDevices";
+
+function toBackendTrustMode(mode: PeerTrustMode): "trusted" | "verified" | "untrusted" {
+  if (mode === "delegated_autopilot") return "trusted";
+  if (mode === "ask_locally") return "verified";
+  return "untrusted";
+}
+
+function fromBackendTrustMode(mode: unknown): PeerTrustMode {
+  if (mode === "trusted" || mode === "delegated_autopilot") return "delegated_autopilot";
+  if (mode === "verified" || mode === "ask_locally") return "ask_locally";
+  return "read_only";
+}
+
+function normalizePeerDevicesFromBackend(raw: unknown): Array<{
+  id: string;
+  displayName: string;
+  baseUrl: string;
+  trustMode: PeerTrustMode;
+  enabled: boolean;
+  defaultRoleIds: string[];
+}> {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((d: any) => ({
+      id: String(d?.id ?? ""),
+      displayName: String(d?.displayName ?? d?.display_name ?? ""),
+      baseUrl: String(d?.baseUrl ?? d?.base_url ?? ""),
+      trustMode: fromBackendTrustMode(d?.trustMode ?? d?.trust_mode),
+      enabled: Boolean(d?.enabled ?? true),
+      defaultRoleIds: Array.isArray(d?.defaultRoleIds ?? d?.default_role_ids)
+        ? (d.defaultRoleIds ?? d.default_role_ids)
+        : [],
+    }))
+    .filter((d) => d.id && d.baseUrl);
+}
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
@@ -3719,6 +3755,9 @@ function App() {
   const [tabProjectMap, setTabProjectMap] = useState<Record<number, string | null>>({});
   // MAC-W2B: Paired devices state for multi-device collaboration.
   const [pairedDevices, setPairedDevices] = useState<import("./lib/peerDevices").PairedDevice[]>([]);
+  const [peerCards, setPeerCards] = useState<Record<string, PeerHeartbeatCard>>({});
+  const [peerBusyDeviceId, setPeerBusyDeviceId] = useState<string | null>(null);
+  const [peerPolicy, setPeerPolicy] = useState<{ localUserPriority: boolean; dndMode: boolean }>({ localUserPriority: true, dndMode: false });
   // PC-5: Smart prompt suggestions state.
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
@@ -5306,6 +5345,12 @@ function App() {
           }
           if (Number.isFinite(flags?.testingConfidenceThreshold)) {
             setPermissionSettings((prev) => ({ ...prev, testingConfidenceThreshold: clampScore(Number(flags.testingConfidenceThreshold)) }));
+          }
+          if (typeof flags?.localUserPriority === "boolean" || typeof flags?.dndMode === "boolean") {
+            setPeerPolicy((prev) => ({
+              localUserPriority: typeof flags?.localUserPriority === "boolean" ? flags.localUserPriority : prev.localUserPriority,
+              dndMode: typeof flags?.dndMode === "boolean" ? flags.dndMode : prev.dndMode,
+            }));
           }
           if (typeof flags?.autoApproveEnabled === "boolean") {
             setPermissionSettings((prev) => ({ ...prev, autoApproveEnabled: !!flags.autoApproveEnabled }));
@@ -10074,7 +10119,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
   useEffect(() => {
     if (workspaceTab === "Devices") {
       void invoke("list_paired_devices").then((devices) => {
-        setPairedDevices(Array.isArray(devices) ? devices : []);
+        setPairedDevices(normalizePeerDevicesFromBackend(devices));
       }).catch(() => {
         // Silently ignore errors — panel will show empty state.
       });
@@ -16782,63 +16827,141 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               {/* MAC-W2B: Mount PeerDevicesPanel for paired device management. */}
               <PeerDevicesPanel
                 devices={pairedDevices}
-                cards={{}}
-                policy={{ localUserPriority: false, dndMode: false }}
-                busyDeviceId={null}
-                onTogglePolicy={(field) => {
-                  // MAC-W2B: Wire policy toggles through set_setup_flags.
-                  if (field === "localUserPriority") {
-                    void invoke("set_setup_flags", { localUserPriority: true });
-                  } else if (field === "dndMode") {
-                    void invoke("set_setup_flags", { dndMode: true });
+                cards={peerCards}
+                policy={peerPolicy}
+                busyDeviceId={peerBusyDeviceId}
+                onTogglePolicy={async (field) => {
+                  const nextValue = !peerPolicy[field];
+                  const prevPolicy = peerPolicy;
+                  setPeerPolicy((prev) => ({ ...prev, [field]: nextValue }));
+                  try {
+                    const updated: any = await invoke("set_setup_flags", {
+                      args: { [field]: nextValue },
+                    });
+                    setPeerPolicy((prev) => ({
+                      localUserPriority: typeof updated?.localUserPriority === "boolean" ? updated.localUserPriority : prev.localUserPriority,
+                      dndMode: typeof updated?.dndMode === "boolean" ? updated.dndMode : prev.dndMode,
+                    }));
+                  } catch (err) {
+                    setPeerPolicy(prevPolicy);
+                    showRuntimeToast(`Could not save peer policy: ${err instanceof Error ? err.message : String(err)}`);
                   }
                 }}
                 onAddDevice={async (draft) => {
-                  // MAC-W2B: Add device via upsert_paired_device.
-                  await invoke("upsert_paired_device", {
-                    deviceId: null,
-                    displayName: draft.displayName,
-                    baseUrl: draft.baseUrl,
-                    trustMode: "read_only",
-                    enabled: true,
+                  const slug = draft.displayName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "iris-peer";
+                  const id = `${slug}-${Date.now().toString(36)}`;
+                  const saved = await invoke("upsert_paired_device", {
+                    device: {
+                      id,
+                      displayName: draft.displayName,
+                      baseUrl: draft.baseUrl,
+                      trustMode: toBackendTrustMode(draft.trustMode),
+                      enabled: true,
+                      defaultRoleIds: [],
+                    },
                     token: draft.token || null,
                   });
+                  setPairedDevices(normalizePeerDevicesFromBackend(saved));
+                  showRuntimeToast(`Saved paired device "${draft.displayName}".`);
                 }}
                 onRemoveDevice={async (deviceId) => {
-                  // MAC-W2B: Remove device.
-                  await invoke("remove_paired_device", { deviceId });
+                  try {
+                    const updated = await invoke("remove_paired_device", { deviceId });
+                    setPairedDevices(normalizePeerDevicesFromBackend(updated));
+                    setPeerCards((prev) => {
+                      const next = { ...prev };
+                      delete next[deviceId];
+                      return next;
+                    });
+                  } catch (err) {
+                    showRuntimeToast(`Could not remove device: ${err instanceof Error ? err.message : String(err)}`);
+                  }
                 }}
                 onToggleEnabled={async (deviceId, enabled) => {
-                  // MAC-W2B: Toggle enabled state via upsert.
                   const device = pairedDevices.find((d) => d.id === deviceId);
-                  if (device) {
-                    await invoke("upsert_paired_device", {
-                      deviceId: device.id,
-                      displayName: device.displayName,
-                      baseUrl: device.baseUrl,
-                      trustMode: device.trustMode,
-                      enabled,
+                  if (!device) return;
+                  try {
+                    const updated = await invoke("upsert_paired_device", {
+                      device: {
+                        id: device.id,
+                        displayName: device.displayName,
+                        baseUrl: device.baseUrl,
+                        trustMode: toBackendTrustMode(device.trustMode),
+                        enabled,
+                        defaultRoleIds: device.defaultRoleIds || [],
+                      },
                       token: null,
                     });
+                    setPairedDevices(normalizePeerDevicesFromBackend(updated));
+                  } catch (err) {
+                    showRuntimeToast(`Could not update device: ${err instanceof Error ? err.message : String(err)}`);
                   }
                 }}
                 onChangeTrustMode={async (deviceId, mode) => {
-                  // MAC-W2B: Change trust mode via upsert.
                   const device = pairedDevices.find((d) => d.id === deviceId);
-                  if (device) {
-                    await invoke("upsert_paired_device", {
-                      deviceId: device.id,
-                      displayName: device.displayName,
-                      baseUrl: device.baseUrl,
-                      trustMode: mode,
-                      enabled: device.enabled,
+                  if (!device) return;
+                  try {
+                    const updated = await invoke("upsert_paired_device", {
+                      device: {
+                        id: device.id,
+                        displayName: device.displayName,
+                        baseUrl: device.baseUrl,
+                        trustMode: toBackendTrustMode(mode),
+                        enabled: device.enabled,
+                        defaultRoleIds: device.defaultRoleIds || [],
+                      },
                       token: null,
                     });
+                    setPairedDevices(normalizePeerDevicesFromBackend(updated));
+                  } catch (err) {
+                    showRuntimeToast(`Could not update trust mode: ${err instanceof Error ? err.message : String(err)}`);
                   }
                 }}
                 onTestDevice={async (deviceId) => {
-                  // MAC-W2B: Probe peer card.
-                  await invoke("probe_peer_card", { deviceId });
+                  const device = pairedDevices.find((d) => d.id === deviceId);
+                  if (!device) return;
+                  setPeerBusyDeviceId(deviceId);
+                  try {
+                    const raw = await invoke<Record<string, any>>("probe_paired_device", {
+                      deviceId,
+                    });
+                    const stateRaw = String(raw?.state ?? "idle").toLowerCase();
+                    const cardState: PeerHeartbeatCard["state"] =
+                      stateRaw === "busy" || stateRaw === "working"
+                        ? stateRaw
+                        : stateRaw === "thinking" || stateRaw === "running_tool" || stateRaw === "typing"
+                          ? "working"
+                          : "idle";
+                    setPeerCards((prev) => ({
+                      ...prev,
+                      [deviceId]: {
+                        deviceId,
+                        displayName: String(raw?.displayName ?? raw?.display_name ?? device.displayName),
+                        online: raw?.online !== false,
+                        state: cardState,
+                        busyWithLocalUser: Boolean(raw?.busyWithLocalUser ?? raw?.busy_with_local_user ?? false),
+                        activeModel: raw?.activeModel ?? raw?.active_model ?? undefined,
+                        activeRoles: Array.isArray(raw?.activeRoles ?? raw?.active_roles)
+                          ? (raw.activeRoles ?? raw.active_roles)
+                          : [],
+                      },
+                    }));
+                    showRuntimeToast(`${device.displayName} is online.`);
+                  } catch (err) {
+                    setPeerCards((prev) => ({
+                      ...prev,
+                      [deviceId]: {
+                        deviceId,
+                        displayName: device.displayName,
+                        online: false,
+                        state: "idle",
+                        busyWithLocalUser: false,
+                      },
+                    }));
+                    showRuntimeToast(`Test failed for ${device.displayName}: ${err instanceof Error ? err.message : String(err)}`);
+                  } finally {
+                    setPeerBusyDeviceId((prev) => (prev === deviceId ? null : prev));
+                  }
                 }}
               />
             <div className="llm-settings-card runtime-preferences">

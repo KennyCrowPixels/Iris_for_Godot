@@ -8,7 +8,7 @@ export interface PeerDevicesPanelProps {
   policy: PeerPolicySettings;
   busyDeviceId?: string | null;
   onTogglePolicy: (field: keyof PeerPolicySettings) => void;
-  onAddDevice: (device: { displayName: string; baseUrl: string; token?: string }) => void;
+  onAddDevice: (device: { displayName: string; baseUrl: string; trustMode: PeerTrustMode; token?: string }) => Promise<void> | void;
   onRemoveDevice: (deviceId: string) => void;
   onToggleEnabled: (deviceId: string, enabled: boolean) => void;
   onChangeTrustMode: (deviceId: string, mode: PeerTrustMode) => void;
@@ -33,34 +33,44 @@ export function PeerDevicesPanel({
   const [draftToken, setDraftToken] = useState("");
   const [draftTrustMode, setDraftTrustMode] = useState<PeerTrustMode>("read_only");
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    
+
     const error = validatePairedDeviceDraft({
       displayName: draftName,
       baseUrl: draftUrl,
       token: draftToken || undefined
     });
-    
+
     if (error) {
       setValidationError(error);
       return;
     }
-    
-    onAddDevice({
-      displayName: draftName.trim(),
-      baseUrl: normalizePeerBaseUrl(draftUrl),
-      token: draftToken.trim() || undefined
-    });
-    
-    // Reset form
-    setDraftName("");
-    setDraftUrl("");
-    setDraftToken("");
-    setDraftTrustMode("read_only");
+
     setValidationError(null);
-    setShowAddForm(false);
+    setIsSubmitting(true);
+    try {
+      await onAddDevice({
+        displayName: draftName.trim(),
+        baseUrl: normalizePeerBaseUrl(draftUrl),
+        trustMode: draftTrustMode,
+        token: draftToken.trim() || undefined
+      });
+
+      // Reset and close only after the save succeeds
+      setDraftName("");
+      setDraftUrl("");
+      setDraftToken("");
+      setDraftTrustMode("read_only");
+      setValidationError(null);
+      setShowAddForm(false);
+    } catch (err) {
+      setValidationError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   return (
@@ -77,7 +87,7 @@ export function PeerDevicesPanel({
           <span className="peer-devices-label">Local-User Priority</span>
           <span className="peer-devices-hint">Protects active local sessions from incoming peer turns</span>
         </label>
-        
+
         <label className="peer-devices-toggle-row">
           <input
             type="checkbox"
@@ -96,7 +106,10 @@ export function PeerDevicesPanel({
           <button
             type="button"
             className="peer-devices-btn peer-devices-btn-add"
-            onClick={() => setShowAddForm(!showAddForm)}
+            onClick={() => {
+              setValidationError(null);
+              setShowAddForm(!showAddForm);
+            }}
           >
             {showAddForm ? "Cancel" : "+ Add Device"}
           </button>
@@ -104,7 +117,7 @@ export function PeerDevicesPanel({
 
         {/* Add device form */}
         {showAddForm && (
-          <form className="peer-devices-form" onSubmit={handleSubmit}>
+          <form className="peer-devices-form" onSubmit={(e) => void handleSubmit(e)}>
             <label>
               Display Name
               <input
@@ -114,7 +127,7 @@ export function PeerDevicesPanel({
                 placeholder="My Second Iris"
               />
             </label>
-            
+
             <label>
               LAN URL (e.g., http://192.168.1.50:1435)
               <input
@@ -124,7 +137,7 @@ export function PeerDevicesPanel({
                 placeholder="http://192.168.1.50:1435"
               />
             </label>
-            
+
             <label>
               Bearer Token / PIN (optional)
               <input
@@ -134,7 +147,7 @@ export function PeerDevicesPanel({
                 placeholder="••••••••"
               />
             </label>
-            
+
             <label>
               Trust Mode
               <select
@@ -146,13 +159,17 @@ export function PeerDevicesPanel({
                 <option value="delegated_autopilot">Delegated Autopilot</option>
               </select>
             </label>
-            
+
             {validationError && (
               <div className="peer-devices-error">{validationError}</div>
             )}
-            
-            <button type="submit" className="peer-devices-btn peer-devices-btn-primary">
-              Add Device
+
+            <button
+              type="submit"
+              className="peer-devices-btn peer-devices-btn-primary"
+              disabled={isSubmitting}
+            >
+              {isSubmitting ? "Saving..." : "Save Device"}
             </button>
           </form>
         )}
@@ -166,11 +183,11 @@ export function PeerDevicesPanel({
               const card = cards[device.id] ?? null;
               const statusLabel = formatPeerStatusLabel(card);
               const isBusy = busyDeviceId === device.id;
-              
+
               return (
                 <li key={device.id} className="peer-devices-item">
                   <div className="peer-devices-status-dot" data-online={card?.online ? "true" : "false"} />
-                  
+
                   <div className="peer-devices-info">
                     <strong>{device.displayName}</strong>
                     <span className="peer-devices-url">{device.baseUrl}</span>

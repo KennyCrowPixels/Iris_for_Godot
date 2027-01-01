@@ -4275,7 +4275,7 @@ fn enforce_cognitive_runtime_policy(
   Ok(())
 }
 
-fn read_setup_flags(app: &tauri::AppHandle) -> SetupFlags {
+pub(crate) fn read_setup_flags(app: &tauri::AppHandle) -> SetupFlags {
   let path = match setup_flags_file(app) {
     Ok(p) => p,
     Err(_) => return SetupFlags::default(),
@@ -13065,6 +13065,31 @@ pub async fn remove_paired_device(app: tauri::AppHandle, device_id: String) -> R
 #[tauri::command]
 pub async fn probe_peer_card(base_url: String, token: String) -> Result<serde_json::Value, String> {
   crate::peer_mesh_client::fetch_peer_card(&base_url, &token).await
+}
+
+#[tauri::command]
+pub async fn probe_paired_device(
+  app: tauri::AppHandle,
+  device_id: String,
+) -> Result<serde_json::Value, String> {
+  let path = paired_devices_path(&app)?;
+  let devices = crate::peer_mesh_registry::load_paired_devices_from(&path)?;
+  let device = devices
+    .into_iter()
+    .find(|d| d.id == device_id)
+    .ok_or_else(|| format!("Paired device '{}' not found", device_id))?;
+  let tokens = read_device_tokens(&app);
+  let token = tokens
+    .get(&device_id)
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default();
+  if token.is_empty() {
+    return Err(format!(
+      "No stored bearer token for '{}'. Re-save the device with its token first.",
+      device.display_name
+    ));
+  }
+  crate::peer_mesh_client::fetch_peer_card(&device.base_url, &token).await
 }
 
 #[tauri::command]

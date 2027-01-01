@@ -330,7 +330,8 @@ async fn pair(State(state): State<ControllerState>, headers: HeaderMap, Json(bod
 /// state; never exposes tokens, private tab content, or job payloads.
 async fn peer_card(State(state): State<ControllerState>) -> Response {
     if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
-    let busy=state.dnd_mode.load(Ordering::SeqCst) || state.local_turn_active.load(Ordering::SeqCst);
+    let peer_flags = crate::commands::read_setup_flags(&state.app);
+    let busy = peer_flags.dnd_mode || state.dnd_mode.load(Ordering::SeqCst) || (peer_flags.local_user_priority && state.local_turn_active.load(Ordering::SeqCst));
     Json(json!({
         "deviceId":state.device_id,
         "displayName":state.config.resolved_device_name(),
@@ -351,8 +352,9 @@ struct PeerSnapshotQuery { tab_id: Option<u32> }
 async fn peer_snapshot(State(state): State<ControllerState>, Query(query): Query<PeerSnapshotQuery>) -> Response {
     if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
     let _ = query.tab_id; // Reserved for Wave 3 per-tab snapshots; redaction applies today.
-    let local_user_priority = state.config.allow_read; // Local-user priority is always on for mesh.
-    let dnd = state.dnd_mode.load(Ordering::SeqCst);
+    let peer_flags = crate::commands::read_setup_flags(&state.app);
+    let local_user_priority = peer_flags.local_user_priority;
+    let dnd = state.dnd_mode.load(Ordering::SeqCst) || peer_flags.dnd_mode;
     let local_turn = state.local_turn_active.load(Ordering::SeqCst);
     // No live snapshot is exposed here; private tabs are redacted by contract.
     match evaluate_snapshot_request(local_user_priority, dnd, local_turn, None) {
@@ -382,9 +384,10 @@ async fn peer_delegate(State(state): State<ControllerState>, Json(body): Json<Pe
     if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
     if let Err(error) = require_scope(&state, true) { return error; }
     if body.objective.trim().is_empty() { return api_error(StatusCode::UNPROCESSABLE_ENTITY,"Delegation objective must not be empty"); }
-    let dnd = state.dnd_mode.load(Ordering::SeqCst);
+    let peer_flags = crate::commands::read_setup_flags(&state.app);
+    let dnd = state.dnd_mode.load(Ordering::SeqCst) || peer_flags.dnd_mode;
     let local_turn = state.local_turn_active.load(Ordering::SeqCst);
-    let local_user_priority = state.config.allow_read;
+    let local_user_priority = peer_flags.local_user_priority;
     if let Err(busy) = crate::peer_mesh_registry::check_local_user_priority(local_user_priority, dnd, local_turn) {
         let body = PeerBusyResponse::busy(busy);
         return (StatusCode::CONFLICT, Json(body)).into_response();
