@@ -3758,6 +3758,10 @@ function App() {
   const [peerCards, setPeerCards] = useState<Record<string, PeerHeartbeatCard>>({});
   const [peerBusyDeviceId, setPeerBusyDeviceId] = useState<string | null>(null);
   const [peerPolicy, setPeerPolicy] = useState<{ localUserPriority: boolean; dndMode: boolean }>({ localUserPriority: true, dndMode: false });
+  // MAC-W3A: Chat-side Devices popover and LAN discovery state.
+  const [chatDevicesPanelOpen, setChatDevicesPanelOpen] = useState(false);
+  const [discoveredPeers, setDiscoveredPeers] = useState<Array<{ displayName: string; baseUrl: string; hostIp: string; port: number; apiVersion: string }>>([]);
+  const [isScanningLan, setIsScanningLan] = useState(false);
   // PC-5: Smart prompt suggestions state.
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
@@ -5057,6 +5061,35 @@ function App() {
     setHwToast(message);
     if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
     hwToastTimerRef.current = setTimeout(() => setHwToast(null), ms);
+  }
+
+  // MAC-W3A: LAN discovery for nearby Iris devices.
+  async function scanForLocalIrisPeers() {
+    setIsScanningLan(true);
+    try {
+      const raw = await invoke<Array<Record<string, any>>>("discover_local_iris_peers");
+      if (Array.isArray(raw)) {
+        setDiscoveredPeers(
+          raw.map((p) => ({
+            displayName: String(p.displayName || p.display_name || "Iris Peer"),
+            baseUrl: String(p.baseUrl || p.base_url || ""),
+            hostIp: String(p.hostIp || p.host_ip || ""),
+            port: Number(p.port ?? 0),
+            apiVersion: String(p.apiVersion || p.api_version || "unknown")
+          }))
+        );
+        showRuntimeToast(`Found ${raw.length} nearby Iris device(s).`);
+      } else {
+        setDiscoveredPeers([]);
+        showRuntimeToast("No nearby Iris devices found.");
+      }
+    } catch (err) {
+      // Graceful fallback if backend command isn't merged yet.
+      setDiscoveredPeers([]);
+      showRuntimeToast(`LAN scan unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsScanningLan(false);
+    }
   }
 
   function maybeNotifyRuntimeTransition(payload: CognitiveRuntimeStatePayload) {
@@ -10126,6 +10159,14 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }, [workspaceTab]);
 
+  // MAC-W3A: Poll peer heartbeats while Workspace -> Devices or chat Devices popover is open.
+  usePeerHeartbeatPolling(
+    tabs.find((t) => t.id === activeTab) ?? null,
+    workspaceTab,
+    chatDevicesPanelOpen,
+    setPeerCards
+  );
+
   // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
   async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
     try {
@@ -12805,11 +12846,30 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         )}
         {currentTab?.type === "chat" && (
           <div style={{ marginLeft: "auto", paddingRight: 12, display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
+            {/* MAC-W3A: Devices button beside Bridge Servers */}
+            {showChatBridgeControls && (
+              <button
+                className={`setup-btn chat-devices-trigger-btn${chatDevicesPanelOpen ? " primary" : ""}`}
+                onClick={() => {
+                  setChatDevicesPanelOpen((v) => !v);
+                  // Mutual exclusivity: close Bridge Servers when opening Devices.
+                  if (!chatDevicesPanelOpen) setChatBridgePanelOpen(false);
+                }}
+                disabled={menuLocked}
+                title="Paired devices"
+              >
+                Devices{pairedDevices.length ? ` · ${pairedDevices.length}` : ""}
+              </button>
+            )}
             {showChatBridgeControls && (
               <div ref={chatBridgeRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <button
                   className={`setup-btn chat-bridge-trigger-btn${chatBridgePanelOpen ? " primary" : ""}${isProjectBridgeConnected(activeProject) ? " bridge-connected" : ""}`}
-                  onClick={() => setChatBridgePanelOpen((v) => !v)}
+                  onClick={() => {
+                    setChatBridgePanelOpen((v) => !v);
+                    // Mutual exclusivity: close Devices when opening Bridge Servers.
+                    if (!chatBridgePanelOpen) setChatDevicesPanelOpen(false);
+                  }}
                   disabled={menuLocked}
                   title={isProjectBridgeConnected(activeProject)
                     ? `Bridge connected${activeProject?.mcpIds?.length ? ` (${activeProject.mcpIds.length} MCP)` : ""}${activeProject?.sshIds?.length ? ` (${activeProject.sshIds.length} SSH)` : ""}`
@@ -12978,6 +13038,71 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     })}
                   </div>
                 )}
+              </div>
+            )}
+            {/* MAC-W3A: Chat-side Devices popover */}
+            {showChatBridgeControls && chatDevicesPanelOpen && (
+              <div style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 320, maxWidth: 460, maxHeight: 420, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8, background: "var(--app-panel-bg)", display: "flex", flexDirection: "column", gap: 6, boxShadow: "0 6px 18px rgba(0,0,0,0.35)", zIndex: 280 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--app-text)", marginBottom: 4 }}>Paired Devices</div>
+                {pairedDevices.length === 0 ? (
+                  <div style={{ fontSize: 11, color: isLightMode ? "#4b627a" : "#9fb2c9", padding: "8px 0" }}>No devices paired yet.</div>
+                ) : (
+                  pairedDevices.map((device) => {
+                    const card = peerCards[device.id];
+                    const online = card?.online === true;
+                    return (
+                      <div key={device.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 0", borderBottom: "1px solid var(--app-border)" }}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 12, color: "var(--app-text)", display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ width: 8, height: 8, borderRadius: "50%", background: online ? "#4ade80" : "#9ca3af", flexShrink: 0 }} />
+                            {device.displayName}
+                          </div>
+                          <div style={{ fontSize: 10, color: isLightMode ? "#4b627a" : "#9fb2c9", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {online ? (card?.busyWithLocalUser ? "Busy (local user)" : card?.state === "busy" || card?.state === "working" ? "Working" : "Online · Ready") : "Offline"}
+                          </div>
+                        </div>
+                        <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10, color: isLightMode ? "#4b627a" : "#9fb2c9" }}>
+                          <input
+                            type="checkbox"
+                            checked={device.enabled}
+                            onChange={(e) => void (async () => {
+                              setPeerBusyDeviceId(device.id);
+                              try {
+                                const updated = await invoke("upsert_paired_device", {
+                                  device: {
+                                    id: device.id,
+                                    displayName: device.displayName,
+                                    baseUrl: device.baseUrl,
+                                    trustMode: toBackendTrustMode(device.trustMode),
+                                    enabled: e.target.checked,
+                                    defaultRoleIds: device.defaultRoleIds || [],
+                                  },
+                                  token: null,
+                                });
+                                setPairedDevices(normalizePeerDevicesFromBackend(updated));
+                              } catch (err) {
+                                showRuntimeToast(`Could not update device: ${err instanceof Error ? err.message : String(err)}`);
+                              } finally {
+                                setPeerBusyDeviceId(null);
+                              }
+                            })()}
+                          />
+                          On
+                        </label>
+                      </div>
+                    );
+                  })
+                )}
+                <button
+                  className="setup-btn"
+                  style={{ marginTop: 6 }}
+                  onClick={() => {
+                    setChatDevicesPanelOpen(false);
+                    openMacrotab("workspace", "Devices");
+                  }}
+                >
+                  Open Workspace → Devices
+                </button>
               </div>
             )}
             <span style={{ color: isLightMode ? "#344454" : "#bbb", fontSize: 12 }}>Project</span>
@@ -16849,20 +16974,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 }}
                 onAddDevice={async (draft) => {
                   const slug = draft.displayName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "iris-peer";
-                  const id = `${slug}-${Date.now().toString(36)}`;
+                  const existing = draft.id ? pairedDevices.find((d) => d.id === draft.id) : undefined;
+                  const id = draft.id || `${slug}-${Date.now().toString(36)}`;
                   const saved = await invoke("upsert_paired_device", {
                     device: {
                       id,
                       displayName: draft.displayName,
                       baseUrl: draft.baseUrl,
                       trustMode: toBackendTrustMode(draft.trustMode),
-                      enabled: true,
-                      defaultRoleIds: [],
+                      enabled: existing ? existing.enabled : true,
+                      defaultRoleIds: existing?.defaultRoleIds || [],
                     },
                     token: draft.token || null,
                   });
                   setPairedDevices(normalizePeerDevicesFromBackend(saved));
-                  showRuntimeToast(`Saved paired device "${draft.displayName}".`);
+                  showRuntimeToast(`${draft.id ? "Updated" : "Saved"} paired device "${draft.displayName}".`);
                 }}
                 onRemoveDevice={async (deviceId) => {
                   try {
@@ -16963,6 +17089,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                     setPeerBusyDeviceId((prev) => (prev === deviceId ? null : prev));
                   }
                 }}
+                discoveredPeers={discoveredPeers}
+                onScanLan={() => void scanForLocalIrisPeers()}
+                isScanningLan={isScanningLan}
               />
             <div className="llm-settings-card runtime-preferences">
               <div className="server-section">
@@ -17717,6 +17846,82 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     </div>
     </>
   );
+}
+
+// MAC-W3A: Background polling for peer device heartbeats while Devices panel is open.
+export function usePeerHeartbeatPolling(
+  currentTab: Tab | null,
+  workspaceTab: WorkspaceChildTab,
+  chatDevicesPanelOpen: boolean,
+  setPeerCards: React.Dispatch<React.SetStateAction<Record<string, PeerHeartbeatCard>>>
+) {
+  const peerPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    const devicesTabOpen = currentTab?.type === "workspace" && workspaceTab === "Devices";
+    const shouldPoll = devicesTabOpen || (currentTab?.type === "chat" && chatDevicesPanelOpen);
+
+    if (!shouldPoll) {
+      // Stop polling when panels close.
+      if (peerPollTimerRef.current) {
+        clearInterval(peerPollTimerRef.current);
+        peerPollTimerRef.current = null;
+      }
+      return;
+    }
+
+    async function pollPeers() {
+      try {
+        const raw = await invoke<unknown>("probe_all_paired_devices");
+        const entries: Array<[string, Record<string, any>]> =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? Object.entries(raw as Record<string, Record<string, any>>)
+            : Array.isArray(raw)
+              ? raw
+                  .map((p: any) => [String(p?.deviceId ?? p?.device_id ?? ""), p] as [string, Record<string, any>])
+                  .filter(([id]) => Boolean(id))
+              : [];
+        if (entries.length > 0) {
+          setPeerCards((prev) => {
+            const next = { ...prev };
+            for (const [deviceId, p] of entries) {
+              if (!deviceId || !p || typeof p !== "object") continue;
+              const stateRaw = String(p.state ?? "idle").toLowerCase();
+              const cardState: PeerHeartbeatCard["state"] =
+                stateRaw === "busy" || stateRaw === "working"
+                  ? stateRaw
+                  : stateRaw === "thinking" || stateRaw === "running_tool" || stateRaw === "typing"
+                    ? "working"
+                    : "idle";
+              next[deviceId] = {
+                deviceId,
+                displayName: String(p.displayName ?? p.display_name ?? prev[deviceId]?.displayName ?? ""),
+                online: p.online === true,
+                state: cardState,
+                busyWithLocalUser: Boolean(p.busyWithLocalUser ?? p.busy_with_local_user ?? false),
+                activeModel: p.activeModel ?? p.active_model ?? undefined,
+                activeRoles: Array.isArray(p.activeRoles ?? p.active_roles) ? (p.activeRoles ?? p.active_roles) : []
+              };
+            }
+            return next;
+          });
+        }
+      } catch {
+        // Silent fallback if backend command isn't merged yet.
+      }
+    }
+
+    // Poll immediately, then every 15 seconds.
+    void pollPeers();
+    peerPollTimerRef.current = setInterval(() => void pollPeers(), 15000);
+
+    return () => {
+      if (peerPollTimerRef.current) {
+        clearInterval(peerPollTimerRef.current);
+        peerPollTimerRef.current = null;
+      }
+    };
+  }, [currentTab?.type, workspaceTab, chatDevicesPanelOpen]);
 }
 
 export default App;
