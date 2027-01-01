@@ -3264,3 +3264,206 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   font-size: 13px;
   color: var(--app-text);
 }
+
+/* MAC-W2A: Peer Devices Panel */
+.peer-devices-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  background: var(--app-surface);
+  border-radius: 8px;
+}
+
+.peer-devices-policy h3,
+.peer-devices-list h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  color: var(--app-text);
+}
+
+.peer-devices-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.peer-devices-toggle-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.peer-devices-label {
+  font-weight: 500;
+  color: var(--app-text);
+}
+
+.peer-devices-hint {
+  font-size: 12px;
+  color: var(--app-muted);
+  margin-left: auto;
+}
+
+.peer-devices-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.peer-devices-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--app-text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.peer-devices-btn:hover:not(:disabled) {
+  background: rgba(var(--app-accent-rgb), 0.08);
+  border-color: var(--app-accent);
+}
+
+.peer-devices-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.peer-devices-btn-add,
+.peer-devices-btn-primary {
+  background: var(--app-accent);
+  color: white;
+  border-color: var(--app-accent);
+}
+
+.peer-devices-btn-remove {
+  color: #d9534f;
+  border-color: #d9534f;
+}
+
+.peer-devices-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  margin-bottom: 16px;
+}
+
+.peer-devices-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--app-text);
+}
+
+.peer-devices-form input,
+.peer-devices-form select {
+  padding: 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font-size: 13px;
+}
+
+.peer-devices-error {
+  padding: 8px;
+  background: rgba(217, 83, 79, 0.1);
+  border: 1px solid #d9534f;
+  border-radius: 4px;
+  color: #d9534f;
+  font-size: 12px;
+}
+
+.peer-devices-empty {
+  padding: 24px;
+  text-align: center;
+  color: var(--app-muted);
+  font-style: italic;
+}
+
+.peer-devices-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.peer-devices-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  background: var(--app-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+}
+
+.peer-devices-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #999;
+  flex-shrink: 0;
+}
+
+.peer-devices-status-dot[data-online="true"] {
+  background: #5cb85c;
+}
+
+.peer-devices-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.peer-devices-url,
+.peer-devices-status {
+  font-size: 11px;
+  color: var(--app-muted);
+}
+
+.peer-devices-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.peer-devices-enable-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--app-text);
+  cursor: pointer;
+}
+
+.peer-devices-controls select,
+.peer-devices-controls button {
+  padding: 4px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--app-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.peer-devices-controls select:disabled,
+.peer-devices-controls button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

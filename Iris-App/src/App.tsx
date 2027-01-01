@@ -3508,9 +3508,13 @@ function App() {
   // MAC-W1B-1: Unbreakable Stop/Pause failsafe — a single timer that force-resets stuck UI.
   const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // MAC-W2A: Immediate pending feedback for Stop/Pause buttons
+  const [stopPendingAction, setStopPendingAction] = useState<"stopping" | "pausing" | null>(null);
+
   function armStopFallbackTimer(tabId: number) {
     if (stopFallbackTimerRef.current) clearTimeout(stopFallbackTimerRef.current);
     stopFallbackTimerRef.current = setTimeout(() => {
+      setStopPendingAction(null); // Clear pending when failsafe fires
       // If UI is still stuck in isGenerating for this tab, force-reset everything.
       if (isGenerating && respondingTab === tabId) {
         setIsGenerating(false);
@@ -9756,6 +9760,10 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
   function handleStop(e: React.FormEvent) {
     e.preventDefault();
+    
+    // MAC-W2A: Set pending state immediately for UI feedback
+    setStopPendingAction("stopping");
+    
     if (useRustEngine && activeRustRequestRef.current !== null) {
       setRustEngineStatus("Stopping agent; saving progress...");
       const tabId = activeRustRequestRef.current;
@@ -9764,6 +9772,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       // so clicking Stop ALWAYS unblocks the UI.
       invoke<boolean>("cancel_agent_turn", { tabId })
         .then((cancelled) => {
+          setStopPendingAction(null); // Clear pending on success
           if (!cancelled) {
             // Rust had NO active run for this tab — force-reset so UI never hangs.
             setRustEngineStatus("Agent had no active run; resetting UI.");
@@ -9778,6 +9787,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           }
         })
         .catch((error) => {
+          setStopPendingAction(null); // Clear pending on error too
           // cancel_agent_turn threw — force-reset so UI never hangs.
           setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
           setIsGenerating(false);
@@ -17045,13 +17055,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               } catch (error) { showRuntimeToast(String(error)); }
             }}><BookOpen size={16} /></button>
             {running ? (
-              <button type="button" className="agent-task-control" title="Pause and save progress" aria-label="Pause and save progress" onClick={() => {
+              <button type="button" className="agent-task-control pause" title={stopPendingAction === "pausing" ? "Pausing…" : "Pause and save progress"} aria-label={stopPendingAction === "pausing" ? "Pausing…" : "Pause and save progress"} disabled={isGenerating || stopPendingAction !== null} onClick={() => {
+                // MAC-W2A: Set pending immediately for UI feedback
+                setStopPendingAction("pausing");
+                
                 if (task) void toggleAutonomousPause(task.id);
                 else {
                   // Sprint 4C-3: Unbreakable Stop — always call cancel_agent_turn, and if it
                   // returns false or throws, force-reset frontend state so the UI never hangs.
                   invoke<boolean>("cancel_agent_turn", { tabId: activeTab })
                     .then((cancelled) => {
+                      setStopPendingAction(null); // Clear pending on success
                       if (!cancelled) {
                         setRustEngineStatus("Agent had no active run; resetting UI.");
                         setIsGenerating(false);
@@ -17065,6 +17079,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                       }
                     })
                     .catch((error) => {
+                      setStopPendingAction(null); // Clear pending on error too
                       setRustEngineStatus(`Cancel failed (${String(error)}); resetting UI.`);
                       setIsGenerating(false);
                       setRespondingTab(null);
@@ -17338,10 +17353,11 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <button
             className="send-btn"
             type="submit"
-            aria-label={isGenerating ? "Stop agent" : "Send message"}
-            title={isGenerating ? "Stop agent" : "Send message"}
+            aria-label={isGenerating ? (stopPendingAction === "stopping" ? "Stopping…" : "Stop agent") : "Send message"}
+            title={isGenerating ? (stopPendingAction === "stopping" ? "Stopping…" : "Stop agent") : "Send message"}
             disabled={
               menuLocked ||
+              stopPendingAction !== null ||
               (respondingTab !== null && respondingTab !== activeTab && !isGenerating)
             }
           >
