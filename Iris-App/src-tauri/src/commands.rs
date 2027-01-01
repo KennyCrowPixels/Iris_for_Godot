@@ -13076,6 +13076,239 @@ pub async fn fetch_peer_snapshot_cmd(
   crate::peer_mesh_client::fetch_peer_snapshot(&base_url, &token, tab_id).await
 }
 
+// PC-W2C-2: dynamic peer work queue Tauri commands + companion quip sidecar.
+// Queue persists to `<app_data_dir>/peer_work_queue.json` via `peer_work_queue`
+// (same file the controller_server `/api/peer/queue*` routes read/write).
+
+fn peer_work_queue_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+  let base = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| e.to_string())?
+    .join("peer_work_queue.json");
+  create_dir_all(base.parent().ok_or("Invalid app data directory")?).map_err(|e| e.to_string())?;
+  Ok(base)
+}
+
+#[tauri::command]
+pub async fn list_peer_work_queue(app: tauri::AppHandle) -> Result<Vec<crate::peer_work_queue::PeerWorkItem>, String> {
+  let path = peer_work_queue_path(&app)?;
+  crate::peer_work_queue::load_queue_from(&path)
+}
+
+#[tauri::command]
+pub async fn enqueue_peer_work_item(
+  app: tauri::AppHandle,
+  item: crate::peer_work_queue::PeerWorkItem,
+) -> Result<Vec<crate::peer_work_queue::PeerWorkItem>, String> {
+  if item.id.trim().is_empty() {
+    return Err("Queue item id must not be empty".into());
+  }
+  if item.hop_count > crate::peer_work_queue::MAX_ITEM_HOPS {
+    return Err(format!(
+      "hop budget exceeded: item carries {} hops, limit {}",
+      item.hop_count,
+      crate::peer_work_queue::MAX_ITEM_HOPS
+    ));
+  }
+  let path = peer_work_queue_path(&app)?;
+  let mut items = crate::peer_work_queue::load_queue_from(&path)?;
+  crate::peer_work_queue::enqueue_item(&mut items, item)?;
+  crate::peer_work_queue::save_queue_to(&path, &items)?;
+  Ok(items)
+}
+
+#[tauri::command]
+pub async fn reorder_peer_work_queue(
+  app: tauri::AppHandle,
+  ordered_ids: Vec<String>,
+  reason: Option<String>,
+) -> Result<Vec<crate::peer_work_queue::PeerWorkItem>, String> {
+  let path = peer_work_queue_path(&app)?;
+  let mut items = crate::peer_work_queue::load_queue_from(&path)?;
+  crate::peer_work_queue::reorder_queued_items(&mut items, &ordered_ids, reason.as_deref().unwrap_or(""));
+  crate::peer_work_queue::save_queue_to(&path, &items)?;
+  Ok(items)
+}
+
+#[tauri::command]
+pub async fn update_peer_work_status(
+  app: tauri::AppHandle,
+  id: String,
+  status: crate::peer_work_queue::PeerWorkStatus,
+  notes: Option<String>,
+) -> Result<Vec<crate::peer_work_queue::PeerWorkItem>, String> {
+  let path = peer_work_queue_path(&app)?;
+  let mut items = crate::peer_work_queue::load_queue_from(&path)?;
+  let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+  crate::peer_work_queue::update_item_status(&mut items, &id, status, now)?;
+  if let Some(notes) = notes.filter(|n| !n.trim().is_empty()) {
+    if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+      item.notes = Some(notes);
+    }
+  }
+  crate::peer_work_queue::save_queue_to(&path, &items)?;
+  Ok(items)
+}
+
+// PC-W2C-2: companion quip — one short BMO-style line from the fast helper
+// sidecar. Strict 3s timeout, max_tokens 40, temp 0.5. Never acquires the
+// INFERENCE semaphore; returns Ok(None) when no sidecar is configured or the
+// call times out/errors so the UI can simply skip the quip.
+
+/// Sanitize a raw model completion into a single-line quip of at most
+/// `max_chars` chars: collapse whitespace, strip surrounding quotes and
+/// markdown emphasis, and truncate on a char boundary.
+fn sanitize_quip(raw: &str, max_chars: usize) -> String {
+  let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+  let trimmed = collapsed.trim().trim_matches('"').trim().trim_matches('\'').trim();
+  // Strip markdown emphasis/backtick characters anywhere in the quip.
+  let stripped = trimmed
+    .chars()
+    .filter(|c| *c != '*' && *c != '_' && *c != '`')
+    .collect::<String>();
+  let stripped = stripped.trim();
+  if stripped.chars().count() <= max_chars {
+    stripped.to_string()
+  } else {
+    stripped.chars().take(max_chars).collect()
+  }
+}
+
+#[tauri::command]
+pub async fn generate_companion_quip(
+  app: tauri::AppHandle,
+  state: Option<CognitiveRuntimeState>,
+  latest_step: Option<String>,
+  assistant_name: Option<String>,
+) -> Result<Option<String>, String> {
+  let (base_url, model) = match crate::sidecars::active_fast_helper_model(&app) {
+    Some(pair) => pair,
+    None => return Ok(None),
+  };
+  let name = assistant_name
+    .map(|n| n.trim().to_string())
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| "Iris".to_string());
+  let step = latest_step
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "idle".to_string());
+  let phase = state
+    .map(|s| format!("{:?}", s.phase))
+    .unwrap_or_else(|| "Idle".to_string());
+  let system_prompt = format!(
+    "You are {name}, a cheerful playful robot companion. Reply with exactly one short sentence (max 12 words), in the style of a friendly cartoon robot. No quotes, no markdown, no lists."
+  );
+  let user_prompt = format!("The companion is in phase {phase}, current step: {step}. Say one tiny quip about it.");
+  let payload = serde_json::json!({
+    "model": model,
+    "messages": [
+      { "role": "system", "content": system_prompt },
+      { "role": "user", "content": user_prompt }
+    ],
+    "max_tokens": 40,
+    "temperature": 0.5,
+    "stream": false,
+  });
+  let client = match reqwest::Client::builder().timeout(Duration::from_secs(3)).build() {
+    Ok(client) => client,
+    Err(_) => return Ok(None),
+  };
+  let timeout = Duration::from_secs(3);
+  let response = match tokio::time::timeout(timeout, client.post(format!("{base_url}/api/chat")).json(&payload).send()).await {
+    Ok(Ok(resp)) => resp,
+    _ => return Ok(None),
+  };
+  let json: Value = match response.json().await {
+    Ok(json) => json,
+    Err(_) => return Ok(None),
+  };
+  let raw = json
+    .pointer("/message/content")
+    .and_then(Value::as_str)
+    .or_else(|| json.pointer("/choices/0/message/content").and_then(Value::as_str))
+    .unwrap_or("");
+  let quip = sanitize_quip(raw, 90);
+  if quip.is_empty() {
+    return Ok(None);
+  }
+  Ok(Some(quip))
+}
+
+// PC-W2C-2: unit tests for quip sanitization/truncation and queue command logic.
+#[cfg(test)]
+mod pc_w2c2_tests {
+  use super::*;
+
+  #[test]
+  fn quip_sanitization_strips_quotes_and_markdown() {
+    let raw = "\"**Beep boop!** All systems happy.\"";
+    let quip = sanitize_quip(raw, 90);
+    assert!(quip.chars().count() <= 90);
+    assert!(!quip.contains('"'));
+    assert!(!quip.contains('*'));
+    assert!(!quip.contains('\n'));
+  }
+
+  #[test]
+  fn quip_truncation_caps_at_90_chars_single_line() {
+    let raw = "word ".repeat(60);
+    let quip = sanitize_quip(&raw, 90);
+    assert!(quip.chars().count() <= 90);
+    assert!(!quip.contains('\n'));
+    assert!(!quip.contains('\r'));
+  }
+
+  #[test]
+  fn quip_collapses_multiline_into_single_line() {
+    let raw = "line one\nline two\r\nline three";
+    let quip = sanitize_quip(raw, 90);
+    assert!(!quip.contains('\n'));
+    assert!(!quip.contains('\r'));
+    assert_eq!(quip, "line one line two line three");
+  }
+
+  #[test]
+  fn quip_empty_input_yields_empty_quip() {
+    assert_eq!(sanitize_quip("", 90), "");
+    assert_eq!(sanitize_quip("   \n  ", 90), "");
+  }
+
+  #[test]
+  fn queue_enqueue_and_reorder_logic_matches_peer_work_queue() {
+    use crate::peer_work_queue::{enqueue_item, reorder_queued_items, PeerWorkItem, PeerWorkKind, PeerWorkStatus};
+    let make = |id: &str| PeerWorkItem {
+      id: id.to_string(),
+      title: format!("task {id}"),
+      objective: String::new(),
+      kind: PeerWorkKind::Build,
+      status: PeerWorkStatus::Queued,
+      priority: 0,
+      from_device_id: "dev-a".to_string(),
+      branch: None,
+      spec_path: None,
+      hop_count: 0,
+      created_at_epoch_secs: 0,
+      updated_at_epoch_secs: 0,
+      notes: None,
+    };
+    let mut items = vec![make("q1"), make("q2")];
+    enqueue_item(&mut items, make("q3")).unwrap();
+    assert_eq!(items.len(), 3);
+    // Duplicate id rejected.
+    assert!(enqueue_item(&mut items, make("q1")).is_err());
+    // Hop budget rejected.
+    let mut over = make("q4");
+    over.hop_count = crate::peer_work_queue::MAX_ITEM_HOPS + 1;
+    assert!(enqueue_item(&mut items, over).is_err());
+    // Reorder queued items; unlisted q1 keeps tail order of the queued section.
+    reorder_queued_items(&mut items, &["q3".to_string(), "q2".to_string()], "bump");
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["q3", "q2", "q1"]);
+  }
+}
+
 // PC-W2B: unit tests for nested resolve_within_root + effective project device union.
 #[cfg(test)]
 mod pc_w2b_tests {

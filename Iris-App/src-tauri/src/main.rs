@@ -55,6 +55,8 @@ mod peer_mesh_capabilities;
 mod peer_mesh_health_rollup;
 // Standalone peer-mesh HTTP client & baton fencing (PC-W2A)
 mod peer_mesh_client;
+// Standalone dynamic peer work queue (PC-W2C-1)
+mod peer_work_queue;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -373,6 +375,11 @@ fn main() {
                     commands::remove_paired_device,
                     commands::probe_peer_card,
                     commands::fetch_peer_snapshot_cmd,
+                    commands::list_peer_work_queue,
+                    commands::enqueue_peer_work_item,
+                    commands::reorder_peer_work_queue,
+                    commands::update_peer_work_status,
+                    commands::generate_companion_quip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
