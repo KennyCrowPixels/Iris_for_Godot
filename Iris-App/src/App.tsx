@@ -6518,21 +6518,15 @@ function App() {
     });
   }
 
-  // MAC-UX-EMISSION-LOG: Clear emission on user interaction (pointerdown or non-modifier keydown)
+  // MAC-UX-EMISSION-LOG: Clear completed emission only for the active tab on user interaction.
+  // Background completed tabs stay glowing until visited and interacted with; active tab
+  // stays glowing after finishing until the next pointerdown or non-modifier keydown.
   useEffect(() => {
     const handleClear = () => {
+      const currentId = activeTab;
       setTabEmissionStates(prev => {
-        const next: Record<number, TabEmissionState> = {};
-        let changed = false;
-        for (const [tabIdStr, state] of Object.entries(prev)) {
-          if (state === "complete") {
-            next[Number(tabIdStr)] = clearTabEmission(state);
-            changed = true;
-          } else {
-            next[Number(tabIdStr)] = state;
-          }
-        }
-        return changed ? next : prev;
+        if (prev[currentId] !== "complete") return prev;
+        return { ...prev, [currentId]: clearTabEmission(prev[currentId]) };
       });
     };
 
@@ -6549,7 +6543,7 @@ function App() {
       document.removeEventListener("pointerdown", handleClear);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, []);
+  }, [activeTab]);
 
   async function executeRoutinePlan(planRaw: any, userText: string, tabId: number): Promise<{ images: string[]; windowHint: string }> {
     if (!desktopToolsEnabled) {

@@ -1355,47 +1355,55 @@ button {
 }
 
 .emission-complete::after {
-  opacity: var(--emission, 0);
+  opacity: 1;
 }
 
 @keyframes tab-emission-pulse {
   0%, 100% {
-    opacity: calc(var(--emission, 0) * 0.4);
+    opacity: 0.35;
+    box-shadow: 0 0 2px var(--app-accent, #6366f1);
   }
   50% {
-    opacity: var(--emission, 0);
+    opacity: 1;
+    box-shadow: 0 0 8px var(--app-accent, #6366f1);
   }
 }
 
-/* MAC-W2B: Fix invisible tab emission highlight — ensure visible in both themes. */
-.tab-wrapper.emission-running {
-  position: relative;
-}
-
-.tab-wrapper.emission-running::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: var(--app-accent, #6366f1);
-  animation: tab-emission-pulse 1.5s ease-in-out infinite;
-}
-
+/* Fix invisible tab emission highlight — ensure visible in both themes without --emission. */
+.tab-wrapper.emission-running,
 .tab-wrapper.emission-complete {
   position: relative;
 }
 
+.tab-wrapper.emission-running::after,
 .tab-wrapper.emission-complete::after {
   content: "";
   position: absolute;
   bottom: 0;
   left: 0;
   right: 0;
-  height: 2px;
+  height: 3px;
+  border-radius: 2px 2px 0 0;
   background: var(--app-accent, #6366f1);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tab-wrapper.emission-running::after {
+  animation: tab-emission-pulse 1.5s ease-in-out infinite;
+}
+
+.tab-wrapper.emission-complete::after {
   opacity: 1;
+  box-shadow: 0 0 6px var(--app-accent, #6366f1);
+}
+
+.companion-quip {
+  padding: 6px 14px 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--app-muted, rgba(226, 232, 240, 0.78));
+  overflow-wrap: anywhere;
 }
 
 /* MAC-UX-EMISSION-LOG: Reasoning log modal framing */
