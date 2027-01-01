@@ -1730,3 +1730,33 @@ test("MAC-W2A: App.tsx — armStopFallbackTimer still intact", async () => {
   assert.ok(appSource.includes("clearTimeout(stopFallbackTimerRef.current)"), "clearTimeout call should exist");
   assert.ok(appSource.match(/setTimeout\(\(\) => {[\s\S]*?setIsGenerating\(false\)/), "Failsafe timer should reset isGenerating");
 });
+
+test("MAC-W2C: App.tsx attaches composer ref and triggers requestAnimationFrame focus on new chat tab", async () => {
+  const source = (await readFile(new URL("../src/App.tsx", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+  
+  // Verify pendingComposerFocusRef is declared.
+  assert.ok(source.includes("pendingComposerFocusRef"), "Must declare pendingComposerFocusRef for auto-focus tracking.");
+  
+  // Verify handleNewTab arms the flag.
+  const newTabFnStart = source.indexOf("async function handleNewTab()");
+  assert.ok(newTabFnStart >= 0, "handleNewTab must exist.");
+  const newTabChunk = source.slice(newTabFnStart, newTabFnStart + 1200);
+  assert.ok(newTabChunk.includes("pendingComposerFocusRef.current = true"), "handleNewTab must arm pending focus flag.");
+  
+  // Verify handleDuplicateTab arms the flag.
+  const dupTabFnStart = source.indexOf("async function handleDuplicateTab(sourceTab: Tab)");
+  assert.ok(dupTabFnStart >= 0, "handleDuplicateTab must exist.");
+  const dupTabChunk = source.slice(dupTabFnStart, dupTabFnStart + 1200);
+  assert.ok(dupTabChunk.includes("pendingComposerFocusRef.current = true"), "handleDuplicateTab must arm pending focus flag.");
+  
+  // Verify useEffect watches activeTab and currentTab?.type to trigger focus.
+  const effectStart = source.indexOf("// MAC-W2C: Auto-focus the composer textarea");
+  assert.ok(effectStart >= 0, "MAC-W2C auto-focus useEffect must exist.");
+  const effectChunk = source.slice(effectStart, effectStart + 600);
+  assert.ok(effectChunk.includes("pendingComposerFocusRef.current"), "Effect must check pending flag.");
+  assert.ok(effectChunk.includes("requestAnimationFrame(() => inputRef.current?.focus())"), "Effect must call requestAnimationFrame to focus.");
+  
+  // Verify the textarea has ref={inputRef}.
+  const composerTextareaMatch = source.match(/<textarea[\s\S]*?ref=\{inputRef\}/);
+  assert.ok(composerTextareaMatch, "Composer textarea must have ref={inputRef}.");
+});

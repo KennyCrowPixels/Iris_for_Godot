@@ -3455,6 +3455,8 @@ function App() {
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const taskbarRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // MAC-W2C: pending-focus flag for auto-focusing composer when a new chat tab is created/opened.
+  const pendingComposerFocusRef = useRef<boolean>(false);
   const chatFormRef = useRef<HTMLFormElement>(null);
   const promptHistoryIndexRef = useRef<number>(-1);
   const promptHistoryDraftRef = useRef<string>("");
@@ -6258,6 +6260,16 @@ function App() {
     const sId = setInterval(pollStats, 4000);
     return () => { clearInterval(wId); clearInterval(sId); };
   }, [desktopDashboardEnabled]);
+
+  // MAC-W2C: Auto-focus the composer textarea when a new chat tab is created/opened.
+  useEffect(() => {
+    if (!pendingComposerFocusRef.current) return;
+    const activeTabObj = tabs.find((tab) => tab.id === activeTab);
+    if (activeTabObj?.type !== "chat") return;
+
+    pendingComposerFocusRef.current = false;
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, [activeTab, currentTab?.type]);
 
   // Ctrl+T new tab, Ctrl+Shift+T restore last closed tab, Cmd/Ctrl+Alt+T duplicate tab (MAC-6)
   useEffect(() => {
@@ -9827,6 +9839,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     if (menuLocked) return;
     if (!canAddChatTab) return;
 
+    // MAC-W2C: arm pending-focus so the composer auto-focuses after this new tab becomes active.
+    pendingComposerFocusRef.current = true;
+
     const utilityIdx = tabs.findIndex(tab => tab.type !== "chat");
     const newId = nextTabId(tabs);
     const labelNumber = nextChatLabelNumber(tabs);
@@ -9863,6 +9878,9 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     if (menuLocked) return;
     if (!canAddChatTab) return;
     if (sourceTab.type !== "chat") return;
+
+    // MAC-W2C: arm pending-focus so the composer auto-focuses after this duplicated tab becomes active.
+    pendingComposerFocusRef.current = true;
 
     const carryOver = duplicateTabCarryOverRef.current;
     const payload = buildDuplicatedTabPayload({
