@@ -976,10 +976,32 @@ impl AgentLoopGuard {
 
     /// Step 4.2b: Reset the consecutive repeat streak after a Strategy-Reset pivot prompt
     /// is injected. This prevents the ladder from re-firing on unrelated tool calls.
-    /// The banned patterns and strategy_reset_count persist for the turn.
+    /// The banned patterns and strategy_reset_count persist for the turn — so a call whose
+    /// pattern was already banned stays hard-blocked via [`Self::is_pattern_banned`] even
+    /// right after the pivot (PC-W3-GUARD).
     #[allow(dead_code)]
     pub fn reset_after_strategy_pivot(&mut self) {
         self.zero_progress.reset_streak();
+    }
+
+    /// PC-W3-GUARD: Hard-block check for banned loop signatures.
+    ///
+    /// Returns `Some(banned_pattern)` when the canonicalized call matches a pattern in
+    /// `zero_progress.banned_patterns` (banned at the warn threshold of the 4D ladder).
+    /// The executor must NOT execute such a call: it should record a reasoning line and
+    /// append a synthetic "BLOCKED" tool result instead.
+    ///
+    /// Matching is exact on the canonical form produced by [`canonicalize_tool_args`], so
+    /// distinct `project_files` / `read_file` line ranges (different `start_line`/`end_line`
+    /// coordinates are preserved verbatim in the canonical form) never collide unless the
+    /// exact same call was specifically banned.
+    pub fn is_pattern_banned(&self, tool: &str, args: &Value) -> Option<String> {
+        let canonical = canonicalize_tool_args(tool, args);
+        if self.zero_progress.banned_patterns.iter().any(|p| p == &canonical) {
+            Some(canonical)
+        } else {
+            None
+        }
     }
 
     /// Step 4.2b: Whether the Strategy-Reset cap has been reached (clean halt required).
@@ -1354,6 +1376,78 @@ mod tests {
         // Read back to verify.
         let read2 = ToolCallRecord::pre_execution("project_files", &canonicalize_tool_args("project_files", &json!({"action": "read", "path": "test.rs"})), Some("test.rs"), false);
         assert_eq!(guard.evaluate(&read2), GuardVerdict::Allow);
+    }
+
+    // ── PC-W3-GUARD: banned-pattern hard-block tests ──────────────────────────
+
+    #[test]
+    fn pc_w3_guard_banned_run_command_blocks_even_after_strategy_reset() {
+        // Drive the 4D zero-progress ladder far enough to ban the exact run_command
+        // signature (warn-at-3 bans it; 5 repeats trip Strategy-Reset), then pivot via
+        // reset_after_strategy_pivot and confirm the ban persists.
+        let mut guard = AgentLoopGuard::new();
+        let args = json!({"command": "cargo build 2>&1 | Select-Object -Last 30"});
+        let canonical = canonicalize_tool_args("run_command", &args);
+
+        // Repeat the identical failing call with the same observation hash until the
+        // ladder bans the pattern (warn threshold) — evaluate_4d returns Some on fire.
+        let mut banned = false;
+        for _ in 0..12 {
+            if let Some((verdict, _signal)) = guard.evaluate_4d(
+                "run_command",
+                &args,
+                None,
+                Some("error: link error E0425"),
+                None,
+            ) {
+                match verdict {
+                    GuardVerdict::Allow => {}
+                    _ => { banned = true; break; }
+                }
+            }
+        }
+        assert!(banned, "expected the ladder to warn/trip on a repeated failing command");
+        assert!(
+            guard.zero_progress.banned_patterns.contains(&canonical),
+            "expected canonical signature to be banned, got {:?}",
+            guard.zero_progress.banned_patterns
+        );
+
+        // Strategy-Reset clears the streak but must keep the ban intact.
+        guard.reset_after_strategy_pivot();
+        assert_eq!(guard.zero_progress.repeat_count, 0, "streak must reset for a fresh pivot chance");
+        assert!(
+            guard.zero_progress.banned_patterns.contains(&canonical),
+            "banned_patterns must survive reset_after_strategy_pivot"
+        );
+
+        // The already-failed command is now hard-blocked, not executed.
+        assert_eq!(guard.is_pattern_banned("run_command", &args), Some(canonical.clone()));
+    }
+
+    #[test]
+    fn pc_w3_guard_distinct_read_file_ranges_not_blocked() {
+        // Distinct read_file line ranges (1-50 vs 51-100) must never be falsely
+        // blocked, even when other patterns are banned.
+        let mut guard = AgentLoopGuard::new();
+        guard.zero_progress.banned_patterns.push(
+            canonicalize_tool_args("run_command", &json!({"command": "cargo build"})),
+        );
+
+        let range_a = json!({"path": "src/lib.rs", "start_line": 1, "end_line": 50});
+        let range_b = json!({"path": "src/lib.rs", "start_line": 51, "end_line": 100});
+        assert_eq!(guard.is_pattern_banned("read_file", &range_a), None, "range 1-50 must not be blocked");
+        assert_eq!(guard.is_pattern_banned("read_file", &range_b), None, "range 51-100 must not be blocked");
+        // Distinct project_files ranges likewise never collide.
+        let read_a = json!({"action": "read", "path": "src/lib.rs", "start_line": 1, "end_line": 50});
+        let read_b = json!({"action": "read", "path": "src/lib.rs", "start_line": 51, "end_line": 100});
+        assert_eq!(guard.is_pattern_banned("project_files", &read_a), None);
+        assert_eq!(guard.is_pattern_banned("project_files", &read_b), None);
+        // Canonical forms of the two ranges must differ.
+        assert_ne!(
+            canonicalize_tool_args("read_file", &range_a),
+            canonicalize_tool_args("read_file", &range_b)
+        );
     }
 
     #[test]

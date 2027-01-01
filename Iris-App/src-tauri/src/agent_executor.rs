@@ -2910,6 +2910,12 @@ pub(super) async fn run(
     // pausing for Resume, up to MAX_LOOP_AUTO_RECOVERIES (3) times per turn.
     let auto_recover_loop_guard = setup_flags.auto_recover_loop_guard;
     let mut loop_auto_recoveries: usize = 0;
+    // PC-W3-GUARD: consecutive blocked-pattern attempts (same canonical signature blocked
+    // 3x in a row without trying a different tool or answering) → clean halt with the
+    // existing loop-guard diagnostic. Reset whenever the model tries a different tool or
+    // emits a non-tool answer.
+    let mut consecutive_blocked_attempts: usize = 0;
+    let mut last_blocked_signature: Option<String> = None;
     // Step 4.2c-10: Persistent ok:false failure counts (never cleared on auto-recovery)
     // and brief temperature boost countdown after a loop-guard auto-recovery pivot.
     let mut failed_tool_sig_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -3658,6 +3664,41 @@ pub(super) async fn run(
                         }
                     }
                     
+                    // PC-W3-GUARD: Hard-block banned loop signatures BEFORE execution.
+                    // A pattern banned by the 4D zero-progress ladder must never run again —
+                    // not even right after a Strategy-Reset (reset_after_strategy_pivot clears
+                    // the streak but keeps banned_patterns intact). Instead of executing, record
+                    // a concise reasoning line and append a synthetic BLOCKED tool result.
+                    // Safety escape: 3 consecutive blocked attempts of the SAME signature
+                    // without trying a different tool or answering → clean halt with the
+                    // existing loop-guard diagnostic.
+                    if let Some(banned_pattern) = loop_guard.is_pattern_banned(&tool, &arguments) {
+                        let same_signature = last_blocked_signature.as_deref() == Some(banned_pattern.as_str());
+                        consecutive_blocked_attempts = if same_signature { consecutive_blocked_attempts + 1 } else { 1 };
+                        last_blocked_signature = Some(banned_pattern.clone());
+                        if consecutive_blocked_attempts >= 3 {
+                            task.status = TaskStatus::Blocked;
+                            task.last_message = format!(
+                                "Loop guard halted the run: this call pattern was blocked 3 consecutive times ({banned_pattern}). Progress is saved; resume to continue."
+                            );
+                            native_messages.push(tool_result_msg(&tool, call.id.as_deref(), format!(
+                                "Loop guard tripped: blocked-pattern escape limit reached ({banned_pattern}) after 3 consecutive blocked attempts. Halting to prevent infinite repetition."
+                            )));
+                            record_reasoning(window, event_name, &mut task, &format!("Blocked banned loop pattern: {banned_pattern} (3 consecutive attempts — halting)."));
+                            break;
+                        }
+                        record_reasoning(window, event_name, &mut task, &format!("Blocked banned loop pattern: {banned_pattern}"));
+                        native_messages.push(tool_result_msg(&tool, call.id.as_deref(),
+                            "BLOCKED: This command/call pattern was banned after repeated zero-progress runs. Do NOT retry it; either use a completely different approach or finish/report with what you already have.".into()
+                        ));
+                        feedback = "Blocked banned loop pattern; change approach or finish with current evidence.".to_string();
+                        continue;
+                    }
+                    // A non-blocked call means the model is trying something different —
+                    // reset the blocked-attempt escape counter.
+                    consecutive_blocked_attempts = 0;
+                    last_blocked_signature = None;
+
                     // Build a ToolCallRecord for the guard and evaluate it EXACTLY ONCE.
                     // Step 4.2c-4: Use canonicalize_tool_args so distinct project_files reads/searches/edits
                     // never collide into a false Alternating cycle.
