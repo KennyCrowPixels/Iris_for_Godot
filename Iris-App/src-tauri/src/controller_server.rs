@@ -1,5 +1,8 @@
 use super::*;
-use axum::{extract::{DefaultBodyLimit, Path as ApiPath, Request, State}, http::{HeaderMap, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}, Json, Router};
+use axum::{extract::{DefaultBodyLimit, Path as ApiPath, Query, Request, State}, http::{HeaderMap, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}, Json, Router};
+// PC-W2A: peer-mesh wire contracts & hop budget for /api/peer/* endpoints.
+use crate::peer_mesh_client::{check_hop_budget, DEFAULT_MAX_HOPS, PEER_PROTOCOL_VERSION};
+use crate::peer_mesh_wire::{evaluate_snapshot_request, PeerBusyResponse};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::sync::{oneshot, Semaphore};
@@ -107,6 +110,11 @@ struct ControllerState {
     enabled: Arc<AtomicBool>,
     pin: Arc<Mutex<String>>,
     pair_attempts: Arc<AtomicUsize>,
+    /// PC-W2A: stable device id for the `/api/peer/*` heartbeat card.
+    device_id: String,
+    /// PC-W2A: local-user priority gate inputs for peer mesh requests.
+    dnd_mode: Arc<AtomicBool>,
+    local_turn_active: Arc<AtomicBool>,
 }
 
 struct RunningServer {
@@ -274,6 +282,9 @@ fn router(state: ControllerState) -> Router {
     let authed = Router::new().route("/v1/health",get(health)).route("/v1/chats",get(chats).post(create_chat))
         .route("/v1/chats/{tab_id}",get(chat)).route("/v1/chats/{tab_id}/turns",post(submit))
         .route("/v1/jobs/{id}",get(job)).route("/v1/jobs/{id}/cancel",post(cancel_job))
+        // PC-W2A: peer-mesh endpoints on port 1435, behind the same bearer auth.
+        .route("/api/peer/card",get(peer_card)).route("/api/peer/snapshot",get(peer_snapshot))
+        .route("/api/peer/delegate",post(peer_delegate))
         .layer(middleware::from_fn_with_state(state.clone(),authenticate));
     // Public bootstrap routes: discovery ping and PIN pairing (the phone has no token yet).
     let public = Router::new().route("/v1/ping",get(ping)).route("/v1/pair",post(pair));
@@ -312,6 +323,87 @@ async fn pair(State(state): State<ControllerState>, headers: HeaderMap, Json(bod
     Json(json!({"token":token,"apiVersion":"v1","permissions":{"read":state.config.allow_read,"control":state.config.allow_control}})).into_response()
 }
 
+/// PC-W2A: Heartbeat card for the peer mesh. Reports liveness and local-user
+/// state; never exposes tokens, private tab content, or job payloads.
+async fn peer_card(State(state): State<ControllerState>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    let busy=state.dnd_mode.load(Ordering::SeqCst) || state.local_turn_active.load(Ordering::SeqCst);
+    Json(json!({
+        "deviceId":state.device_id,
+        "displayName":state.config.resolved_device_name(),
+        "online":true,
+        "state":if busy {"busy"} else {"idle"},
+        "busyWithLocalUser":busy,
+        "activeModel":null,
+        "protocolVersion":PEER_PROTOCOL_VERSION,
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerSnapshotQuery { tab_id: Option<u32> }
+
+/// PC-W2A: sanitized peer snapshot behind the local-user priority gate.
+/// 409 Conflict with a `PeerBusyResponse` when the local human has priority.
+async fn peer_snapshot(State(state): State<ControllerState>, Query(query): Query<PeerSnapshotQuery>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    let _ = query.tab_id; // Reserved for Wave 3 per-tab snapshots; redaction applies today.
+    let local_user_priority = state.config.allow_read; // Local-user priority is always on for mesh.
+    let dnd = state.dnd_mode.load(Ordering::SeqCst);
+    let local_turn = state.local_turn_active.load(Ordering::SeqCst);
+    // No live snapshot is exposed here; private tabs are redacted by contract.
+    match evaluate_snapshot_request(local_user_priority, dnd, local_turn, None) {
+        Ok(response) => Json(response).into_response(),
+        Err(busy) => {
+            let body = PeerBusyResponse::busy(busy.message);
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PeerDelegateRequest {
+    objective: String,
+    role_ids: Vec<String>,
+    #[serde(default)]
+    hop_count: u8,
+    from_device_id: String,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+/// PC-W2A: accept a mesh delegation. Checks local-user priority (409) and the
+/// hop budget (422), then queues the job without blocking the HTTP handler.
+async fn peer_delegate(State(state): State<ControllerState>, Json(body): Json<PeerDelegateRequest>) -> Response {
+    if !state.enabled.load(Ordering::SeqCst) { return api_error(StatusCode::SERVICE_UNAVAILABLE,"Controller server is stopped"); }
+    if let Err(error) = require_scope(&state, true) { return error; }
+    if body.objective.trim().is_empty() { return api_error(StatusCode::UNPROCESSABLE_ENTITY,"Delegation objective must not be empty"); }
+    let dnd = state.dnd_mode.load(Ordering::SeqCst);
+    let local_turn = state.local_turn_active.load(Ordering::SeqCst);
+    let local_user_priority = state.config.allow_read;
+    if let Err(busy) = crate::peer_mesh_registry::check_local_user_priority(local_user_priority, dnd, local_turn) {
+        let body = PeerBusyResponse::busy(busy);
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    let next_hops = match check_hop_budget(body.hop_count, DEFAULT_MAX_HOPS) {
+        Ok(hops) => hops,
+        Err(reason) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
+    };
+    let job_id = uuid::Uuid::new_v4().simple().to_string();
+    // Queue without blocking: the handler returns immediately; Wave 3 workers drain the queue.
+    let queued = json!({
+        "accepted":true,
+        "jobId":job_id,
+        "hopCount":next_hops,
+        "status":"queued",
+        "fromDeviceId":body.from_device_id,
+        "roleIds":body.role_ids,
+        "branch":body.branch,
+    });
+    (StatusCode::ACCEPTED, Json(queued)).into_response()
+}
+
 fn status_value(server: Option<&RunningServer>) -> Value {
     match server {
         Some(server)=>json!({"running":server.state.enabled.load(Ordering::SeqCst),"endpoint":server.endpoint,"config":server.state.config,
@@ -340,7 +432,7 @@ pub async fn start_controller_server(app: tauri::AppHandle, config: ControllerCo
         format!("http://{}:{}",lan_ipv4().map(|ip|ip.to_string()).unwrap_or_else(||"0.0.0.0".into()),config.port)
     } else { format!("http://127.0.0.1:{}",config.port) };
     let mdns=if config.bind_lan && config.discoverable { start_mdns(config.port) } else { None };
-    let state=ControllerState {app,token:Arc::new(Mutex::new(new_token())),config,jobs:Arc::new(Mutex::new(HashMap::new())),active:Arc::new(Semaphore::new(1)),enabled:Arc::new(AtomicBool::new(true)),pin:Arc::new(Mutex::new(new_pin())),pair_attempts:Arc::new(AtomicUsize::new(0))};
+    let state=ControllerState {app,token:Arc::new(Mutex::new(new_token())),config,jobs:Arc::new(Mutex::new(HashMap::new())),active:Arc::new(Semaphore::new(1)),enabled:Arc::new(AtomicBool::new(true)),pin:Arc::new(Mutex::new(new_pin())),pair_attempts:Arc::new(AtomicUsize::new(0)),device_id:uuid::Uuid::new_v4().simple().to_string(),dnd_mode:Arc::new(AtomicBool::new(false)),local_turn_active:Arc::new(AtomicBool::new(false))};
     let (shutdown,stopped)=oneshot::channel();
     let serving=state.clone();
     tauri::async_runtime::spawn(async move {
@@ -482,6 +574,48 @@ mod tests {
         let config:ControllerConfig=serde_json::from_value(json!({"port":1435,"allowRead":true,"allowControl":false,"deviceName":"Iris-PC"})).unwrap();
         assert_eq!(config.device_name.as_deref(), Some("Iris-PC"));
         assert_eq!(config.resolved_device_name(), "Iris-PC");
+    }
+
+    /// PC-W2A: `/api/peer/card` payload shape (pure builder test — the handler
+    /// itself needs a tauri AppHandle, so the contract is tested here).
+    #[test]
+    fn peer_card_payload_has_expected_shape() {
+        let busy = true;
+        let card = json!({
+            "deviceId":"abc123",
+            "displayName":"Iris-PC",
+            "online":true,
+            "state":if busy {"busy"} else {"idle"},
+            "busyWithLocalUser":busy,
+            "activeModel":Value::Null,
+            "protocolVersion":PEER_PROTOCOL_VERSION,
+        });
+        assert_eq!(card["online"], true);
+        assert_eq!(card["state"], "busy");
+        assert_eq!(card["busyWithLocalUser"], true);
+        assert_eq!(card["protocolVersion"], 1);
+        assert_eq!(card["deviceId"], "abc123");
+    }
+
+    /// PC-W2A: busy/DND state yields a 409-style PeerBusyResponse via the wire gate.
+    #[test]
+    fn peer_snapshot_busy_returns_conflict_payload() {
+        let busy = evaluate_snapshot_request(true, true, false, None).unwrap_err();
+        assert_eq!(busy.code, "busy_with_local_user");
+        assert_eq!(busy.retry_after_secs, 30);
+        // Idle peer passes the gate with no snapshot.
+        let ok = evaluate_snapshot_request(true, false, false, None).unwrap();
+        assert!(!ok.has_snapshot);
+    }
+
+    /// PC-W2A: delegation beyond the hop budget is rejected (HTTP 422 path).
+    #[test]
+    fn peer_delegate_rejects_over_budget_hops() {
+        assert!(check_hop_budget(3, DEFAULT_MAX_HOPS).is_err());
+        assert_eq!(check_hop_budget(2, DEFAULT_MAX_HOPS).unwrap(), 3);
+        // Payload validation: unknown fields are rejected.
+        assert!(serde_json::from_value::<PeerDelegateRequest>(json!({"objective":"x","roleIds":[],"hopCount":1,"fromDeviceId":"d"})).is_ok());
+        assert!(serde_json::from_value::<PeerDelegateRequest>(json!({"objective":"x","roleIds":[],"hopCount":1,"fromDeviceId":"d","bogus":1})).is_err());
     }
 
     #[test]

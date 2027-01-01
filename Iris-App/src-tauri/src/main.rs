@@ -53,6 +53,8 @@ mod peer_mesh_routing;
 mod peer_mesh_capabilities;
 // Standalone peer-mesh health rollup summary helper (PC-23)
 mod peer_mesh_health_rollup;
+// Standalone peer-mesh HTTP client & baton fencing (PC-W2A)
+mod peer_mesh_client;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 
@@ -366,6 +368,11 @@ fn main() {
                     companion_store::save_companion_profile,
                     companion_store::save_companion_avatar,
                     companion_store::delete_companion_avatar,
+                    commands::list_paired_devices,
+                    commands::upsert_paired_device,
+                    commands::remove_paired_device,
+                    commands::probe_peer_card,
+                    commands::fetch_peer_snapshot_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

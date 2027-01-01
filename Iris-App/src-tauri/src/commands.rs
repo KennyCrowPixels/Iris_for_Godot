@@ -3409,6 +3409,12 @@ pub struct SetupFlags {
   #[serde(default)]
   #[serde(rename = "inferenceProvider")]
   pub inference_provider: crate::openai_provider::InferenceProviderConfig,
+  /// PC-W2B: local human takes priority over mesh peer work (defaults to true).
+  #[serde(default = "default_true_flag", rename = "localUserPriority")]
+  pub local_user_priority: bool,
+  /// PC-W2B: do-not-disturb — reject all incoming mesh delegation while on.
+  #[serde(default, rename = "dndMode")]
+  pub dnd_mode: bool,
 }
 
 fn default_terminal_auto_approve_prefixes() -> Vec<String> {
@@ -3452,6 +3458,9 @@ impl Default for SetupFlags {
       chat_font_scale: None,
       terminal_auto_approve_prefixes: default_terminal_auto_approve_prefixes(),
       inference_provider: crate::openai_provider::InferenceProviderConfig::default(),
+      // PC-W2B: mesh priority flags.
+      local_user_priority: true,
+      dnd_mode: false,
     }
   }
 }
@@ -3530,6 +3539,12 @@ pub struct SetupFlagsArgs {
   pub terminal_auto_approve_prefixes: Option<Vec<String>>,
   #[serde(default, alias = "inferenceProvider")]
   pub inference_provider: Option<crate::openai_provider::InferenceProviderConfig>,
+  /// PC-W2B: local human takes priority over mesh peer work.
+  #[serde(default, alias = "localUserPriority")]
+  pub local_user_priority: Option<bool>,
+  /// PC-W2B: do-not-disturb — reject incoming mesh delegation while on.
+  #[serde(default, alias = "dndMode")]
+  pub dnd_mode: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -5096,6 +5111,11 @@ pub struct ProjectDef {
   /// Step 4.3a-2a: secondary role ids for this project; defaults to empty.
   #[serde(default)]
   pub secondary_role_ids: Vec<String>,
+  /// PC-W2B: ids of paired peer devices reachable for this project's mesh work.
+  /// Unioned (deduped, host-first) across the appended chain in
+  /// `resolve_effective_project`; legacy JSON deserializes to an empty vec.
+  #[serde(default)]
+  pub connected_device_ids: Vec<String>,
 }
 
 /// Step 4.2 (v0.5.2-alpha.0): the flat, equal-level union of a host project and every
@@ -5125,6 +5145,8 @@ pub additional_roots: Vec<String>,
 pub primary_role_id: String,
 /// Step 4.3a-2a: deduplicated union of secondary role ids across the whole chain (host-first order).
 pub secondary_role_ids: Vec<String>,
+/// PC-W2B: deduplicated union of connected peer device ids across the whole chain (host-first order).
+pub connected_device_ids: Vec<String>,
 }
 
 /// Cycle-safe BFS over `appended_project_ids`. A visited set guarantees `A -> B -> A`
@@ -5149,6 +5171,7 @@ while let Some(current_id) = if queue.is_empty() { None } else { Some(queue.remo
   push_unique(&mut effective.bridge_ids, &project.mcp_ids);
   push_unique(&mut effective.ssh_ids, &project.ssh_ids);
   push_unique(&mut effective.secondary_role_ids, &project.secondary_role_ids);
+  push_unique(&mut effective.connected_device_ids, &project.connected_device_ids);
   if project.dataweb_enabled {
     for repo_id in project.repo_ids.iter() {
       push_unique(&mut effective.dataweb_project_ids, std::slice::from_ref(repo_id));
@@ -6410,10 +6433,23 @@ fn resolve_within_root(root: &str, rel_path: &str) -> Result<PathBuf, String> {
   let mut out = if joined.exists() {
     fs::canonicalize(&joined).map_err(|e| format!("Invalid target path: {}", e))?
   } else {
-    let parent = joined.parent().unwrap_or(&root_path);
-    let parent_canon = fs::canonicalize(parent).map_err(|e| format!("Invalid target parent: {}", e))?;
-    let leaf = joined.file_name().and_then(|n| n.to_str()).ok_or_else(|| "Invalid target leaf".to_string())?;
-    parent_canon.join(leaf)
+    // Walk up to the deepest existing ancestor so writes into new nested
+    // folders succeed while preserving canonical root-escape/symlink checks.
+    let mut existing = joined.as_path();
+    let mut missing_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+      let name = existing.file_name().ok_or_else(|| "Invalid target leaf".to_string())?;
+      missing_parts.push(name.to_os_string());
+      existing = existing.parent().ok_or_else(|| "Invalid target parent".to_string())?;
+    }
+    let mut resolved = fs::canonicalize(existing).map_err(|e| format!("Invalid target parent: {}", e))?;
+    if !resolved.starts_with(&root_canon) {
+      return Err("Path escapes repository root".to_string());
+    }
+    for part in missing_parts.into_iter().rev() {
+      resolved.push(part);
+    }
+    resolved
   };
 
   if !out.starts_with(&root_canon) {
@@ -12260,6 +12296,13 @@ pub fn set_setup_flags(app: tauri::AppHandle, args: SetupFlagsArgs) -> Result<Se
   if let Some(provider) = args.inference_provider {
     flags.inference_provider = provider;
   }
+  // PC-W2B: mesh priority flags.
+  if let Some(v) = args.local_user_priority {
+    flags.local_user_priority = v;
+  }
+  if let Some(v) = args.dnd_mode {
+    flags.dnd_mode = v;
+  }
   write_setup_flags(&app, &flags)?;
   Ok(flags)
 }
@@ -12937,4 +12980,135 @@ pub async fn generate_suggested_prompts(
     }
     
     Ok(suggestions)
+}
+// PC-W2B: paired peer-device management + peer mesh HTTP commands.
+// Devices persist to `<app_data_dir>/paired_devices.json` via
+// `peer_mesh_registry`; bearer auth tokens are kept out of that file and in a
+// separate local map (`paired_device_tokens.json`) so `PairedDevice` stays
+// secret-safe.
+
+fn paired_devices_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+  let base = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| e.to_string())?
+    .join("paired_devices.json");
+  create_dir_all(base.parent().ok_or("Invalid app data directory")?).map_err(|e| e.to_string())?;
+  Ok(base)
+}
+
+fn paired_device_tokens_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+  let base = app
+    .path()
+    .app_data_dir()
+    .map_err(|e| e.to_string())?
+    .join("paired_device_tokens.json");
+  create_dir_all(base.parent().ok_or("Invalid app data directory")?).map_err(|e| e.to_string())?;
+  Ok(base)
+}
+
+fn read_device_tokens(app: &tauri::AppHandle) -> std::collections::HashMap<String, String> {
+  let path = match paired_device_tokens_path(app) {
+    Ok(path) => path,
+    Err(_) => return std::collections::HashMap::new(),
+  };
+  match fs::read_to_string(&path) {
+    Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+    Err(_) => std::collections::HashMap::new(),
+  }
+}
+
+fn write_device_tokens(app: &tauri::AppHandle, tokens: &std::collections::HashMap<String, String>) -> Result<(), String> {
+  let path = paired_device_tokens_path(app)?;
+  let raw = serde_json::to_string_pretty(tokens).map_err(|e| e.to_string())?;
+  fs::write(path, raw).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_paired_devices(app: tauri::AppHandle) -> Result<Vec<crate::peer_mesh_registry::PairedDevice>, String> {
+  let path = paired_devices_path(&app)?;
+  crate::peer_mesh_registry::load_paired_devices_from(&path)
+}
+
+#[tauri::command]
+pub async fn upsert_paired_device(
+  app: tauri::AppHandle,
+  device: crate::peer_mesh_registry::PairedDevice,
+  token: Option<String>,
+) -> Result<Vec<crate::peer_mesh_registry::PairedDevice>, String> {
+  if device.id.trim().is_empty() {
+    return Err("Device id must not be empty".into());
+  }
+  if device.base_url.trim().is_empty() {
+    return Err("Device base URL must not be empty".into());
+  }
+  let path = paired_devices_path(&app)?;
+  crate::peer_mesh_registry::upsert_paired_device_to(&path, &device)?;
+  if let Some(token) = token.filter(|t| !t.trim().is_empty()) {
+    let mut tokens = read_device_tokens(&app);
+    tokens.insert(device.id.clone(), token);
+    write_device_tokens(&app, &tokens)?;
+  }
+  crate::peer_mesh_registry::load_paired_devices_from(&path)
+}
+
+#[tauri::command]
+pub async fn remove_paired_device(app: tauri::AppHandle, device_id: String) -> Result<Vec<crate::peer_mesh_registry::PairedDevice>, String> {
+  let path = paired_devices_path(&app)?;
+  crate::peer_mesh_registry::remove_paired_device_from(&path, &device_id)?;
+  let mut tokens = read_device_tokens(&app);
+  tokens.remove(&device_id);
+  write_device_tokens(&app, &tokens)?;
+  crate::peer_mesh_registry::load_paired_devices_from(&path)
+}
+
+#[tauri::command]
+pub async fn probe_peer_card(base_url: String, token: String) -> Result<serde_json::Value, String> {
+  crate::peer_mesh_client::fetch_peer_card(&base_url, &token).await
+}
+
+#[tauri::command]
+pub async fn fetch_peer_snapshot_cmd(
+  base_url: String,
+  token: String,
+  tab_id: Option<u32>,
+) -> Result<serde_json::Value, String> {
+  crate::peer_mesh_client::fetch_peer_snapshot(&base_url, &token, tab_id).await
+}
+
+// PC-W2B: unit tests for nested resolve_within_root + effective project device union.
+#[cfg(test)]
+mod pc_w2b_tests {
+  use super::*;
+
+  #[test]
+  fn resolve_within_root_accepts_new_nested_path_and_rejects_traversal() {
+    let dir = std::env::temp_dir().join(format!("iris_pc_w2b_{}", uuid::Uuid::new_v4().simple()));
+    create_dir_all(&dir).unwrap();
+    // Non-existent nested path (games/pulse_bastion/main.gd) must resolve, not error.
+    let resolved = resolve_within_root(dir.to_str().unwrap(), "games/pulse_bastion/main.gd").unwrap();
+    assert!(resolved.starts_with(fs::canonicalize(&dir).unwrap()));
+    assert!(resolved.ends_with(std::path::Path::new("games/pulse_bastion/main.gd")));
+    // Traversal outside the root must be rejected.
+    assert!(resolve_within_root(dir.to_str().unwrap(), "../../outside.txt").is_err());
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn effective_project_unions_connected_device_ids() {
+    let projects = vec![
+      ProjectDef { id: "a".into(), name: "A".into(), enabled: true, description: String::new(), repo_ids: vec![], entry_ids: vec![], appended_project_ids: vec!["b".into()], connected_device_ids: vec!["dev-1".into(), "dev-2".into()], ..Default::default() },
+      ProjectDef { id: "b".into(), name: "B".into(), enabled: true, description: String::new(), repo_ids: vec![], entry_ids: vec![], appended_project_ids: vec![], connected_device_ids: vec!["dev-2".into(), "dev-3".into()], ..Default::default() },
+    ];
+    let effective = resolve_effective_project("a", &projects);
+    assert_eq!(effective.connected_device_ids, vec!["dev-1".to_string(), "dev-2".to_string(), "dev-3".to_string()]);
+  }
+
+  #[test]
+  fn setup_flags_default_local_user_priority_true_and_dnd_off() {
+    // SetupFlags has required fields; use Default impl instead of empty JSON.
+    let flags = super::SetupFlags::default();
+    assert!(flags.local_user_priority);
+    assert!(!flags.dnd_mode);
+  }
 }
