@@ -177,9 +177,11 @@ type CompanionPanelProps = {
   avatars?: Partial<Record<CompanionState, string>>;
   /** C-1: Companion display name from disk-backed profile. */
   companionName?: string;
+  /** MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity. */
+  quipMode?: import("./CompanionSettingsPanel").CompanionQuipMode;
 };
 
-export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars: rawAvatars, companionName }: CompanionPanelProps) {
+export function CompanionPanel({ state, entries, durations, isRunning, assistantName = "Iris", elapsedSec, avatars: rawAvatars, companionName, quipMode }: CompanionPanelProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   // PC-V1-COMPANION-PANEL: writing/searching/verifying reuse the legacy slots.
   // Build a local map with the fallback chain (idle/thinking/reading/running_tool)
@@ -219,6 +221,39 @@ export function CompanionPanel({ state, entries, durations, isRunning, assistant
           <span className="companion-elapsed" title="Elapsed time on this request">{formatElapsedSeconds(elapsedSec)}</span>
         )}
       </div>
+      
+      {/* MAC-W2B: Companion Quip Mode — display BMO-style commentary below state badge. */}
+      {quipMode && quipMode !== "off" && (
+        <div className="companion-quip">
+          {/* Inline helper call — buildSimpleCompanionQuip is defined in App.tsx scope via import. */}
+          {(function() {
+            const latestText = entries[entries.length - 1]?.text;
+            if (!latestText || !latestText.trim()) return "Just hanging out…";
+            
+            // Inline pattern matching for BMO-style quips.
+            const text = String(latestText).toLowerCase();
+            const fileMatch = latestText.match(/\b[\w\-/]+\.(gd|cs|ts|tsx|js|jsx|py|rs|json|md)\b/i);
+            const target = fileMatch ? fileMatch[0] : (text.split(/\s+/).filter(w => w.length > 3)[0]?.replace(/[^\w\-]/g, "") || "it");
+            
+            if (/\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching)\b/i.test(text)) {
+              return `Peeking at ${target}…`;
+            }
+            if (/\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating)\b/i.test(text)) {
+              return `Patching ${target}…`;
+            }
+            if (/\b(run(ning)? (a )?tool|exec(ute|uting)?|command|shell|terminal|invoke)\b/i.test(text)) {
+              return `Running checks on ${target}…`;
+            }
+            if (/\b(error|failed|failure|exception|crash(ed)?|panic)\b/i.test(text)) {
+              return "Hmm, hit a snag — trying another angle…";
+            }
+            if (state === "thinking") return "Thinking it through…";
+            if (state === "idle") return "Standing by…";
+            return `Working on ${target}…`;
+          })()}
+        </div>
+      )}
+      
       <div className="companion-list" ref={listRef}>
         {entries.length === 0 && (
           <div className="companion-empty">No activity yet for this turn.</div>

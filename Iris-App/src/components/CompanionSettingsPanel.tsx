@@ -1,5 +1,78 @@
 import { useState, useRef } from "react";
 
+// MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity.
+export type CompanionQuipMode = "off" | "simple" | "llm";
+
+const COMPANION_QUIP_MODE_STORAGE_KEY = "iris.companion.quipMode.v1";
+const DEFAULT_COMPANION_QUIP_MODE: CompanionQuipMode = "simple";
+
+/** Read persisted quip mode from localStorage; returns default on missing/invalid. */
+export function loadCompanionQuipMode(): CompanionQuipMode {
+  if (typeof window === "undefined") return DEFAULT_COMPANION_QUIP_MODE;
+  try {
+    const raw = window.localStorage.getItem(COMPANION_QUIP_MODE_STORAGE_KEY);
+    if (raw === "off" || raw === "simple" || raw === "llm") return raw;
+  } catch {}
+  return DEFAULT_COMPANION_QUIP_MODE;
+}
+
+/** Persist quip mode to localStorage. */
+export function saveCompanionQuipMode(mode: CompanionQuipMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(COMPANION_QUIP_MODE_STORAGE_KEY, mode);
+  } catch {}
+}
+
+// MAC-W2B: BMO-style charming quips grounded in the latest work-log entry.
+const QUIP_PATTERNS = [
+  { pattern: /\b(read|reading|inspect|inspecting|scan(ning)?|search(ing)?|fetch|fetching)\b/i, templates: ["Peeking at {target}…", "Reading {target} now…", "Looking over {target}…"] },
+  { pattern: /\b(edit|editing|write|writing|patch|patching|apply|applying|save|saving|update|updating)\b/i, templates: ["Patching {target}…", "Making changes to {target}…", "Tweaking {target} a bit…"] },
+  { pattern: /\b(run(ning)? (a )?tool|exec(ute|uting)?|command|shell|terminal|invoke)\b/i, templates: ["Running checks on {target}…", "Doing the legwork with {target}…", "Hands busy with {target}…"] },
+  { pattern: /\b(error|failed|failure|exception|crash(ed)?|panic)\b/i, templates: ["Hmm, hit a snag — trying another angle…", "Oops! Reworking the approach…", "That didn't work. Let me pivot…"] },
+  { pattern: /\b(verify|verifying|reviewer|check(ing)? (build|tests|work)|cargo test|tsc|npm run check)\b/i, templates: ["Running checks on {target}…", "Verifying everything's okay with {target}…", "Double-checking {target} now…"] },
+  { pattern: /\b(search|searching|scan|scanning|lookup|web search|grep)\b/i, templates: ["Searching for clues about {target}…", "Scanning around for {target}…", "Looking up info on {target}…"] },
+];
+
+/** Extract a short filename or keyword from the entry text. */
+function extractQuipTarget(text: string): string {
+  const fileMatch = text.match(/\b[\w\-/]+\.(gd|cs|ts|tsx|js|jsx|py|rs|json|md)\b/i);
+  if (fileMatch) return fileMatch[0];
+  
+  // Fallback to first meaningful word or phrase.
+  const words = text.split(/\s+/).filter(w => w.length > 3 && !/^(the|and|for|with|that|this|from)$/i.test(w));
+  if (words.length > 0) return words[0].replace(/[^\w\-]/g, "");
+  
+  return "it";
+}
+
+/** Pure helper: build a BMO-style quip from the latest work-log entry. */
+export function buildSimpleCompanionQuip(
+  state: string,
+  latestEntryText?: string | null,
+  seed?: number
+): string {
+  if (!latestEntryText || !latestEntryText.trim()) return "Just hanging out…";
+  
+  const text = String(latestEntryText).toLowerCase();
+  const target = extractQuipTarget(String(latestEntryText));
+  
+  // Find matching pattern.
+  for (const { pattern, templates } of QUIP_PATTERNS) {
+    if (pattern.test(text)) {
+      const idx = seed !== undefined && Number.isFinite(seed)
+        ? ((Math.floor(seed) % templates.length) + templates.length) % templates.length
+        : 0;
+      return templates[idx].replace("{target}", target);
+    }
+  }
+  
+  // Default fallback.
+  if (state === "thinking") return "Thinking it through…";
+  if (state === "idle") return "Standing by…";
+  return `Working on ${target}…`;
+}
+
 export const COMPANION_AVATAR_STATES = ["idle", "thinking", "reading", "editing", "running_tool", "recovering", "paused", "error"] as const;
 export type CompanionAvatarState = (typeof COMPANION_AVATAR_STATES)[number];
 export type CompanionAvatarMap = Partial<Record<CompanionAvatarState, string>>;
@@ -18,6 +91,9 @@ export type CompanionSettingsPanelProps = {
   customChimeDataUrl?: string | null;
   onCustomChimeChange: (dataUrl: string | null) => void;
   savedHint?: string;
+  /** MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity. */
+  quipMode: CompanionQuipMode;
+  onQuipModeChange: (mode: CompanionQuipMode) => void;
 };
 
 export function sanitizeCompanionName(raw: string): string {
@@ -57,7 +133,9 @@ export function CompanionSettingsPanel({
   onCompletionSoundChange,
   customChimeDataUrl,
   onCustomChimeChange,
-  savedHint
+  savedHint,
+  quipMode,
+  onQuipModeChange
 }: CompanionSettingsPanelProps) {
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const chimeInputRef = useRef<HTMLInputElement>(null);
@@ -195,6 +273,20 @@ export function CompanionSettingsPanel({
               Reset to Default
             </button>
           )}
+        </div>
+
+        {/* MAC-W2B: Companion Commentary selector. */}
+        <div className="companion-field">
+          <label htmlFor="quip-mode-select">Companion Commentary</label>
+          <select
+            id="quip-mode-select"
+            value={quipMode}
+            onChange={(e) => onQuipModeChange(e.target.value as CompanionQuipMode)}
+          >
+            <option value="off">Off</option>
+            <option value="simple">Simple (Built-in — zero extra VRAM)</option>
+            <option value="llm">Smart Sidecar (Fast Helper LLM)</option>
+          </select>
         </div>
       </section>
 

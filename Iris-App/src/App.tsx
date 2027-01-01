@@ -62,7 +62,7 @@ import ToolsCenterPanel from "./components/ToolsCenterPanel";
 import { ReasoningDrawer } from "./components/ReasoningDrawer";
 import { ThinkingDots } from "./components/ThinkingDots";
 import { CompanionPanel, deriveCompanionState } from "./components/CompanionPanel";
-import { CompanionSettingsPanel, type CompanionAvatarMap, type CompanionAvatarState } from "./components/CompanionSettingsPanel";
+import { CompanionSettingsPanel, type CompanionAvatarMap, type CompanionAvatarState, type CompanionQuipMode, loadCompanionQuipMode, saveCompanionQuipMode, buildSimpleCompanionQuip } from "./components/CompanionSettingsPanel";
 import TrudgeStatusPanel from "./components/TrudgeStatusPanel";
 import { IrisWebInspectorPanel } from "./components/IrisWebInspectorPanel";
 import { SuggestedPromptsBar, type SuggestedPromptItem } from "./components/SuggestedPromptsBar";
@@ -70,6 +70,7 @@ import { summarizeExchange } from "./lib/summarize";
 import { toggleEntryWithDescendants, sanitizeRepoAssistantUrls } from "./lib/repoTreeHelpers";
 import { allocateNextTabId, shouldRecallHistoryOnArrow, isDuplicateTabShortcut, buildDuplicatedTabPayload, DEFAULT_DUPLICATE_TAB_CARRY_OVER, type DuplicateTabCarryOver } from "./lib/tabHelpers";
 import { startTabEmission, completeTabEmission, clearTabEmission, computeTabEmission, isNonModifierKey, type TabEmissionState } from "./lib/tabActivity";
+import { PeerDevicesPanel } from "./components/PeerDevicesPanel";
 import {
   SETTINGS_CHILD_TABS,
   WORKSPACE_CHILD_TABS,
@@ -2531,6 +2532,8 @@ type ProjectDef = {
   primaryRoleId?: string;
   /** Step 4.3b: default secondary roles (lenses) stacked on top of primary. */
   secondaryRoleIds?: string[];
+  /** MAC-W2B: paired device IDs allowed to collaborate on this project. */
+  connectedDeviceIds?: string[];
 };
 
 type RepoProjectStore = {
@@ -3412,6 +3415,8 @@ function App() {
   const [companionCustomChime, setCompanionCustomChime] = useState<string | null>(null);
   const [companionAvatars, setCompanionAvatars] = useState<CompanionAvatarMap>({});
   const [companionSavedHint, setCompanionSavedHint] = useState<string | undefined>(undefined);
+  // MAC-W2B: Companion Quip Mode — user-selectable commentary verbosity.
+  const [companionQuipMode, setCompanionQuipMode] = useState<CompanionQuipMode>(() => loadCompanionQuipMode());
   const [autonomousTasks, setAutonomousTasks] = useState<AutonomousTaskDraft[]>(() => readAutonomousTasksFromStorage());
   const [autonomousRuntimeById, setAutonomousRuntimeById] = useState<Record<string, AutonomousTaskRuntime>>(() => readAutonomousRuntimeFromStorage());
   const [autonomousDeleteConfirmId, setAutonomousDeleteConfirmId] = useState<string | null>(null);
@@ -3686,6 +3691,8 @@ function App() {
   const [projectAutoSelectingId, setProjectAutoSelectingId] = useState<string | null>(null);
   const [projectAutoStatus, setProjectAutoStatus] = useState<Record<string, string>>({});
   const [tabProjectMap, setTabProjectMap] = useState<Record<number, string | null>>({});
+  // MAC-W2B: Paired devices state for multi-device collaboration.
+  const [pairedDevices, setPairedDevices] = useState<import("./lib/peerDevices").PairedDevice[]>([]);
   // PC-5: Smart prompt suggestions state.
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
@@ -4059,6 +4066,7 @@ function App() {
     promptHistoryIndexRef.current = -1;
     promptHistoryDraftRef.current = "";
   }, [activeTab]);
+
   const activeProject = repoStore.projects.find((p) => p.id === activeProjectId) || null;
   useEffect(() => {
     if (currentTab?.type === "chat") lastContextChatRef.current = activeTab;
@@ -10018,6 +10026,17 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }, []);
 
+  // MAC-W2B: Load paired devices on mount and when opening Devices tab.
+  useEffect(() => {
+    if (workspaceTab === "Devices") {
+      void invoke("list_paired_devices").then((devices) => {
+        setPairedDevices(Array.isArray(devices) ? devices : []);
+      }).catch(() => {
+        // Silently ignore errors — panel will show empty state.
+      });
+    }
+  }, [workspaceTab]);
+
   // C-1: Handle avatar change — persist to disk via save_companion_avatar / delete_companion_avatar
   async function handleCompanionAvatarChange(state: CompanionAvatarState, dataUrl: string | null) {
     try {
@@ -12584,6 +12603,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             ref={dragProvided.innerRef}
             {...dragProvided.draggableProps}
             className={`tab-wrapper${tab.id === activeTab ? " active" : ""}${dragState.isDragging ? " dragging" : ""}${(tabEmissionStates[tab.id] || "idle") !== "idle" ? ` emission-${tabEmissionStates[tab.id]}` : ""}`}
+            onPointerDown={() => { if (tab.id === activeTab) setTabEmissionStates(prev => ({ ...prev, [tab.id]: clearTabEmission(prev[tab.id] || "idle") })); }}
+            onKeyDown={(e) => { if (tab.id === activeTab && isNonModifierKey(e.key)) setTabEmissionStates(prev => ({ ...prev, [tab.id]: clearTabEmission(prev[tab.id] || "idle") })); }}
           >
             <button
               {...dragProvided.dragHandleProps}
@@ -13642,6 +13663,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               })()}
               avatars={companionAvatars}
               companionName={companionName}
+              quipMode={companionQuipMode}
             />
           )}
 
@@ -13795,6 +13817,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             customChimeDataUrl={companionCustomChime}
             onCustomChimeChange={handleCustomChimeChange}
             savedHint={companionSavedHint}
+            quipMode={companionQuipMode}
+            onQuipModeChange={(mode) => { setCompanionQuipMode(mode); saveCompanionQuipMode(mode); }}
           />
         </div>
       )}
@@ -15333,6 +15357,38 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                         </div>
                       </div>
 
+                      {/* MAC-W2B: Connected Iris Devices checklist for multi-device collaboration. */}
+                      {pairedDevices.filter((d) => d.enabled).length > 0 && (
+                        <div style={{ marginBottom: 8 }}>
+                          <div style={{ fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
+                            Connected Iris Devices
+                            <span style={{ color: isLightMode ? "#4b627a" : "#9fb2c9", fontWeight: 400 }}> — paired devices that can collaborate on this project.</span>
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                            {pairedDevices.filter((d) => d.enabled).map((device) => (
+                              <label key={device.id} style={{ fontSize: 12, color: "var(--app-text)", border: "1px solid var(--app-border)", borderRadius: 6, padding: "4px 8px", background: isLightMode ? "rgba(255,255,255,0.12)" : "transparent" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={(project.connectedDeviceIds || []).includes(device.id)}
+                                  onChange={async (e) => {
+                                    const checked = e.target.checked;
+                                    const nextConnected = checked
+                                      ? Array.from(new Set([...(project.connectedDeviceIds || []), device.id]))
+                                      : (project.connectedDeviceIds || []).filter((id) => id !== device.id);
+                                    await persistRepoStore({
+                                      ...repoStore,
+                                      projects: repoStore.projects.map((p) => p.id === project.id ? { ...p, connectedDeviceIds: nextConnected } : p),
+                                    });
+                                  }}
+                                  style={{ marginRight: 6 }}
+                                />
+                                {device.displayName}
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       <div style={{ marginBottom: 8 }}>
                         <div style={{ fontSize: 12, color: "var(--app-text)", marginBottom: 4 }}>
                           Default Primary Role
@@ -16616,6 +16672,68 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           {currentTab?.type === "workspace" && workspaceTab === "Devices" && (
             <>
               <ServerSettings />
+              {/* MAC-W2B: Mount PeerDevicesPanel for paired device management. */}
+              <PeerDevicesPanel
+                devices={pairedDevices}
+                cards={{}}
+                policy={{ localUserPriority: false, dndMode: false }}
+                busyDeviceId={null}
+                onTogglePolicy={(field) => {
+                  // MAC-W2B: Wire policy toggles through set_setup_flags.
+                  if (field === "localUserPriority") {
+                    void invoke("set_setup_flags", { localUserPriority: true });
+                  } else if (field === "dndMode") {
+                    void invoke("set_setup_flags", { dndMode: true });
+                  }
+                }}
+                onAddDevice={async (draft) => {
+                  // MAC-W2B: Add device via upsert_paired_device.
+                  await invoke("upsert_paired_device", {
+                    deviceId: null,
+                    displayName: draft.displayName,
+                    baseUrl: draft.baseUrl,
+                    trustMode: "read_only",
+                    enabled: true,
+                    token: draft.token || null,
+                  });
+                }}
+                onRemoveDevice={async (deviceId) => {
+                  // MAC-W2B: Remove device.
+                  await invoke("remove_paired_device", { deviceId });
+                }}
+                onToggleEnabled={async (deviceId, enabled) => {
+                  // MAC-W2B: Toggle enabled state via upsert.
+                  const device = pairedDevices.find((d) => d.id === deviceId);
+                  if (device) {
+                    await invoke("upsert_paired_device", {
+                      deviceId: device.id,
+                      displayName: device.displayName,
+                      baseUrl: device.baseUrl,
+                      trustMode: device.trustMode,
+                      enabled,
+                      token: null,
+                    });
+                  }
+                }}
+                onChangeTrustMode={async (deviceId, mode) => {
+                  // MAC-W2B: Change trust mode via upsert.
+                  const device = pairedDevices.find((d) => d.id === deviceId);
+                  if (device) {
+                    await invoke("upsert_paired_device", {
+                      deviceId: device.id,
+                      displayName: device.displayName,
+                      baseUrl: device.baseUrl,
+                      trustMode: mode,
+                      enabled: device.enabled,
+                      token: null,
+                    });
+                  }
+                }}
+                onTestDevice={async (deviceId) => {
+                  // MAC-W2B: Probe peer card.
+                  await invoke("probe_peer_card", { deviceId });
+                }}
+              />
             <div className="llm-settings-card runtime-preferences">
               <div className="server-section">
                 <div style={{ marginBottom: 8, color: isLightMode ? "#26384d" : "#dbe9ff", fontWeight: 700, fontSize: 12 }}>
