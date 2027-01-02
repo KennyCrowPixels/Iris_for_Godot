@@ -6435,7 +6435,7 @@ function App() {
         await handleDuplicateTab(activeChat);
         return;
       }
-      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "t") {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.code === "KeyT" || e.key.toLowerCase() === "t")) {
         e.preventDefault();
         const chatTabs = tabs.filter(tab => tab.type === "chat");
         if (chatTabs.length >= 8) return;
@@ -6482,7 +6482,7 @@ function App() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
     // eslint-disable-next-line
-  }, [tabs, menuLocked]);
+  }, [tabs, activeTab, menuLocked]);
 
   function updateTabMessages(tabId: number, updater: (msgs: Message[]) => Message[]) {
     setTabs(tabs =>
@@ -10208,15 +10208,13 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     }
   }, []);
 
-  // MAC-W2B: Load paired devices on mount and when opening Devices tab.
+  // MAC-W2B: Load paired devices on mount and whenever opening Workspace -> Devices.
   useEffect(() => {
-    if (workspaceTab === "Devices") {
-      void invoke("list_paired_devices").then((devices) => {
-        setPairedDevices(normalizePeerDevicesFromBackend(devices));
-      }).catch(() => {
-        // Silently ignore errors — panel will show empty state.
-      });
-    }
+    void invoke("list_paired_devices").then((devices) => {
+      setPairedDevices(normalizePeerDevicesFromBackend(devices));
+    }).catch(() => {
+      // Silently ignore errors — panel will show empty state.
+    });
   }, [workspaceTab]);
 
   // MAC-W3A: Poll peer heartbeats while Workspace -> Devices or chat Devices popover is open.

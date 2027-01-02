@@ -218,6 +218,11 @@ pub async fn peer_get_snapshot(
     .map_err(|_| "Peer snapshot timed out after 10s".to_string())?
 }
 
+/// Build the camelCase JSON payload expected by `controller_server::TurnRequest`.
+fn build_turn_request_body(input: &str) -> Value {
+    json!({ "input": input, "networkAllowed": false })
+}
+
 /// Delegate a task to a paired Iris peer with hop-count & trust gating and 409 backoff.
 pub async fn peer_delegate_task(
     app: &tauri::AppHandle,
@@ -290,7 +295,7 @@ pub async fn peer_delegate_task(
         .post(format!("{base}/v1/chats/{target_tab_id}/turns"))
         .headers(headers)
         .header(HOP_COUNT_HEADER, next_hop.to_string())
-        .json(&json!({ "input": input, "network_allowed": false }))
+        .json(&build_turn_request_body(&input))
         .send()
         .await
         .map_err(|e| format!("Peer turn request failed: {e}"))?;
@@ -309,13 +314,20 @@ pub async fn peer_delegate_task(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err("Peer rejected turn with HTTP 429 (hop count limit reached).".into());
     }
-    let body: Value = res
-        .json()
+    let raw_body = res
+        .text()
         .await
-        .map_err(|e| format!("Peer turn returned invalid JSON: {e}"))?;
+        .map_err(|e| format!("Failed reading peer turn response: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Peer delegation rejected with HTTP {status}"));
+        let detail = raw_body.trim().chars().take(240).collect::<String>();
+        return Err(if detail.is_empty() {
+            format!("Peer delegation rejected with HTTP {status}")
+        } else {
+            format!("Peer delegation rejected with HTTP {status}: {detail}")
+        });
     }
+    let body: Value = serde_json::from_str(&raw_body)
+        .map_err(|e| format!("Peer turn returned invalid JSON: {e}"))?;
     Ok(json!({
         "busy": false,
         "peer": dev.display_name,
@@ -444,6 +456,14 @@ mod tests {
         assert!(check_delegation_trust(TrustMode::Untrusted, false).is_ok());
         assert!(check_delegation_trust(TrustMode::Verified, true).is_ok());
         assert!(check_delegation_trust(TrustMode::Trusted, true).is_ok());
+    }
+
+    #[test]
+    fn turn_request_body_uses_camel_case_network_allowed() {
+        let body = build_turn_request_body("hello");
+        assert_eq!(body.get("input").and_then(Value::as_str), Some("hello"));
+        assert_eq!(body.get("networkAllowed").and_then(Value::as_bool), Some(false));
+        assert!(body.get("network_allowed").is_none());
     }
 
     #[test]
