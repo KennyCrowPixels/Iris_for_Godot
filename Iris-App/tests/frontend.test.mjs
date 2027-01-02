@@ -1913,3 +1913,117 @@ test("MAC-W3-UI1/UI2: LAN discovery layout, per-repo tree scroll, unified checkb
   assert.doesNotMatch(app, /onBlur=\{\(\) => persistGeneralSettings\(\{ assistantName \}\)\}/);
   assert.match(app, /onCompanionNameChange=\{\(name\) => \{ setCompanionName\(name\); setAssistantName\(name\); \}\}/);
 });
+
+test("MAC-R1A-FIXED: Companion profile persistence with blur and Save button", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+
+  // Verify save_companion_profile is called with exact Rust arg names.
+  assert.match(app, /invoke\("save_companion_profile"/);
+  assert.match(app, /companionName:/);
+  assert.match(app, /personaPrompt:/);
+  assert.match(app, /completionSoundEnabled:/);
+
+  // Verify get_companion_profile hydrates companionName and personaPrompt.
+  assert.match(app, /invoke<\{ companionName: string; personaPrompt: string/);
+  assert.match(app, /setCompanionName\(profile\.companionName \|\| "Iris"\)/);
+  assert.match(app, /setCompanionPersonaPrompt\(profile\.personaPrompt \|\| ""\)/);
+
+  // Verify blur and Save handlers exist.
+  assert.match(app, /function handlePersonaBlur\(\)/);
+  assert.match(app, /function handleSaveCompanion\(\)/);
+  assert.match(app, /onPersonaBlur={handlePersonaBlur}/);
+  assert.match(app, /onSave={handleSaveCompanion}/);
+
+  // Verify panel has Save button.
+  assert.match(panel, /onSave\?: \(\) => void/);
+  assert.match(panel, /companion-btn-save/);
+});
+
+test("MAC-R1A-FIXED: Tab-switch resets suggestion chips", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Verify activeTab effect resets suggestions.
+  assert.match(app, /useEffect\(\(\) => \{\s*suggestionEpochRef\.current \+= 1/s);
+  assert.match(app, /setSuggestedPrompts\(\[\]\)/);
+  assert.match(app, /setSuggestedPromptsVisible\(false\)/);
+  assert.match(app, /setSuggestedPromptsLoading\(false\)/);
+});
+
+test("MAC-R1B: Task Notes template uses structured headings and caps turn entries at ~400 chars", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Structured headings present in the template.
+  assert.match(app, /## Objective/);
+  assert.match(app, /## Confirmed Decisions \/ Key Facts/);
+  assert.match(app, /## Checklist/);
+  assert.match(app, /## Next Step/);
+
+  // Compact summary helper exists with a ~400 char cap.
+  assert.match(app, /function summarizeAutonomousNotesEntry\(text: string\): string/);
+  assert.match(app, /AUTONOMOUS_NOTES_ENTRY_MAX_CHARS = 400/);
+
+  // Completed/paused turns append the compact entry instead of a raw bubble copy.
+  assert.match(app, /const notesEntry = summarizeAutonomousNotesEntry\(lastAssistantText\)/);
+  assert.match(app, /cognitiveDoc: `\$\{task\.cognitiveDoc\.trim\(\)\}\\n\$\{notesEntry\}`/);
+});
+
+test("MAC-R1B: companion quip label wraps across up to 3 lines", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const css = readFileSync(new URL("../src/App.css", import.meta.url), "utf8");
+
+  const ruleMatch = css.match(/\.companion-state-label\s*\{([\s\S]*?)\}/);
+  assert.ok(ruleMatch, ".companion-state-label rule must exist in App.css");
+  const rule = ruleMatch[1];
+  assert.match(rule, /white-space:\s*normal;/);
+  assert.match(rule, /overflow-wrap:\s*anywhere;/);
+  assert.match(rule, /display:\s*-webkit-box;/);
+  assert.match(rule, /-webkit-line-clamp:\s*3;/);
+  assert.match(rule, /-webkit-box-orient:\s*vertical;/);
+  assert.doesNotMatch(rule, /white-space:\s*nowrap/);
+});
+
+test("MAC-R1B: smart quips refresh on companion phase change with a 2500ms cooldown", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Phase key derived from deriveCompanionState so thinking -> reading -> running_tool
+  // -> writing transitions each trigger a refresh.
+  assert.match(app, /const phaseKey = `\$\{deriveCompanionState\(\{/);
+  assert.match(app, /isWriting: Boolean\(isStreamingTextByTab\[activeTab\]\)/);
+
+  // Cooldown stays at 2500ms but a phase change bypasses it.
+  const cooldownIdx = app.indexOf("if (now - companionQuipLastCallRef.current < 2500 && phaseKey === companionQuipLastStepRef.current) return;");
+  assert.ok(cooldownIdx >= 0, "Cooldown must be conditional on unchanged phase key.");
+
+  // The step ref is updated after each quip so the next phase change can fire again.
+  const stepUpdate = app.indexOf("companionQuipLastStepRef.current = latestStep;");
+  assert.ok(stepUpdate > cooldownIdx, "companionQuipLastStepRef must be recorded for phase comparison.");
+
+  // Effect deps include the streaming flag so writing transitions re-run the effect.
+  assert.match(app, /\}, \[companionQuipMode, isGenerating, respondingTab, activeTab, workLogByTab, companionName, isStreamingTextByTab\]\);/);
+});
+
+test("MAC-R1A-FIXED: LAN scan has 5s timeout guard", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Verify Promise.race with timeout.
+  assert.match(app, /const timeoutPromise = new Promise\(\(_, reject\) => \s*setTimeout\(\(\) => reject\(new Error\("timeout"\)\), 5000\)/);
+  assert.match(app, /await Promise\.race\(\[/);
+  assert.match(app, /invoke<Array<Record<string, any>>>\("discover_local_iris_peers"\)/);
+
+  // Verify timeout error handling.
+  assert.match(app, /if \(err\.message === "timeout"\)/);
+  assert.match(app, /LAN scan timed out after 5s/);
+  assert.match(app, /setIsScanningLan\(false\)/);
+});
