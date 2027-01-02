@@ -1380,7 +1380,7 @@ async fn review_research(
 
 async fn assess_evidence_need(client: &reqwest::Client, request: &OllamaChatRequest, budget: &ModelBudget, control: &RunControl, project_context: &str, saved_goal: Option<&str>, tools: &[Value], memory: &str, provider_config: &crate::openai_provider::InferenceProviderConfig) -> Result<agent_research::EvidenceNeed,String> {
     let mut intake_budget=budget.clone();
-    intake_budget.output_tokens=280;
+    intake_budget.output_tokens=2048;
     let latest=request.messages.iter().rposition(|message|message.role=="user").unwrap_or(0);
     let context=request.messages[..latest].iter().rev().filter(|message|matches!(message.role.as_str(),"user"|"assistant")).take(8)
         .map(|message|format!("{}: {}",message.role,excerpt(&message.content,300))).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");

@@ -12853,8 +12853,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         )}
         {currentTab?.type === "chat" && (
           <div style={{ marginLeft: "auto", paddingRight: 12, display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
-            {/* MAC-W3A: Devices button beside Bridge Servers */}
-            {showChatBridgeControls && (
+            {/* MAC-W3A: Devices button beside Bridge Servers (shown whenever peers exist or bridges are on) */}
+            {(showChatBridgeControls || pairedDevices.length > 0) && (
               <button
                 className={`setup-btn chat-devices-trigger-btn${chatDevicesPanelOpen ? " primary" : ""}`}
                 onClick={() => {
@@ -13048,7 +13048,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
               </div>
             )}
             {/* MAC-W3A: Chat-side Devices popover */}
-            {showChatBridgeControls && chatDevicesPanelOpen && (
+            {(showChatBridgeControls || pairedDevices.length > 0) && chatDevicesPanelOpen && (
               <div style={{ position: "absolute", top: "calc(100% + 6px)", right: 0, minWidth: 320, maxWidth: 460, maxHeight: 420, overflowY: "auto", border: "1px solid var(--app-border)", borderRadius: 8, padding: 8, background: "var(--app-panel-bg)", display: "flex", flexDirection: "column", gap: 6, boxShadow: "0 6px 18px rgba(0,0,0,0.35)", zIndex: 280 }}>
                 <div style={{ fontSize: 12, fontWeight: 600, color: "var(--app-text)", marginBottom: 4 }}>Paired Devices</div>
                 {pairedDevices.length === 0 ? (
