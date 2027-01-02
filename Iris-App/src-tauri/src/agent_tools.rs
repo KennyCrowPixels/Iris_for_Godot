@@ -260,6 +260,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "roll_dice",
     "git_worktree_sandbox",
     "model_catalog",
+    "peer_status",
+    "peer_get_snapshot",
+    "peer_job_status",
 ];
 
 /// Tools whose mutating actions require explicit user approval.
@@ -273,6 +276,8 @@ const APPROVAL_TOOLS: &[&str] = &[
     "desktop_action",
     "git_worktree_sandbox",
     "run_command",
+    "peer_delegate_task",
+    "peer_cancel_job",
 ];
 
 /// Build the live tool catalog for the Tools Center: every tool the Rust

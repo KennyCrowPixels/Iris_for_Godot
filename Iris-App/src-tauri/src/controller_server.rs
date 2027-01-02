@@ -292,6 +292,13 @@ struct TurnRequest {
 
 async fn submit(State(state): State<ControllerState>, ApiPath(tab_id): ApiPath<u32>, headers: HeaderMap, Json(body): Json<TurnRequest>) -> Response {
     if let Err(error)=require_scope(&state,true) { return error; }
+    if let Some(raw_hop) = headers.get(crate::peer_agent_tools::HOP_COUNT_HEADER).and_then(|v| v.to_str().ok()) {
+        if let Ok(hop) = raw_hop.trim().parse::<u8>() {
+            if hop >= crate::peer_agent_tools::MAX_PEER_HOPS {
+                return api_error(StatusCode::TOO_MANY_REQUESTS, "Peer delegation hop limit reached");
+            }
+        }
+    }
     if body.input.chars().count()>16000 { return api_error(StatusCode::BAD_REQUEST,"Input must be at most 16000 characters"); }
     if body.input.trim().is_empty() && body.images.is_empty() { return api_error(StatusCode::BAD_REQUEST,"Provide a message or at least one image"); }
     if body.images.len()>6 { return api_error(StatusCode::BAD_REQUEST,"At most 6 images per turn"); }
