@@ -4137,6 +4137,15 @@ function App() {
     promptHistoryDraftRef.current = "";
   }, [activeTab]);
 
+  // MAC-R1A: Clear suggestion chips on tab switch to prevent stale flash.
+  useEffect(() => {
+    suggestionEpochRef.current += 1;
+    setSuggestedPrompts([]);
+    setSuggestedPromptsVisible(false);
+    setSuggestedPromptsLoading(false);
+  }, [activeTab]);
+
+
   const activeProject = repoStore.projects.find((p) => p.id === activeProjectId) || null;
   useEffect(() => {
     if (currentTab?.type === "chat") lastContextChatRef.current = activeTab;
@@ -5060,6 +5069,7 @@ function App() {
 
   function showRuntimeToast(message: string, ms = 4500) {
     setHwToast(message);
+
     if (hwToastTimerRef.current) clearTimeout(hwToastTimerRef.current);
     hwToastTimerRef.current = setTimeout(() => setHwToast(null), ms);
   }
@@ -5069,7 +5079,13 @@ function App() {
     setIsScanningLan(true);
     setLanScanStatus("Scanning LAN...");
     try {
-      const raw = await invoke<Array<Record<string, any>>>("discover_local_iris_peers");
+    const timeoutPromise = new Promise((_, reject) => 
+      setTimeout(() => reject(new Error("timeout")), 5000)
+    );
+      const raw = await Promise.race([
+        invoke<Array<Record<string, any>>>("discover_local_iris_peers"),
+        timeoutPromise
+      ]);
       if (Array.isArray(raw) && raw.length > 0) {
         setDiscoveredPeers(
           raw.map((p) => ({
@@ -5089,11 +5105,19 @@ function App() {
         setLanScanStatus(msg);
         showRuntimeToast("No nearby Iris devices found.");
       }
-    } catch (err) {
-      setDiscoveredPeers([]);
-      const msg = `LAN scan unavailable: ${err instanceof Error ? err.message : String(err)}`;
-      setLanScanStatus(msg);
-      showRuntimeToast(msg);
+    } catch (err: any) {
+      if (err.message === "timeout") {
+        setDiscoveredPeers([]);
+        const msg = "LAN scan timed out after 5s — add devices manually by IP:port.";
+        setLanScanStatus(msg);
+        showRuntimeToast(msg);
+      } else {
+        setDiscoveredPeers([]);
+        const msg = `LAN scan unavailable: ${err instanceof Error ? err.message : String(err)}`;
+        setLanScanStatus(msg);
+        showRuntimeToast(msg);
+      }
+
     } finally {
       setIsScanningLan(false);
     }
@@ -10124,10 +10148,20 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
       await invoke("save_companion_profile", { companionName: name, personaPrompt: persona, completionSoundEnabled: sound });
       setCompanionSavedHint("Saved");
       setTimeout(() => setCompanionSavedHint(undefined), 2000);
-    } catch {
-      // Silently ignore persistence failures
+    } catch (err) {
+      showRuntimeToast(`Failed to save companion profile: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+
+  function handlePersonaBlur() {
+    void persistCompanionProfile(companionName, companionPersonaPrompt, companionCompletionSound);
+  }
+
+  function handleSaveCompanion() {
+    setAssistantName(companionName);
+    void persistCompanionProfile(companionName, companionPersonaPrompt, companionCompletionSound);
+  }
+
 
   // MAC-UX-CHIME: Handle custom chime change - persist to localStorage
   function handleCustomChimeChange(dataUrl: string | null) {
@@ -14074,6 +14108,8 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
           <CompanionSettingsPanel
             companionName={companionName}
             onCompanionNameChange={(name) => { setCompanionName(name); setAssistantName(name); }}
+            onPersonaBlur={handlePersonaBlur}
+            onSave={handleSaveCompanion}
             personaPrompt={companionPersonaPrompt}
             onPersonaPromptChange={setCompanionPersonaPrompt}
             avatars={companionAvatars}

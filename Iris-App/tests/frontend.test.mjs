@@ -1913,3 +1913,59 @@ test("MAC-W3-UI1/UI2: LAN discovery layout, per-repo tree scroll, unified checkb
   assert.doesNotMatch(app, /onBlur=\{\(\) => persistGeneralSettings\(\{ assistantName \}\)\}/);
   assert.match(app, /onCompanionNameChange=\{\(name\) => \{ setCompanionName\(name\); setAssistantName\(name\); \}\}/);
 });
+
+test("MAC-R1A-FIXED: Companion profile persistence with blur and Save button", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../src/components/CompanionSettingsPanel.tsx", import.meta.url), "utf8");
+
+  // Verify save_companion_profile is called with exact Rust arg names.
+  assert.match(app, /invoke\("save_companion_profile"/);
+  assert.match(app, /companionName:/);
+  assert.match(app, /personaPrompt:/);
+  assert.match(app, /completionSoundEnabled:/);
+
+  // Verify get_companion_profile hydrates companionName and personaPrompt.
+  assert.match(app, /invoke<\{ companionName: string; personaPrompt: string/);
+  assert.match(app, /setCompanionName\(profile\.companionName \|\| "Iris"\)/);
+  assert.match(app, /setCompanionPersonaPrompt\(profile\.personaPrompt \|\| ""\)/);
+
+  // Verify blur and Save handlers exist.
+  assert.match(app, /function handlePersonaBlur\(\)/);
+  assert.match(app, /function handleSaveCompanion\(\)/);
+  assert.match(app, /onPersonaBlur={handlePersonaBlur}/);
+  assert.match(app, /onSave={handleSaveCompanion}/);
+
+  // Verify panel has Save button.
+  assert.match(panel, /onSave\?: \(\) => void/);
+  assert.match(panel, /companion-btn-save/);
+});
+
+test("MAC-R1A-FIXED: Tab-switch resets suggestion chips", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Verify activeTab effect resets suggestions.
+  assert.match(app, /useEffect\(\(\) => \{\s*suggestionEpochRef\.current \+= 1/s);
+  assert.match(app, /setSuggestedPrompts\(\[\]\)/);
+  assert.match(app, /setSuggestedPromptsVisible\(false\)/);
+  assert.match(app, /setSuggestedPromptsLoading\(false\)/);
+});
+
+test("MAC-R1A-FIXED: LAN scan has 5s timeout guard", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Verify Promise.race with timeout.
+  assert.match(app, /const timeoutPromise = new Promise\(\(_, reject\) => \s*setTimeout\(\(\) => reject\(new Error\("timeout"\)\), 5000\)/);
+  assert.match(app, /await Promise\.race\(\[/);
+  assert.match(app, /invoke<Array<Record<string, any>>>\("discover_local_iris_peers"\)/);
+
+  // Verify timeout error handling.
+  assert.match(app, /if \(err\.message === "timeout"\)/);
+  assert.match(app, /LAN scan timed out after 5s/);
+  assert.match(app, /setIsScanningLan\(false\)/);
+});

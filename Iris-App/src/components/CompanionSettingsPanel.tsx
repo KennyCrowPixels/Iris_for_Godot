@@ -84,6 +84,7 @@ export type CompanionSettingsPanelProps = {
   onPersonaPromptChange: (text: string) => void;
   onPersonaBlur?: () => void;
   onResetPersona?: () => void;
+  onSave?: () => void;
   avatars: CompanionAvatarMap;
   onAvatarChange: (state: CompanionAvatarState, dataUrl: string | null) => void;
   completionSoundEnabled: boolean;
@@ -126,6 +127,7 @@ export function CompanionSettingsPanel({
   personaPrompt,
   onPersonaPromptChange,
   onPersonaBlur,
+  onSave,
   onResetPersona,
   avatars,
   onAvatarChange,
@@ -271,6 +273,11 @@ export function CompanionSettingsPanel({
           {onResetPersona && (
             <button type="button" onClick={onResetPersona} className="companion-btn-reset">
               Reset to Default
+            </button>
+          )}
+          {onSave && (
+            <button type="button" onClick={onSave} className="companion-btn-save">
+              Save Profile
             </button>
           )}
         </div>
