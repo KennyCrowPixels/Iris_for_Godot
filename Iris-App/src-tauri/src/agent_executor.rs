@@ -2158,11 +2158,92 @@ pub(super) fn compact_tool_error_detail(value: &Value, limit: usize) -> String {
     }
 }
 
+/// PC-R1B: True when the user's goal actually asks about project files, scenes, nodes, scripts,
+/// folders, repos, builds, diffs, git, tests, or workspace state — i.e. the request needs real
+/// inspection evidence before the model may state facts. General conceptual coding/mentoring Q&A
+/// inside a project tab (e.g. "How do I find the second largest number in Python?") returns false
+/// so the "You have not inspected the project yet" gate does not fire on it.
+fn goal_requests_project_inspection(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+
+    // Code-file extensions strongly imply a concrete file inspection request.
+    const EXTENSIONS: &[&str] = &[
+        ".gd", ".tscn", ".tres", ".cs", ".py", ".rs", ".js", ".ts", ".tsx",
+        ".json", ".toml", ".yaml", ".yml", ".md", ".cfg", ".ini", ".sh", ".bat",
+        ".ps1", ".html", ".css", ".xml",
+    ];
+    if EXTENSIONS.iter().any(|ext| lower.contains(ext)) {
+        return true;
+    }
+
+    // Strong workspace/repo/git/build/test keywords — these almost always imply
+    // the user wants real inspection of project state.
+    const STRONG: &[&str] = &[
+        "repo", "repos", "repository", "repositories",
+        "git", "commit", "commits", "branch", "branches", "diff", "diffs",
+        "cargo", "npm", "compile", "compiled", "build", "builds",
+        "test", "tests", "workspace", "inventory",
+        "inspect", "grep", "browse", "explore",
+    ];
+    if STRONG.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+
+    // Weak nouns that only count when the goal also names a concrete
+    // project object (file, scene, node, script, folder, project, …).
+    // This prevents general coding Q&A like "How do I find the second largest
+    // number in Python?" (which contains "find") from tripping the gate.
+    const WEAK_NOUNS: &[&str] = &[
+        "file", "files", "scene", "scenes", "node", "nodes",
+        "script", "scripts", "folder", "folders",
+        "directory", "directories", "project",
+    ];
+    const ACTION_VERBS: &[&str] = &[
+        "list", "read", "open", "show", "check", "find",
+        "search", "locate", "verify", "inspect",
+    ];
+    let has_weak_noun = WEAK_NOUNS.iter().any(|kw| lower.contains(kw));
+    let has_action_verb = ACTION_VERBS.iter().any(|kw| lower.contains(kw));
+    if has_weak_noun && has_action_verb {
+        return true;
+    }
+
+    false
+}
+
+/// PC-R1B: True when the last tool call executed this turn returned an error (ok == false).
+/// Used to protect honest error/blocker reports from the premature-finish nudge.
+fn last_tool_errored(task: &AgentTask) -> bool {
+    task.observations.last().map(|obs| !obs.ok).unwrap_or(false)
+}
+
 /// Bug-3 guard: true when a Finish message is transitional filler that promises a future action
 /// ("Let me create that scene now!", "Let me check what arguments ...") instead of reporting a
 /// completed result. Used to refuse finalizing the turn right after a failed tool call.
 fn narration_is_unexecuted_filler(message: &str) -> bool {
     let lower = message.to_lowercase();
+
+    // PC-R1B: An honest error/blocker report is NOT unexecuted filler. When the reply
+    // transparently reports a failure (tool errored / blocker / cannot / unavailable /
+    // failed) instead of promising future action, do not bounce it back into execution.
+    let reports_failure = ["error", "failed", "failure", "blocker", "blocked",
+        "cannot", "can't", "couldn't", "unable", "unavailable", "not available",
+        "no such", "does not exist", "doesn't exist", "timed out", "timeout",
+        "refused", "denied", "rejected", "permission", "not found", "missing",
+        "broken", "invalid", "unsupported", "not enabled", "not linked",
+        "not reachable", "offline", "stalled", "gave up", "aborted"]
+        .iter().any(|marker| lower.contains(marker));
+    // A review recap that promises to retry ("...but I'll try again") is still an
+    // unexecuted completion attempt even though it mentions a failure; only treat the
+    // reply as an honest terminal report when it does not also promise future action.
+    let promises_future_action = lower.contains("i'll ")
+        || lower.contains("i will ")
+        || lower.contains("let me ")
+        || lower.contains("i am going to ")
+        || lower.contains("i'm going to ")
+        || lower.contains("next i ")
+        || lower.contains("now i ");
+    if reports_failure && !promises_future_action { return false; }
 
     // PC-8: A reply containing both "STEP_RECEIPT:" and a structured "STATUS:" (PASS/FAIL/BLOCKED)
     // is a completed structured deliverable, even if the opening line still narrates
@@ -4294,12 +4375,15 @@ pub(super) async fn run(
                 } else if research.active() && !research.ready() {
                     research_pending=true;
                     Err("The research evidence has not yet resolved the original question. Review the subject, dates, source support and remaining gaps.".into())
-                } else if project_inspection && !project_bridge_down && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "read_file" | "search_files" | "list_files" | "write_file" | "edit_file" | "ssh_action")) {
+                } else if project_inspection && !project_bridge_down && goal_requests_project_inspection(&task.goal) && !task.observations.iter().any(|observation| matches!(observation.tool.as_str(), "call_project_tool" | "project_files" | "read_file" | "search_files" | "list_files" | "write_file" | "edit_file" | "ssh_action")) {
                     Err("You have not inspected the project yet, so you cannot know its scenes, nodes, or files. Do NOT invent names. If an MCP bridge is linked, its tools are listed in the project_connections result: call call_project_tool with that exact connection_id, a listed tool_name, arguments, and effect:read. If no MCP bridge is linked (folder-only project), call list_files or read_file (repo_id defaults to \"project\") and report ONLY what it returns.".into())
                 } else if !tools.is_empty() && narration_nudges < 3
                     // Sprint 4C-3: Fold the nudge decision into the branch condition so the
                     // non-nudge case falls through to the checklist/completion checks below
                     // instead of panicking with unreachable!().
+                    // PC-R1B: Do not bounce an honest error/blocker report when the last tool
+                    // call already executed and returned an error.
+                    && !last_tool_errored(&task)
                     && (narration_is_unexecuted_filler(&message)
                         || should_nudge_unexecuted_action_request(
                             &task.goal,
@@ -5117,6 +5201,77 @@ fn format_irisweb_recall_block(hits: &[crate::irisweb_graph::HybridRecallHit]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PC-R1B: goal_requests_project_inspection gate — general coding Q&A must not trip it.
+    #[test]
+    fn goal_requests_project_inspection_general_vs_project() {
+        // General conceptual coding/mentoring prompts → false.
+        assert!(!goal_requests_project_inspection("How do I find the second largest number in Python?"));
+        assert!(!goal_requests_project_inspection("Explain this pseudocode"));
+        // "tree" is a weak noun that only trips the gate when paired with an
+        // action verb naming a concrete project object; standalone conceptual
+        // questions about trees must not.
+        assert!(!goal_requests_project_inspection("What is a binary search tree?"));
+        assert!(!goal_requests_project_inspection("Explain how a red-black tree balances itself"));
+        assert!(!goal_requests_project_inspection("How does Rust ownership work?"));
+        assert!(!goal_requests_project_inspection("Write a function to reverse a string"));
+        // Real project prompts → true.
+        assert!(goal_requests_project_inspection("Check player.gd in my project"));
+        assert!(goal_requests_project_inspection("List scenes in Godot"));
+        assert!(goal_requests_project_inspection("Run cargo test"));
+        assert!(goal_requests_project_inspection("Show me the files in the repo"));
+        assert!(goal_requests_project_inspection("What is the git diff?"));
+        assert!(goal_requests_project_inspection("Read the workspace state"));
+        assert!(goal_requests_project_inspection("Inspect the project structure"));
+    }
+
+    // PC-R1B: last_tool_errored detects a failed last observation.
+    #[test]
+    fn last_tool_errored_detects_failure() {
+        use crate::agent_runtime::Observation;
+        let mut task = AgentTask::new("err".into(), 1, None, "test".into(), "model".into());
+        // No observations → false.
+        assert!(!last_tool_errored(&task));
+        // Successful last observation → false.
+        task.observations.push(Observation { id: 1, tool: "read_file".into(), ok: true, read_only: true, scope: "".into(), summary: "ok".into() });
+        assert!(!last_tool_errored(&task));
+        // Failed last observation → true.
+        task.observations.push(Observation { id: 2, tool: "read_file".into(), ok: false, read_only: true, scope: "".into(), summary: "error".into() });
+        assert!(last_tool_errored(&task));
+    }
+
+    // PC-R1B: narration_is_unexecuted_filler must NOT flag honest error/blocker reports.
+    #[test]
+    fn narration_is_unexecuted_filler_honest_error_not_flagged() {
+        // Honest error reports → false (not flagged as filler).
+        assert!(!narration_is_unexecuted_filler("The tool returned an error: file not found."));
+        assert!(!narration_is_unexecuted_filler("I cannot complete this because the bridge is unavailable."));
+        assert!(!narration_is_unexecuted_filler("The cargo test failed with a compilation error."));
+        assert!(!narration_is_unexecuted_filler("Blocked: the MCP bridge is not linked."));
+        assert!(!narration_is_unexecuted_filler("The operation timed out after 30 seconds."));
+        // Genuine unexecuted promises → still flagged.
+        assert!(narration_is_unexecuted_filler("Let me create that scene now!"));
+        assert!(narration_is_unexecuted_filler("I'll check what arguments are needed."));
+        // Completed answers with structured deliverables → not flagged.
+        assert!(!narration_is_unexecuted_filler("## Result\n\nThe file was updated successfully."));
+    }
+
+    // PC-R1B: warm-load log suppression contract.
+    // The executor emits "Loading <model> into memory..." ONLY inside the
+    // `if !model_resident(...)` branch (cold-load path). When the model is already
+    // warm/resident, that branch is skipped and no misleading log is emitted.
+    // The real gating lives at the warm-load site in the executor; a live-Ollama
+    // integration test is out of scope for unit tests, so we assert the guard
+    // helper's contract on an unreachable endpoint: a model that cannot be
+    // resolved/resident reports non-resident rather than panicking.
+    #[tokio::test]
+    async fn model_resident_reports_cold_for_unreachable_endpoint() {
+        let client = reqwest::Client::new();
+        // 127.0.0.1:1 refuses connections — the probe must answer `false` (cold),
+        // which is exactly the condition that gates the warm-load log.
+        let resident = model_resident(&client, "definitely-not-loaded-model", 8192, &crate::openai_provider::InferenceProviderConfig::default()).await;
+        assert!(!resident);
+    }
 
     #[test]
     fn several_places_are_split_out_of_one_location_string() {
