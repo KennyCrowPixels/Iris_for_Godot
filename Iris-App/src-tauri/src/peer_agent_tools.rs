@@ -253,7 +253,7 @@ pub async fn peer_delegate_task(
             let create_res = client
                 .post(format!("{base}/v1/chats"))
                 .headers(headers.clone())
-                .json(&json!({}))
+                .json(&json!({ "title": format!("Delegated: {}", objective.chars().take(60).collect::<String>()) }))
                 .send()
                 .await
                 .map_err(|e| format!("Failed to create peer chat tab: {e}"))?;

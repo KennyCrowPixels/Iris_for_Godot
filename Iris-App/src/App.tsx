@@ -12550,7 +12550,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     const latestStep = logEntries[logEntries.length - 1]?.text?.trim() || "";
     if (!latestStep || latestStep === companionQuipLastStepRef.current) return;
     const now = Date.now();
-    if (now - companionQuipLastCallRef.current < 6000) return;
+    if (now - companionQuipLastCallRef.current < 2500) return;
     companionQuipLastCallRef.current = now;
     companionQuipLastStepRef.current = latestStep;
     const reqId = ++companionQuipReqIdRef.current;
