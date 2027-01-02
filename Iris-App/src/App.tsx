@@ -641,28 +641,41 @@ function formatAutonomousRemaining(ms: number): string {
 }
 
 function autonomousCognitiveDocTemplate(runToCompletion: boolean): string {
-  if (runToCompletion) {
-    return [
-      "# Completion Mode Cognitive Doc",
-      "Goal:",
-      "- Deliver a completion-oriented run for this task.",
-      "Execution strategy:",
-      "- Break the objective into executable milestones.",
-      "- Continue iterating until the objective is complete or blocked.",
-      "Done criteria:",
-      "- Output includes completion state, evidence, and any blockers.",
-    ].join("\n");
+  // MAC-R1B: concise structured sections keep Task Notes readable for the user
+  // and for Iris's next pass.
+  const lines = [
+    runToCompletion ? "# Completion Mode — Structured Task Notes" : "# Recurring Mode — Structured Task Notes",
+    "",
+    "## Objective",
+    "- ",
+    "",
+    "## Confirmed Decisions / Key Facts",
+    "- ",
+    "",
+    "## Checklist",
+    "- [ ] ",
+    "",
+    "## Next Step",
+    "- ",
+  ];
+  return lines.join("\n");
+}
+
+// MAC-R1B: compact bullet summary for Task Notes turn entries — never copy a raw
+// full bubble; cap each entry at ~400 chars so the doc stays readable across passes.
+const AUTONOMOUS_NOTES_ENTRY_MAX_CHARS = 400;
+
+function summarizeAutonomousNotesEntry(text: string): string {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  let summary = cleaned.length > AUTONOMOUS_NOTES_ENTRY_MAX_CHARS
+    ? `${cleaned.slice(0, AUTONOMOUS_NOTES_ENTRY_MAX_CHARS - 1).trimEnd()}…`
+    : cleaned;
+  const bulletLines = summary.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (bulletLines.length > 3) {
+    summary = `${bulletLines.slice(0, 3).join(" ")} (+${bulletLines.length - 3} more)`;
   }
-  return [
-    "# Recurring Mode Cognitive Doc",
-    "Goal:",
-    "- Perform a bounded periodic update for this task.",
-    "Execution strategy:",
-    "- Run one useful incremental pass each wake cycle.",
-    "- Preserve context for the next interval.",
-    "Done criteria:",
-    "- Output includes what changed this cycle and what remains.",
-  ].join("\n");
+  return `- ${summary}`.slice(0, AUTONOMOUS_NOTES_ENTRY_MAX_CHARS);
 }
 type StartupStatus = {
   active: boolean;
@@ -4914,6 +4927,7 @@ function App() {
 
       const maxCompletionPasses = 1;
       let priorResult = runtimeBefore.lastResult;
+      let lastAssistantText = "";
       let completionStatus: "complete" | "blocked" | "incomplete" | "unknown" | "error" = "unknown";
       let completionReason = "";
       let passCount = 0;
@@ -5001,6 +5015,7 @@ function App() {
         completionStatus = parsed.status;
         completionReason = parsed.reason;
         priorResult = assistantText;
+        lastAssistantText = assistantText; // MAC-R1B: keep the latest bubble text for the Task Notes summary.
 
         if (!task.runToCompletion) {
           break;
@@ -5027,6 +5042,9 @@ function App() {
       const needsAttention = completionStatus === "blocked" || completionStatus === "error" || completionStatus === "unknown";
       const finished = task.runToCompletion && completionStatus === "complete";
       const nextRunAt = finished ? 0 : task.runToCompletion ? now + 15000 : nextRecurringRun(runtime.nextRunAt, runtime.repeatMs, now);
+      // MAC-R1B: record a compact bullet summary in Task Notes instead of copying the
+      // raw full bubble, so both user and Iris's next pass stay readable.
+      const notesEntry = summarizeAutonomousNotesEntry(lastAssistantText);
       patchAutonomousRuntime(task.id, {
         status: runtime.status === "paused" || needsAttention ? "paused" : nextRunAt > 0 ? "waiting" : "idle",
         nextRunAt, remainingMs: Math.max(0, nextRunAt - now),
@@ -5034,6 +5052,7 @@ function App() {
         lastRunAt: now, runCount: ranCount, completionPasses: passCount, blockerCount,
         completionModeLastStatus: completionStatus, lastResult: priorResult.slice(-6000),
         lastError: runtime.status === "paused" ? runtime.lastError : needsAttention ? completionReason : "",
+        ...(notesEntry && task.cognitiveDoc.trim() ? { cognitiveDoc: `${task.cognitiveDoc.trim()}\n${notesEntry}` } : {}),
       });
 
       if (completionStatus === "error") {
@@ -12583,8 +12602,18 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
     const logEntries = workLogByTab[activeTab] || [];
     const latestStep = logEntries[logEntries.length - 1]?.text?.trim() || "";
     if (!latestStep || latestStep === companionQuipLastStepRef.current) return;
+    // MAC-R1B: derive the live phase key so thinking -> reading -> running_tool ->
+    // writing transitions each refresh a quip, while the 2500ms cooldown still
+    // guards sidecar hammering.
+    const latestEntry = (workLogByTab[activeTab] || [])[((workLogByTab[activeTab] || []).length - 1)] || null;
+    const phaseKey = `${deriveCompanionState({
+      latestEntry,
+      isRunning: true,
+      isPaused: false,
+      isWriting: Boolean(isStreamingTextByTab[activeTab]),
+    })}:${latestEntry?.text ? String(latestEntry.text).slice(0, 80) : ""}`;
     const now = Date.now();
-    if (now - companionQuipLastCallRef.current < 2500) return;
+    if (now - companionQuipLastCallRef.current < 2500 && phaseKey === companionQuipLastStepRef.current) return;
     companionQuipLastCallRef.current = now;
     companionQuipLastStepRef.current = latestStep;
     const reqId = ++companionQuipReqIdRef.current;
@@ -12602,7 +12631,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
         if (reqId !== companionQuipReqIdRef.current) return;
         setCompanionLlmQuip(null);
       });
-  }, [companionQuipMode, isGenerating, respondingTab, activeTab, workLogByTab, companionName]);
+  }, [companionQuipMode, isGenerating, respondingTab, activeTab, workLogByTab, companionName, isStreamingTextByTab]);
 
   return (
     <>
