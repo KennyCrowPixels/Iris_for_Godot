@@ -2456,6 +2456,9 @@ pub(super) async fn run(
                 sigs.push(compact_mcp_tool_signature(&catalog));
             }
         }
+        if let Some(peer_hint) = crate::peer_agent_tools::format_enabled_peers_hint(app) {
+            mcp_sig_context.push_str(&peer_hint);
+        }
         if !sigs.is_empty() {
             mcp_sig_context = format!(" Linked MCP tools (call via call_project_tool with tool_name and arguments): {}. Wrapper shape: {{\"tool_name\": \"...\", \"arguments\": {{...}}, \"effect\": \"read\"|\"write\"}}.", sigs.join("; "));
         }
@@ -2469,7 +2472,7 @@ pub(super) async fn run(
             "desktop_action", "roll_dice", "universal_web_search", "get_current_weather",
             "capture_desktop_screenshot", "bridge_project_action", "read_agent_notes",
             "read_agent_evidence", "agent_proficiency", "describe_tool", "consult_model",
-            "update_checklist"
+            "update_checklist", "peer_status", "peer_get_snapshot", "peer_delegate_task", "peer_job_status", "peer_cancel_job"
         ];
         // MAC-C3a: Route cached MCP tools through the lean selector so small-context
         // models only carry the most relevant tool schemas. Budget: 14 tools for

@@ -59,6 +59,7 @@ mod peer_mesh_client;
 mod peer_work_queue;
 // Standalone LAN mDNS auto-discovery (PC-W3A)
 mod peer_discovery;
+mod peer_agent_tools;
 use commands::ensure_coder_lite_model;
 use crate::commands::ensure_ollama_running_once;
 

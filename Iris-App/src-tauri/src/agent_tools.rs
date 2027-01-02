@@ -218,11 +218,17 @@ pub(super) fn catalog(flags: &SetupFlags) -> Vec<Value> {
     // Step 2.2: read-only model catalog lookup so Iris can advise on model
     // choices (hardware + runtime aware) from the data-driven catalog.
     tools.push(schema("model_catalog", "Read the data-driven model catalog: every recommended model with its required runtime (ollama/basalt-ada/basalt/strata), role, VRAM/RAM minimums, GPU arch, context, and launch flags. Use it to advise which model fits the user's hardware and installed runtimes. Read-only.", serde_json::json!({"query":{"type":"string"}}), &[]));
+    // PC-W3B: Autonomous cross-device peer tools (LAN mesh on port 1435).
+    tools.push(schema("peer_status", "Fetch heartbeat status card(s) for one or all enabled paired Iris devices. Read-only.", serde_json::json!({"peer":{"type":"string","description":"Optional device id or display name (e.g. Iris-Mac). Omit to query all enabled peers."}}), &[]));
+    tools.push(schema("peer_get_snapshot", "Fetch an on-demand live execution snapshot from a paired Iris device (no LLM turn started). Read-only.", serde_json::json!({"peer":{"type":"string"},"tab_id":{"type":"integer","minimum":1}}), &["peer"]));
+    tools.push(schema("peer_delegate_task", "Delegate a task to a paired Iris device (creates a tab if tab_id omitted). Respects trust mode, Local-User Priority (409 busy backoff), and hop limit.", serde_json::json!({"peer":{"type":"string"},"objective":{"type":"string"},"tab_id":{"type":"integer","minimum":1},"branch":{"type":"string"},"current_hop_count":{"type":"integer","minimum":0}}), &["peer","objective"]));
+    tools.push(schema("peer_job_status", "Poll status of a delegated peer job by job_id. Read-only.", serde_json::json!({"peer":{"type":"string"},"job_id":{"type":"string"}}), &["peer","job_id"]));
+    tools.push(schema("peer_cancel_job", "Request cancellation of an in-flight delegated peer job.", serde_json::json!({"peer":{"type":"string"},"job_id":{"type":"string"}}), &["peer","job_id"]));
     tools
 }
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"read_file"|"search_files"|"list_files"|"write_file"|"edit_file"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice"|"model_catalog")
+    matches!(name,"project_connections"|"list_project_tools"|"call_project_tool"|"project_files"|"read_file"|"search_files"|"list_files"|"write_file"|"edit_file"|"ssh_action"|"clone_repository"|"codebase_search"|"read_web_page"|"desktop_action"|"git_worktree_sandbox"|"run_command"|"roll_dice"|"model_catalog"|"peer_status"|"peer_get_snapshot"|"peer_delegate_task"|"peer_job_status"|"peer_cancel_job")
 }
 
 /// One entry of the live Rust tool catalog surfaced by the Tools Center.
@@ -301,6 +307,11 @@ pub fn catalog_entries(flags: &SetupFlags) -> Vec<ToolCatalogEntry> {
         ("git_worktree_sandbox", "repos_enabled"),
         ("run_command", "repos_enabled"),
         ("roll_dice", ""),
+        ("peer_status", ""),
+        ("peer_get_snapshot", ""),
+        ("peer_delegate_task", ""),
+        ("peer_job_status", ""),
+        ("peer_cancel_job", ""),
     ];
     all.iter()
         .map(|(name, gate)| {
@@ -1380,6 +1391,39 @@ pub(super) async fn execute(
                 "models": filtered,
                 "howToUse": summary.get("howToUse"),
             })
+        }
+        "peer_status" => {
+            let peer = args.get("peer").and_then(Value::as_str);
+            crate::peer_agent_tools::peer_status(app, peer).await?
+        }
+        "peer_get_snapshot" => {
+            let peer = string_arg(args, "peer")?.to_string();
+            let tab_id = args.get("tab_id").and_then(Value::as_u64).map(|n| n as u32);
+            crate::peer_agent_tools::peer_get_snapshot(app, &peer, tab_id).await?
+        }
+        "peer_delegate_task" => {
+            if policy_read_only { return Err("This turn is read-only; peer_delegate_task is disabled".into()); }
+            let peer = string_arg(args, "peer")?.to_string();
+            let objective = string_arg(args, "objective")?.to_string();
+            let tab_id = args.get("tab_id").and_then(Value::as_u64).map(|n| n as u32);
+            let branch = args.get("branch").and_then(Value::as_str);
+            let current_hop_count = args.get("current_hop_count").and_then(Value::as_u64).unwrap_or(0) as u8;
+            approve(window, event_name, control, &format!("Delegate task to {peer}"), &objective).await?;
+            attempted_mutation = true;
+            crate::peer_agent_tools::peer_delegate_task(app, &peer, &objective, tab_id, branch, current_hop_count).await?
+        }
+        "peer_job_status" => {
+            let peer = string_arg(args, "peer")?.to_string();
+            let job_id = string_arg(args, "job_id")?.to_string();
+            crate::peer_agent_tools::peer_job_status(app, &peer, &job_id).await?
+        }
+        "peer_cancel_job" => {
+            if policy_read_only { return Err("This turn is read-only; peer_cancel_job is disabled".into()); }
+            let peer = string_arg(args, "peer")?.to_string();
+            let job_id = string_arg(args, "job_id")?.to_string();
+            approve(window, event_name, control, &format!("Cancel job on {peer}"), &job_id).await?;
+            attempted_mutation = true;
+            crate::peer_agent_tools::peer_cancel_job(app, &peer, &job_id).await?
         }
         "ssh_action" => {
             // Step 4.2: SSH connections resolve through the appended-project union.

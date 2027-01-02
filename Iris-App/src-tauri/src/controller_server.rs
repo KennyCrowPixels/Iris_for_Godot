@@ -290,7 +290,7 @@ struct TurnRequest {
     images: Vec<String>,
 }
 
-async fn submit(State(state): State<ControllerState>, ApiPath(tab_id): ApiPath<u32>, Json(body): Json<TurnRequest>) -> Response {
+async fn submit(State(state): State<ControllerState>, ApiPath(tab_id): ApiPath<u32>, headers: HeaderMap, Json(body): Json<TurnRequest>) -> Response {
     if let Err(error)=require_scope(&state,true) { return error; }
     if body.input.chars().count()>16000 { return api_error(StatusCode::BAD_REQUEST,"Input must be at most 16000 characters"); }
     if body.input.trim().is_empty() && body.images.is_empty() { return api_error(StatusCode::BAD_REQUEST,"Provide a message or at least one image"); }
