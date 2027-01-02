@@ -19,6 +19,8 @@ export interface PeerDevicesPanelProps {
   onScanLan?: () => void;
   /** MAC-W3A: Whether a LAN scan is currently in progress. */
   isScanningLan?: boolean;
+  /** MAC-W3-UI1: Optional inline status text for Nearby on LAN scan. */
+  lanScanStatus?: string | null;
 }
 
 export function PeerDevicesPanel({
@@ -34,7 +36,8 @@ export function PeerDevicesPanel({
   onTestDevice,
   discoveredPeers = [],
   onScanLan,
-  isScanningLan = false
+  isScanningLan = false,
+  lanScanStatus = null
 }: PeerDevicesPanelProps) {
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
@@ -165,14 +168,17 @@ export function PeerDevicesPanel({
         {onScanLan && (
           <section className="peer-devices-lan-discovery">
             <h4>Nearby on LAN</h4>
-            <button
-              type="button"
-              className="peer-devices-btn peer-devices-btn-scan"
-              onClick={onScanLan}
-              disabled={isScanningLan || isSubmitting}
-            >
-              {isScanningLan ? "Scanning..." : "Scan Network"}
-            </button>
+            <div className="peer-devices-scan-row">
+              <button
+                type="button"
+                className="peer-devices-btn peer-devices-btn-scan"
+                onClick={onScanLan}
+                disabled={isScanningLan || isSubmitting}
+              >
+                {isScanningLan ? "Scanning..." : "Scan Network"}
+              </button>
+              {lanScanStatus && <span className="peer-devices-scan-status">{lanScanStatus}</span>}
+            </div>
             {discoveredPeers.length > 0 && (
               <ul className="peer-devices-discovered-list">
                 {discoveredPeers.map((peer, idx) => (

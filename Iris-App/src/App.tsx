@@ -3762,6 +3762,7 @@ function App() {
   const [chatDevicesPanelOpen, setChatDevicesPanelOpen] = useState(false);
   const [discoveredPeers, setDiscoveredPeers] = useState<Array<{ displayName: string; baseUrl: string; hostIp: string; port: number; apiVersion: string }>>([]);
   const [isScanningLan, setIsScanningLan] = useState(false);
+  const [lanScanStatus, setLanScanStatus] = useState<string | null>(null);
   // PC-5: Smart prompt suggestions state.
   const [suggestedPrompts, setSuggestedPrompts] = useState<SuggestedPromptItem[]>([]);
   const [suggestedPromptsLoading, setSuggestedPromptsLoading] = useState(false);
@@ -5063,12 +5064,13 @@ function App() {
     hwToastTimerRef.current = setTimeout(() => setHwToast(null), ms);
   }
 
-  // MAC-W3A: LAN discovery for nearby Iris devices.
+  // MAC-W3A / MAC-W3-UI1: LAN discovery for nearby Iris devices with inline status.
   async function scanForLocalIrisPeers() {
     setIsScanningLan(true);
+    setLanScanStatus("Scanning LAN...");
     try {
       const raw = await invoke<Array<Record<string, any>>>("discover_local_iris_peers");
-      if (Array.isArray(raw)) {
+      if (Array.isArray(raw) && raw.length > 0) {
         setDiscoveredPeers(
           raw.map((p) => ({
             displayName: String(p.displayName || p.display_name || "Iris Peer"),
@@ -5078,15 +5080,20 @@ function App() {
             apiVersion: String(p.apiVersion || p.api_version || "unknown")
           }))
         );
-        showRuntimeToast(`Found ${raw.length} nearby Iris device(s).`);
+        const msg = `Found ${raw.length} nearby Iris device(s).`;
+        setLanScanStatus(msg);
+        showRuntimeToast(msg);
       } else {
         setDiscoveredPeers([]);
+        const msg = "No other Iris devices found on LAN — check mDNS, Local Network privacy, and Private network profile.";
+        setLanScanStatus(msg);
         showRuntimeToast("No nearby Iris devices found.");
       }
     } catch (err) {
-      // Graceful fallback if backend command isn't merged yet.
       setDiscoveredPeers([]);
-      showRuntimeToast(`LAN scan unavailable: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = `LAN scan unavailable: ${err instanceof Error ? err.message : String(err)}`;
+      setLanScanStatus(msg);
+      showRuntimeToast(msg);
     } finally {
       setIsScanningLan(false);
     }
@@ -13336,18 +13343,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             className="reasoning-log-modal"
             style={{
               width: "min(900px, 92vw)",
-              maxHeight: "80vh",
-              overflow: "auto",
+              maxHeight: "min(82vh, 760px)",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
               borderRadius: 12,
               border: "1px solid var(--app-border)",
               background: "var(--app-panel-bg)",
               color: "var(--app-text)",
               boxShadow: "0 18px 42px rgba(0,0,0,0.36)",
               padding: 16,
+              boxSizing: "border-box",
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", marginBottom: 12, position: "sticky", top: -16, zIndex: 2, background: "var(--app-panel-bg)", padding: "12px 0", borderBottom: "1px solid var(--app-border)", userSelect: "none" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", marginBottom: 12, flexShrink: 0, background: "var(--app-panel-bg)", paddingBottom: 10, borderBottom: "1px solid var(--app-border)", userSelect: "none" }}>
               <div>
                 <div style={{ fontWeight: 700 }}>{messageLogViewer.title}</div>
                 <div style={{ fontSize: 12, opacity: 0.8 }}>{messageLogViewer.timestamp}</div>
@@ -13391,7 +13401,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!messageLogViewer.log ? (
               <div style={{ fontSize: 13, opacity: 0.84 }}>No reasoning log was saved with this older message.</div>
             ) : (
-              <div style={{ display: "grid", gap: 12, fontSize: 12, lineHeight: 1.5 }}>
+              <div style={{ display: "grid", gap: 12, fontSize: 12, lineHeight: 1.5, flex: "1 1 auto", minHeight: 0, overflowY: "auto", paddingRight: 4 }}>
                 <div><strong>Planner:</strong> {messageLogViewer.log.plannerPath || "(n/a)"} | {messageLogViewer.log.plannerIntent || "(n/a)"} | {messageLogViewer.log.plannerStrategy || "(n/a)"}</div>
                 <div><strong>Route:</strong> {messageLogViewer.log.routeSummary || "(n/a)"}</div>
                 <div><strong>Profile:</strong> {messageLogViewer.log.selectedProfile || "(n/a)"}{messageLogViewer.log.profileReason ? ` | ${messageLogViewer.log.profileReason}` : ""}</div>
@@ -14117,13 +14127,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
 
               <div style={{ marginBottom: 14 }}>
                 <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)" }}>Assistant name</label>
-                <input
-                  value={assistantName}
-                  onChange={(e) => setAssistantName(e.target.value)}
-                  onBlur={() => persistGeneralSettings({ assistantName })}
-                  placeholder="Iris"
-                  style={{ width: "min(420px, 100%)", padding: "8px 10px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)" }}
-                />
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12, color: "var(--app-muted)" }}>
+                  <span>Managed in <strong>Options → Companion</strong> (currently <strong>{companionName}</strong>).</span>
+                  <button type="button" className="setup-btn" onClick={() => openCompanionTab()} style={{ padding: "3px 8px", fontSize: 11 }}>
+                    Open Companion
+                  </button>
+                </div>
               </div>
 
               <div style={{ marginBottom: 14 }}>
@@ -14291,7 +14300,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 <div style={{ display: "grid", gap: 6 }}>
                   {([
                     ["project", "Attached project"],
-                    ["overrides", "Tab-level overrides (role / network)"],
+                    ["overrides", "Tab-level overrides (custom tab role / network)"],
                     ["summary", "Summary / archive digest"],
                     ["taskNotes", "Task notes (human-readable only)"],
                     ["messages", "Full chat history"],
@@ -14537,127 +14546,12 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 </div>
               </div>
 
-              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
-                <h3 style={{ marginTop: 0 }}>Roles Manager</h3>
-              <p>Manage built-in and custom roles for specialized agent behavior. Built-in roles cannot be deleted.</p>
-
-              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
-                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Available Roles</label>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {roles.map(role => (
-                    <div key={role.id} style={{ border: "1px solid var(--app-border)", borderRadius: 6, padding: 8, background: isLightMode ? "rgba(255,255,255,0.08)" : "transparent" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                        <strong style={{ fontSize: 13, color: "var(--app-text)" }}>{role.name} {role.isBuiltin && "(built-in)"}</strong>
-                        {!role.isBuiltin && (
-                          <button
-                            className="setup-btn"
-                            onClick={async () => {
-                              try {
-                                await invoke("delete_custom_role", { roleId: role.id });
-                                const updated = await invoke<RoleDefinition[]>("list_roles");
-                                setRoles(updated);
-                                showRuntimeToast(`Deleted role "${role.name}"`, 2500);
-                              } catch (error) { showRuntimeToast(String(error)); }
-                            }}
-                            style={{ padding: "3px 8px", fontSize: 11 }}
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 11, color: isLightMode ? "#526272" : "#9da8b8", marginBottom: 4 }}>
-                        ID: {role.id} | Policy: {role.toolPolicy}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--app-text)", whiteSpace: "pre-wrap", maxHeight: 60, overflowY: "auto" }}>
-                        {role.systemPrompt.substring(0, 200)}{role.systemPrompt.length > 200 ? "..." : ""}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <span style={{ fontSize: 12, color: "var(--app-muted)" }}>Role definitions have moved to <strong>Workspace → Roles</strong>.</span>
+                <button type="button" className="setup-btn" onClick={() => openMacrotab("workspace", "Roles")} style={{ padding: "4px 10px", fontSize: 12 }}>
+                  Open Workspace → Roles
+                </button>
               </div>
-
-              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
-                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>New / Edit Custom Role</label>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <input
-                    type="text"
-                    placeholder="Role ID (slug, e.g. my_custom_role)"
-                    id="custom-role-id"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  />
-                  <input
-                    type="text"
-                    placeholder="Role Name (e.g. My Custom Role)"
-                    id="custom-role-name"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  />
-                  <input
-                    type="text"
-                    placeholder="Badge (emoji or short text)"
-                    id="custom-role-badge"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  />
-                  <select
-                    id="custom-role-policy"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  >
-                    <option value="standard">Standard</option>
-                    <option value="read_only">Read Only</option>
-                    <option value="full_build">Full Build</option>
-                  </select>
-                  <textarea
-                    id="custom-role-prompt"
-                    placeholder="System Prompt (instructions for the agent)"
-                    rows={4}
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12, resize: "vertical" }}
-                  />
-                  <input
-                    type="text"
-                    placeholder="Handoff Contract (optional)"
-                    id="custom-role-handoff"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  />
-                  <input
-                    type="text"
-                    placeholder="Optional Model Override (e.g. gpt-4, claude-3-opus)"
-                    id="custom-role-model"
-                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
-                  />
-                  <button
-                    className="setup-btn primary"
-                    onClick={async () => {
-                      const id = (document.getElementById("custom-role-id") as HTMLInputElement)?.value?.trim() || "";
-                      const name = (document.getElementById("custom-role-name") as HTMLInputElement)?.value?.trim() || "";
-                      const badge = (document.getElementById("custom-role-badge") as HTMLInputElement)?.value?.trim() || "🤖";
-                      const toolPolicy = ((document.getElementById("custom-role-policy") as HTMLSelectElement)?.value || "standard") as RoleDefinition["toolPolicy"];
-                      const systemPrompt = (document.getElementById("custom-role-prompt") as HTMLTextAreaElement)?.value?.trim() || "";
-                      const handoffContract = (document.getElementById("custom-role-handoff") as HTMLInputElement)?.value?.trim() || "";
-                      const optionalModelOverride = (document.getElementById("custom-role-model") as HTMLInputElement)?.value?.trim() || null;
-
-                      const draft: Partial<RoleDefinition> = { id, name, badge, isBuiltin: false, systemPrompt, toolPolicy, handoffContract, optionalModelOverride };
-                      const error = validateCustomRoleDraft(draft, roles);
-                      if (error) { showRuntimeToast(error, 3000); return; }
-
-                      try {
-                        await invoke("save_custom_role", { role: draft });
-                        const updated = await invoke<RoleDefinition[]>("list_roles");
-                        setRoles(updated);
-                        showRuntimeToast(`Saved role "${name}"`, 2500);
-                        // Clear form
-                        (document.getElementById("custom-role-id") as HTMLInputElement).value = "";
-                        (document.getElementById("custom-role-name") as HTMLInputElement).value = "";
-                        (document.getElementById("custom-role-badge") as HTMLInputElement).value = "";
-                        (document.getElementById("custom-role-prompt") as HTMLTextAreaElement).value = "";
-                        (document.getElementById("custom-role-handoff") as HTMLInputElement).value = "";
-                        (document.getElementById("custom-role-model") as HTMLInputElement).value = "";
-                      } catch (error) { showRuntimeToast(String(error)); }
-                    }}
-                  >
-                    Save Custom Role
-                  </button>
-                </div>
-              </div>
-            </div>
             </div>
           )}
           {currentTab?.type === "settings" && settingsTab === "Memory" && (
@@ -15156,6 +15050,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                 )}
                                 <input
                                   type="checkbox"
+                                  className="repo-tree-checkbox"
                                   checked={isChecked}
                                   disabled={!n.isDir && !n.entryId}
                                   onChange={async () => {
@@ -15835,6 +15730,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                                           )}
                                           <input
                                             type="checkbox"
+                                            className="repo-tree-checkbox"
                                             checked={isChecked}
                                             disabled={!n.entryId}
                                             onChange={async () => {
@@ -16946,6 +16842,132 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             </div>
             </ErrorBoundary>
           )}
+
+          {currentTab?.type === "workspace" && workspaceTab === "Roles" && (
+            <div className="llm-settings-card">
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <h3 style={{ marginTop: 0 }}>Roles Manager</h3>
+              <p>Manage built-in and custom roles for specialized agent behavior. Built-in roles cannot be deleted. Assign project default roles in <strong>Workspace → Projects</strong>.</p>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>Available Roles</label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {roles.map(role => (
+                    <div key={role.id} style={{ border: "1px solid var(--app-border)", borderRadius: 6, padding: 8, background: isLightMode ? "rgba(255,255,255,0.08)" : "transparent" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                        <strong style={{ fontSize: 13, color: "var(--app-text)" }}>{role.name} {role.isBuiltin && "(built-in)"}</strong>
+                        {!role.isBuiltin && (
+                          <button
+                            className="setup-btn"
+                            onClick={async () => {
+                              try {
+                                await invoke("delete_custom_role", { roleId: role.id });
+                                const updated = await invoke<RoleDefinition[]>("list_roles");
+                                setRoles(updated);
+                                showRuntimeToast(`Deleted role "${role.name}"`, 2500);
+                              } catch (error) { showRuntimeToast(String(error)); }
+                            }}
+                            style={{ padding: "3px 8px", fontSize: 11 }}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: isLightMode ? "#526272" : "#9da8b8", marginBottom: 4 }}>
+                        ID: {role.id} | Policy: {role.toolPolicy}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--app-text)", whiteSpace: "pre-wrap", maxHeight: 60, overflowY: "auto" }}>
+                        {role.systemPrompt.substring(0, 200)}{role.systemPrompt.length > 200 ? "..." : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 14, border: "1px solid var(--app-border)", borderRadius: 8, padding: 10, background: "var(--app-panel-bg)" }}>
+                <label style={{ display: "block", marginBottom: 6, color: "var(--app-text)", fontWeight: 700 }}>New / Edit Custom Role</label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <input
+                    type="text"
+                    placeholder="Role ID (slug, e.g. my_custom_role)"
+                    id="custom-role-id"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Role Name (e.g. My Custom Role)"
+                    id="custom-role-name"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Badge (emoji or short text)"
+                    id="custom-role-badge"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <select
+                    id="custom-role-policy"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="read_only">Read Only</option>
+                    <option value="full_build">Full Build</option>
+                  </select>
+                  <textarea
+                    id="custom-role-prompt"
+                    placeholder="System Prompt (instructions for the agent)"
+                    rows={4}
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12, resize: "vertical" }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Handoff Contract (optional)"
+                    id="custom-role-handoff"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Optional Model Override (e.g. gpt-4, claude-3-opus)"
+                    id="custom-role-model"
+                    style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid var(--app-border)", background: "var(--app-input-bg)", color: "var(--app-text)", fontSize: 12 }}
+                  />
+                  <button
+                    className="setup-btn primary"
+                    onClick={async () => {
+                      const id = (document.getElementById("custom-role-id") as HTMLInputElement)?.value?.trim() || "";
+                      const name = (document.getElementById("custom-role-name") as HTMLInputElement)?.value?.trim() || "";
+                      const badge = (document.getElementById("custom-role-badge") as HTMLInputElement)?.value?.trim() || "🤖";
+                      const toolPolicy = ((document.getElementById("custom-role-policy") as HTMLSelectElement)?.value || "standard") as RoleDefinition["toolPolicy"];
+                      const systemPrompt = (document.getElementById("custom-role-prompt") as HTMLTextAreaElement)?.value?.trim() || "";
+                      const handoffContract = (document.getElementById("custom-role-handoff") as HTMLInputElement)?.value?.trim() || "";
+                      const optionalModelOverride = (document.getElementById("custom-role-model") as HTMLInputElement)?.value?.trim() || null;
+
+                      const draft: Partial<RoleDefinition> = { id, name, badge, isBuiltin: false, systemPrompt, toolPolicy, handoffContract, optionalModelOverride };
+                      const error = validateCustomRoleDraft(draft, roles);
+                      if (error) { showRuntimeToast(error, 3000); return; }
+
+                      try {
+                        await invoke("save_custom_role", { role: draft });
+                        const updated = await invoke<RoleDefinition[]>("list_roles");
+                        setRoles(updated);
+                        showRuntimeToast(`Saved role "${name}"`, 2500);
+                        // Clear form
+                        (document.getElementById("custom-role-id") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-name") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-badge") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-prompt") as HTMLTextAreaElement).value = "";
+                        (document.getElementById("custom-role-handoff") as HTMLInputElement).value = "";
+                        (document.getElementById("custom-role-model") as HTMLInputElement).value = "";
+                      } catch (error) { showRuntimeToast(String(error)); }
+                    }}
+                  >
+                    Save Custom Role
+                  </button>
+                </div>
+              </div>
+            </div>
+            </div>
+          )}
           {currentTab?.type === "workspace" && workspaceTab === "Devices" && (
             <>
               <ServerSettings />
@@ -17092,6 +17114,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                 discoveredPeers={discoveredPeers}
                 onScanLan={() => void scanForLocalIrisPeers()}
                 isScanningLan={isScanningLan}
+                lanScanStatus={lanScanStatus}
               />
             <div className="llm-settings-card runtime-preferences">
               <div className="server-section">
@@ -17513,7 +17536,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
                   return next;
                 });
               }}
-              onOpenSettings={() => { openSettingsTab("Permissions"); }}
+              onOpenSettings={() => { openMacrotab("workspace", "Roles"); }}
             />
             <AutoApprovePopover
               state={{ enabled: permissionSettings.autoApproveEnabled, categories: permissionSettings.autoApproveCategories, autoRecoverLoopGuard: permissionSettings.autoRecoverLoopGuard }}
