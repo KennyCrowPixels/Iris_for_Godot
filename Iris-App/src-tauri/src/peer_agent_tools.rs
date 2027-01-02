@@ -276,12 +276,7 @@ pub async fn peer_delegate_task(
                 .json()
                 .await
                 .map_err(|e| format!("Invalid peer chat creation JSON: {e}"))?;
-            created
-                .get("tabId")
-                .or_else(|| created.get("tab_id"))
-                .or_else(|| created.pointer("/chat/tabId"))
-                .and_then(Value::as_u64)
-                .map(|n| n as u32)
+            extract_created_tab_id(&created)
                 .ok_or_else(|| "Peer did not return a tabId when creating a chat".to_string())?
         }
     };
@@ -329,6 +324,19 @@ pub async fn peer_delegate_task(
         "statusUrl": body.get("statusUrl").cloned().unwrap_or(Value::Null),
         "hopCount": next_hop
     }))
+}
+
+/// PC-R1A: extract the created tab id from a `POST /v1/chats` response body.
+/// Checks `tabId`, `tab_id`, `id`, `/chat/tabId`, and `/chat/id` (in that order).
+/// Returns `None` if no valid numeric tab id is found.
+pub fn extract_created_tab_id(body: &Value) -> Option<u32> {
+    body.get("tabId")
+        .or_else(|| body.get("tab_id"))
+        .or_else(|| body.get("id"))
+        .or_else(|| body.pointer("/chat/tabId"))
+        .or_else(|| body.pointer("/chat/id"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
 }
 
 /// Poll the status of a delegated peer job (`GET /v1/jobs/{job_id}`).
@@ -445,5 +453,26 @@ mod tests {
         assert_eq!(resolve_peer_target(&devices, "iris-mac").unwrap().id, "dev_mac");
         assert!(resolve_peer_target(&devices, "unknown").is_err());
         assert!(resolve_peer_target(&devices, "   ").is_err());
+    }
+
+    /// PC-R1A: `extract_created_tab_id` covers all supported response shapes.
+    #[test]
+    fn extract_created_tab_id_covers_all_shapes() {
+        assert_eq!(extract_created_tab_id(&json!({"id": 1001})), Some(1001));
+        assert_eq!(extract_created_tab_id(&json!({"tabId": 1002})), Some(1002));
+        assert_eq!(extract_created_tab_id(&json!({"tab_id": 1003})), Some(1003));
+        assert_eq!(extract_created_tab_id(&json!({"chat": {"tabId": 1004}})), Some(1004));
+        assert_eq!(extract_created_tab_id(&json!({"chat": {"id": 1005}})), Some(1005));
+        // Priority: tabId wins over id when both present.
+        assert_eq!(extract_created_tab_id(&json!({"tabId": 1, "id": 2})), Some(1));
+    }
+
+    /// PC-R1A: missing or non-numeric values return `None`.
+    #[test]
+    fn extract_created_tab_id_returns_none_for_missing_or_invalid() {
+        assert_eq!(extract_created_tab_id(&json!({})), None);
+        assert_eq!(extract_created_tab_id(&json!({"tabId": "not-a-number"})), None);
+        assert_eq!(extract_created_tab_id(&json!({"id": null})), None);
+        assert_eq!(extract_created_tab_id(&json!({"chat": {}})), None);
     }
 }

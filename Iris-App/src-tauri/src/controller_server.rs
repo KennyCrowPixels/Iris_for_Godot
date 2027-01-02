@@ -257,6 +257,14 @@ async fn chat(State(state): State<ControllerState>, ApiPath(tab_id): ApiPath<u32
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateChat { title: String }
 
+/// PC-R1A: response contract for `POST /v1/chats` (`create_chat`). Returns both
+/// the legacy `id` and the new `tabId` so legacy `"id"` callers and `"tabId"`
+/// callers both work cleanly. Extracted as a pure function so the JSON shape is
+/// unit-testable without heavy Tauri mocking.
+fn create_chat_response(tab_id: u32, title: &str) -> Value {
+    json!({ "id": tab_id, "tabId": tab_id, "title": title })
+}
+
 async fn create_chat(State(state): State<ControllerState>, Json(body): Json<CreateChat>) -> Response {
     if let Err(error)=require_scope(&state,true) { return error; }
     let title=body.title.trim();
@@ -273,7 +281,7 @@ async fn create_chat(State(state): State<ControllerState>, Json(body): Json<Crea
         file.write_all(serde_json::to_string_pretty(&snapshot).map_err(|error|error.to_string())?.as_bytes()).map_err(|error|error.to_string())
     })();
     match result {
-        Ok(())=>{let _=state.app.emit("controller-chat-updated",json!({"tabId":tab_id}));(StatusCode::CREATED,Json(json!({"id":tab_id,"title":title}))).into_response()},
+        Ok(())=>{let _=state.app.emit("controller-chat-updated",json!({"tabId":tab_id}));(StatusCode::CREATED,Json(create_chat_response(tab_id,title))).into_response()},
         Err(error)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,error),
     }
 }
@@ -918,6 +926,17 @@ mod tests {
         let fourth = load_or_create_controller_token(&dir).expect("corrupt file recovers");
         assert_eq!(fourth.len(), 64);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PC-R1A: `create_chat` response contract — both legacy `id` and new `tabId`
+    /// are present and equal, plus the trimmed title.
+    #[test]
+    fn create_chat_response_contains_id_and_tab_id() {
+        let response = create_chat_response(1_000_001_234, "Delegated: fix bug");
+        assert_eq!(response["id"], 1_000_001_234);
+        assert_eq!(response["tabId"], 1_000_001_234);
+        assert_eq!(response["title"], "Delegated: fix bug");
+        assert_eq!(response.as_object().unwrap().len(), 3);
     }
 
     /// PC-W3-NET: instance-name cleaning strips trailing dots and service-type suffixes.

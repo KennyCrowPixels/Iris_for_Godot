@@ -133,7 +133,15 @@ pub fn discover_lan_peers(timeout_ms: u64) -> Result<Vec<DiscoveredPeer>, String
         }
     }
 
-    let _ = daemon.shutdown();
+    // PC-R1A: best-effort stop_browse, then run shutdown on a detached
+    // background thread so it cannot stall the caller's response indefinitely.
+    // `mdns_sd::ServiceDaemon::new()` spawns a background daemon thread;
+    // calling `shutdown()` synchronously can block when multicast UDP 5353
+    // is blocked or the daemon thread is stuck in a network syscall.
+    let _ = daemon.stop_browse(MDNS_SERVICE_TYPE);
+    std::thread::spawn(move || {
+        let _ = daemon.shutdown();
+    });
     Ok(dedup_discovered_peers(peers))
 }
 
