@@ -13343,18 +13343,21 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             className="reasoning-log-modal"
             style={{
               width: "min(900px, 92vw)",
-              maxHeight: "80vh",
-              overflow: "auto",
+              maxHeight: "min(82vh, 760px)",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
               borderRadius: 12,
               border: "1px solid var(--app-border)",
               background: "var(--app-panel-bg)",
               color: "var(--app-text)",
               boxShadow: "0 18px 42px rgba(0,0,0,0.36)",
               padding: 16,
+              boxSizing: "border-box",
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", marginBottom: 12, position: "sticky", top: -16, zIndex: 2, background: "var(--app-panel-bg)", padding: "12px 0", borderBottom: "1px solid var(--app-border)", userSelect: "none" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", marginBottom: 12, flexShrink: 0, background: "var(--app-panel-bg)", paddingBottom: 10, borderBottom: "1px solid var(--app-border)", userSelect: "none" }}>
               <div>
                 <div style={{ fontWeight: 700 }}>{messageLogViewer.title}</div>
                 <div style={{ fontSize: 12, opacity: 0.8 }}>{messageLogViewer.timestamp}</div>
@@ -13398,7 +13401,7 @@ Update the notes into <=6 bullets, preserving names, files, decisions, remembere
             {!messageLogViewer.log ? (
               <div style={{ fontSize: 13, opacity: 0.84 }}>No reasoning log was saved with this older message.</div>
             ) : (
-              <div style={{ display: "grid", gap: 12, fontSize: 12, lineHeight: 1.5 }}>
+              <div style={{ display: "grid", gap: 12, fontSize: 12, lineHeight: 1.5, flex: "1 1 auto", minHeight: 0, overflowY: "auto", paddingRight: 4 }}>
                 <div><strong>Planner:</strong> {messageLogViewer.log.plannerPath || "(n/a)"} | {messageLogViewer.log.plannerIntent || "(n/a)"} | {messageLogViewer.log.plannerStrategy || "(n/a)"}</div>
                 <div><strong>Route:</strong> {messageLogViewer.log.routeSummary || "(n/a)"}</div>
                 <div><strong>Profile:</strong> {messageLogViewer.log.selectedProfile || "(n/a)"}{messageLogViewer.log.profileReason ? ` | ${messageLogViewer.log.profileReason}` : ""}</div>
