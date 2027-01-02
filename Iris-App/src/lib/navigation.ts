@@ -8,7 +8,7 @@
 // owns its own child-tab state so switching tabs never leaks content.
 
 export const SETTINGS_CHILD_TABS = ["General", "Identity", "Memory", "LLMs", "Permissions", "Network"] as const;
-export const WORKSPACE_CHILD_TABS = ["Projects", "Repos", "Bridges", "Devices"] as const;
+export const WORKSPACE_CHILD_TABS = ["Projects", "Repos", "Bridges", "Devices", "Roles"] as const;
 export type SettingsChildTab = (typeof SETTINGS_CHILD_TABS)[number];
 export type WorkspaceChildTab = (typeof WORKSPACE_CHILD_TABS)[number];
 

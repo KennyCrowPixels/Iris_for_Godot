@@ -1297,18 +1297,67 @@ button {
   color: #ddd;
 }
 
-/* MAC-5: Workspace Repos/Projects — single smooth outer scroll, no nested bars. */
-.workspace-repos-list,
-.workspace-project-tree {
+/* MAC-W3-UI1: Outer Repos list scrolls with page; individual repo/project trees are bounded. */
+.workspace-repos-list {
   max-height: none;
   overflow-y: visible;
   overflow-x: hidden;
 }
 
-.workspace-repo-tree {
-  max-height: none;
-  overflow-y: visible;
+.workspace-repo-tree,
+.workspace-project-tree {
+  max-height: 300px;
+  overflow-y: auto;
   overflow-x: hidden;
+}
+
+/* MAC-W3-UI1: Explicit custom checkbox for Repos/Projects trees (prevents WKWebView Space-switch flicker). */
+.repo-tree-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  border-radius: 3px;
+  border: 1.5px solid var(--app-border, #6b7280);
+  background: var(--app-input-bg, transparent);
+  display: inline-grid;
+  place-content: center;
+  margin: 0;
+  cursor: pointer;
+  transition: none;
+  position: relative;
+}
+
+.repo-tree-checkbox:checked {
+  background: var(--app-accent, #c084fc);
+  border-color: var(--app-accent, #c084fc);
+}
+
+.repo-tree-checkbox:checked::after {
+  content: "";
+  width: 7px;
+  height: 4px;
+  border-left: 1.8px solid var(--app-accent-ink, #111);
+  border-bottom: 1.8px solid var(--app-accent-ink, #111);
+  transform: rotate(-45deg) translateY(-0.5px);
+}
+
+.repo-tree-checkbox:indeterminate {
+  background: var(--app-accent, #c084fc);
+  border-color: var(--app-accent, #c084fc);
+}
+
+.repo-tree-checkbox:indeterminate::after {
+  content: "";
+  width: 8px;
+  height: 1.8px;
+  background: var(--app-accent-ink, #111);
+}
+
+.repo-tree-checkbox:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .index-all-progress {
@@ -3449,7 +3498,8 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
 .peer-devices-item {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding: 12px;
   background: var(--app-bg);
   border: 1px solid var(--app-border);
@@ -3472,13 +3522,70 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--app-accent, #6
   display: flex;
   flex-direction: column;
   gap: 2px;
-  flex: 1;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 .peer-devices-url,
 .peer-devices-status {
   font-size: 11px;
   color: var(--app-muted);
+  overflow-wrap: anywhere;
+}
+
+/* MAC-W3-UI1: Nearby on LAN discovery section layout */
+.peer-devices-lan-discovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.peer-devices-lan-discovery h4 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--app-text);
+}
+
+.peer-devices-scan-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.peer-devices-scan-status {
+  font-size: 11px;
+  color: var(--app-muted);
+}
+
+.peer-devices-discovered-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.peer-devices-discovered-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  background: var(--app-bg);
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+}
+
+.peer-devices-discovered-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 .peer-devices-controls {

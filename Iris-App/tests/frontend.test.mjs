@@ -422,7 +422,7 @@ test("top-level navigation maps every child tab to its owning macrotab", () => {
   // Settings macrotab owns its own six child tabs.
   for (const tab of SETTINGS_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "settings", `${tab} must map to settings`);
   // Workspace macrotab owns Projects/Repos/Bridges/Devices.
-  assert.deepEqual([...WORKSPACE_CHILD_TABS], ["Projects", "Repos", "Bridges", "Devices"]);
+  assert.deepEqual([...WORKSPACE_CHILD_TABS], ["Projects", "Repos", "Bridges", "Devices", "Roles"]);
   for (const tab of WORKSPACE_CHILD_TABS) assert.equal(macrotabForChildTab(tab), "workspace", `${tab} must map to workspace`);
   // Runtimes is its own top-level macrotab with no child tabs.
   assert.equal(MACROTAB_DEFAULT_SUBTAB.runtimes, null);
@@ -1890,4 +1890,26 @@ test("MAC-W3A: PeerDevicesPanel Edit/LAN prefill and chat Devices popover", asyn
   assert.match(app, /usePeerHeartbeatPolling\(/);
   assert.match(app, /Object\.entries\(raw as Record<string, Record<string, any>>\)/);
   assert.match(app, /const id = draft\.id \|\|/);
+});
+
+test("MAC-W3-UI1/UI2: LAN discovery layout, per-repo tree scroll, unified checkboxes, Workspace Roles & single Companion name", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: assert } = await import("node:assert/strict");
+  const panel = readFileSync(new URL("../src/components/PeerDevicesPanel.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/App.css", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const nav = readFileSync(new URL("../src/lib/navigation.ts", import.meta.url), "utf8");
+
+  assert.match(panel, /lanScanStatus/);
+  assert.match(css, /\.peer-devices-discovered-info\s*\{[\s\S]*?flex-direction:\s*column/);
+  assert.match(css, /\.workspace-repo-tree,[\s\S]*?\.workspace-project-tree\s*\{[\s\S]*?max-height:\s*300px;[\s\S]*?overflow-y:\s*auto;/);
+  assert.match(css, /\.repo-tree-checkbox\s*\{[\s\S]*?appearance:\s*none;/);
+  assert.match(app, /className="repo-tree-checkbox"/);
+
+  assert.match(nav, /"Roles"/);
+  assert.match(app, /workspaceTab === "Roles"/);
+  assert.match(app, /openMacrotab\("workspace", "Roles"\)/);
+  assert.match(app, /Tab-level overrides \(custom tab role \/ network\)/);
+  assert.doesNotMatch(app, /onBlur=\{\(\) => persistGeneralSettings\(\{ assistantName \}\)\}/);
+  assert.match(app, /onCompanionNameChange=\{\(name\) => \{ setCompanionName\(name\); setAssistantName\(name\); \}\}/);
 });
